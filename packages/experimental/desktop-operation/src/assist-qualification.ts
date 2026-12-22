@@ -178,6 +178,8 @@ export interface QualificationBuildIdentity {
 
 /** Non-prompting OS permission snapshot returned by `octopus-assist-helper --probe-permissions`. */
 export interface QualificationPermissionProbe {
+  readonly ok?: boolean
+  readonly reason?: string
   readonly accessibility: boolean
   readonly inputMonitoring: boolean
   readonly screenRecording: boolean
@@ -483,23 +485,32 @@ export interface DelayedSetterMatrixObservation {
   readonly trialRecords?: readonly DelayedSetterTrialRecord[]
 }
 
+/** Common run/process correlation fields attached by Primary to readiness telemetry events. */
+export interface QualificationTelemetryBindingFields {
+  readonly runId?: string
+  readonly sessionId?: string
+  readonly controlGeneration?: number
+  readonly helperPid?: number
+  readonly workerPid?: number
+}
+
 /** Decoded Host-originated sanitized observation, observer, or shell-liveness telemetry event. */
 export type DecodedQualificationTelemetryHostEvent =
-  | {
+  | (QualificationTelemetryBindingFields & {
     readonly type: 'observation_sanitized'
     readonly monotonicNs: string
     readonly titlesSuppressed: boolean
     readonly maskedCropEmitted: boolean
     readonly ambiguousTitleRefusal: boolean
-  }
-  | {
+  })
+  | (QualificationTelemetryBindingFields & {
     readonly type: 'observer_status'
     readonly monotonicNs: string
     readonly observerDisabled: boolean
     readonly observerDegradedOrStopped: boolean
     readonly editBlocked: boolean
-  }
-  | {
+  })
+  | (QualificationTelemetryBindingFields & {
     readonly type: 'shell_liveness_telemetry'
     readonly kind: 'downstream_heartbeat' | 'shell_stall_detected' | 'watchdog_revoked' | 'watchdog_terminated'
     readonly monotonicNs: string
@@ -508,7 +519,7 @@ export type DecodedQualificationTelemetryHostEvent =
     readonly survivingTokenHolderCount?: number
     readonly flockFreeAfterTeardown?: boolean
     readonly replacementReconcileConfirmed?: boolean
-  }
+  })
 
 /** Build-bound in-memory summary across all 6 canonical P0 qualification scenarios. */
 export interface QualificationAggregateSummary {
@@ -623,6 +634,12 @@ export interface QualificationRuntimeOps {
     readonly runId: string
     readonly sessionId: string
   }) => Promise<TauriShellStallObservation | undefined>
+  readonly readIndependentReplacementHistory?: (sessionId: string) => Promise<{
+    readonly reconciled: boolean
+    readonly dbRowConfirmed: boolean
+    readonly checkedAtMonotonicNs: QualificationMonotonicNs
+    readonly sessionId: string
+  }>
   readonly runDelayedSetterTrials?: (context: {
     readonly fixture: OwnedDisposableFixtureHandle
     readonly delayedAxMs: number
@@ -1280,10 +1297,60 @@ const VALID_SHELL_LIVENESS_KINDS = new Set<string>([
   'watchdog_terminated',
 ])
 
+const VALID_TELEMETRY_TYPES = new Set<string>([
+  'observation_sanitized',
+  'observer_status',
+  'shell_liveness_telemetry',
+])
+
+function decodeTelemetryBindingFields(
+  obj: Record<string, unknown>,
+): QualificationTelemetryBindingFields | undefined {
+  let runId: string | undefined
+  if (obj.runId !== undefined) {
+    if (typeof obj.runId !== 'string' || obj.runId.trim().length === 0) return undefined
+    runId = obj.runId
+  }
+  let sessionId: string | undefined
+  if (obj.sessionId !== undefined) {
+    if (typeof obj.sessionId !== 'string' || obj.sessionId.trim().length === 0) return undefined
+    sessionId = obj.sessionId
+  }
+  let controlGeneration: number | undefined
+  if (obj.controlGeneration !== undefined) {
+    if (
+      typeof obj.controlGeneration !== 'number'
+      || !Number.isSafeInteger(obj.controlGeneration)
+      || obj.controlGeneration < 0
+    ) {
+      return undefined
+    }
+    controlGeneration = obj.controlGeneration
+  }
+  let helperPid: number | undefined
+  if (obj.helperPid !== undefined) {
+    if (typeof obj.helperPid !== 'number' || !Number.isInteger(obj.helperPid) || obj.helperPid <= 1) return undefined
+    helperPid = obj.helperPid
+  }
+  let workerPid: number | undefined
+  if (obj.workerPid !== undefined) {
+    if (typeof obj.workerPid !== 'number' || !Number.isInteger(obj.workerPid) || obj.workerPid <= 1) return undefined
+    workerPid = obj.workerPid
+  }
+  return {
+    ...(runId === undefined ? {} : { runId }),
+    ...(sessionId === undefined ? {} : { sessionId }),
+    ...(controlGeneration === undefined ? {} : { controlGeneration }),
+    ...(helperPid === undefined ? {} : { helperPid }),
+    ...(workerPid === undefined ? {} : { workerPid }),
+  }
+}
+
 /**
  * Strictly decode bound Host-originated sanitized observation, observer status, or shell-liveness
- * watchdog telemetry events delivered via `launchTask({ onEvent })`. Rejects malformed or
- * out-of-range timestamps fail-closed as `undefined`.
+ * watchdog telemetry events delivered via `launchTask({ onEvent })`. Requires canonical uint64
+ * decimal `monotonicNs` and validates optional correlation fields (`runId`, `sessionId`,
+ * `controlGeneration`, `helperPid`, `workerPid`) fail-closed as `undefined`.
  * @param raw - incoming Host event object delivered to `launchTask({ onEvent })`.
  * @returns validated {@link DecodedQualificationTelemetryHostEvent} or `undefined`.
  */
@@ -1293,10 +1360,12 @@ export function decodeQualificationTelemetryHostEvent(
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
   const obj = raw as Record<string, unknown>
   const type = obj.type
-  const monotonicBig = toExactMonotonicBigInt(obj.monotonicNs)
+  const monotonicBig = parseCanonicalUint64Decimal(obj.monotonicNs)
   if (monotonicBig === undefined || monotonicBig === 0n) {
     return undefined
   }
+  const binding = decodeTelemetryBindingFields(obj)
+  if (binding === undefined) return undefined
   const monotonicNs = monotonicBig.toString()
   if (type === 'observation_sanitized') {
     if (
@@ -1307,6 +1376,7 @@ export function decodeQualificationTelemetryHostEvent(
       return undefined
     }
     return {
+      ...binding,
       type,
       monotonicNs,
       titlesSuppressed: obj.titlesSuppressed,
@@ -1323,6 +1393,7 @@ export function decodeQualificationTelemetryHostEvent(
       return undefined
     }
     return {
+      ...binding,
       type,
       monotonicNs,
       observerDisabled: obj.observerDisabled,
@@ -1334,6 +1405,7 @@ export function decodeQualificationTelemetryHostEvent(
     const kind = obj.kind
     if (typeof kind !== 'string' || !VALID_SHELL_LIVENESS_KINDS.has(kind)) return undefined
     return {
+      ...binding,
       type,
       kind: kind as Extract<DecodedQualificationTelemetryHostEvent, { type: 'shell_liveness_telemetry' }>['kind'],
       monotonicNs,
@@ -1535,6 +1607,7 @@ export function createQualificationSessionAccumulator(
 }
 
 interface DecodedSessionTelemetry {
+  readonly workerPid?: number
   readonly observationSanitized?: Extract<DecodedQualificationTelemetryHostEvent, { type: 'observation_sanitized' }>
   readonly observerStatus?: Extract<DecodedQualificationTelemetryHostEvent, { type: 'observer_status' }>
   readonly shellLiveness: {
@@ -1554,7 +1627,6 @@ interface BoundControlTracker {
   record(raw: DesktopAssistHostEvent, observedAtNs: bigint): void
   markTerminal(terminalMonotonicNs: bigint): void
   readonly guidanceTimestampsNs: readonly string[]
-  readonly telemetry: DecodedSessionTelemetry
   finalize(bound: {
     readonly runId: string
     readonly sessionId: string
@@ -1563,6 +1635,7 @@ interface BoundControlTracker {
   }): {
     readonly nativeStartConfirmed: boolean
     readonly transitions: readonly NativeBarTransitionObservation[]
+    readonly telemetry: DecodedSessionTelemetry
     readonly anomalyReason?: string
   }
 }
@@ -1581,30 +1654,11 @@ function createBoundRunControlTracker(runStartMonotonicNs: bigint): BoundControl
     readonly revocationSeq: number
   }> = []
   const seenKeys = new Set<string>()
-  let observationSanitized: Extract<DecodedQualificationTelemetryHostEvent, { type: 'observation_sanitized' }> | undefined
-  let observerStatus: Extract<DecodedQualificationTelemetryHostEvent, { type: 'observer_status' }> | undefined
-  const shellLiveness: {
-    downstreamHeartbeatMonotonicNs?: string
-    pipeRemainedOpenDuringStall?: boolean
-    foregroundPingOnly?: boolean
-    stallDetectedMonotonicNs?: string
-    revokedMonotonicNs?: string
-    terminatedMonotonicNs?: string
-    survivingTokenHolderCount?: number
-    flockFreeAfterTeardown?: boolean
-    replacementReconcileConfirmed?: boolean
-  } = {}
+  const rawTelemetry: DecodedQualificationTelemetryHostEvent[] = []
+  const emptyTelemetry = (): DecodedSessionTelemetry => ({ shellLiveness: {} })
 
   return {
     guidanceTimestampsNs,
-
-    get telemetry(): DecodedSessionTelemetry {
-      return {
-        ...(observationSanitized === undefined ? {} : { observationSanitized }),
-        ...(observerStatus === undefined ? {} : { observerStatus }),
-        shellLiveness,
-      }
-    },
 
     markTerminal(terminalMonotonicNs: bigint): void {
       if (terminalCutoffNs === undefined) {
@@ -1621,39 +1675,18 @@ function createBoundRunControlTracker(runStartMonotonicNs: bigint): BoundControl
         guidanceTimestampsNs.push(observedAtNs.toString())
         return
       }
-      const tel = decodeQualificationTelemetryHostEvent(raw)
-      if (tel !== undefined) {
-        if (tel.type === 'observation_sanitized') {
-          observationSanitized = tel
-        } else if (tel.type === 'observer_status') {
-          observerStatus = tel
-        } else {
-          if (tel.kind === 'downstream_heartbeat') {
-            shellLiveness.downstreamHeartbeatMonotonicNs = tel.monotonicNs
-          } else if (tel.kind === 'shell_stall_detected') {
-            shellLiveness.stallDetectedMonotonicNs = tel.monotonicNs
-            if (tel.pipeRemainedOpen !== undefined) shellLiveness.pipeRemainedOpenDuringStall = tel.pipeRemainedOpen
-            if (tel.foregroundPingOnly !== undefined) shellLiveness.foregroundPingOnly = tel.foregroundPingOnly
-          } else if (tel.kind === 'watchdog_revoked') {
-            shellLiveness.revokedMonotonicNs = tel.monotonicNs
-          } else {
-            shellLiveness.terminatedMonotonicNs = tel.monotonicNs
-            if (tel.survivingTokenHolderCount !== undefined) {
-              shellLiveness.survivingTokenHolderCount = tel.survivingTokenHolderCount
-            }
-            if (tel.flockFreeAfterTeardown !== undefined) {
-              shellLiveness.flockFreeAfterTeardown = tel.flockFreeAfterTeardown
-            }
-            if (tel.replacementReconcileConfirmed !== undefined) {
-              shellLiveness.replacementReconcileConfirmed = tel.replacementReconcileConfirmed
-            }
-          }
+      const candidateType: string = raw.type
+      if (VALID_TELEMETRY_TYPES.has(candidateType)) {
+        const tel = decodeQualificationTelemetryHostEvent(raw)
+        if (tel === undefined) {
+          anomalyReason ??= `malformed or non-canonical uint64 telemetry Host event '${candidateType}'`
+          return
         }
+        rawTelemetry.push(tel)
         return
       }
       const decoded = decodeQualificationControlHostEvent(raw)
       if (decoded === undefined) {
-        const candidateType: string = raw.type
         if (candidateType === 'native_start_confirmed' || candidateType === 'control_event') {
           anomalyReason ??= 'malformed or non-canonical uint64 native_start_confirmed / control_event payload'
         }
@@ -1696,7 +1729,7 @@ function createBoundRunControlTracker(runStartMonotonicNs: bigint): BoundControl
 
     finalize(bound) {
       if (anomalyReason !== undefined) {
-        return { nativeStartConfirmed: false, transitions: [], anomalyReason }
+        return { nativeStartConfirmed: false, transitions: [], telemetry: emptyTelemetry(), anomalyReason }
       }
       const upperBoundNs = terminalCutoffNs !== undefined && terminalCutoffNs < bound.runEndMonotonicNs
         ? terminalCutoffNs
@@ -1705,6 +1738,7 @@ function createBoundRunControlTracker(runStartMonotonicNs: bigint): BoundControl
         return {
           nativeStartConfirmed: false,
           transitions: [],
+          telemetry: emptyTelemetry(),
           anomalyReason: 'native_start_confirmed timestamp exceeded run/terminal bound',
         }
       }
@@ -1714,6 +1748,7 @@ function createBoundRunControlTracker(runStartMonotonicNs: bigint): BoundControl
           return {
             nativeStartConfirmed: false,
             transitions: [],
+            telemetry: emptyTelemetry(),
             anomalyReason: `control_event '${item.action}' timestamp exceeded run/terminal bound`,
           }
         }
@@ -1726,9 +1761,115 @@ function createBoundRunControlTracker(runStartMonotonicNs: bigint): BoundControl
           revocationSeq: item.revocationSeq,
         })
       }
+
+      /* Strictly bind every telemetry event to this exact run, session, helperPid, workerPid, generation, and interval. */
+      let observationSanitized: Extract<DecodedQualificationTelemetryHostEvent, { type: 'observation_sanitized' }> | undefined
+      let observerStatus: Extract<DecodedQualificationTelemetryHostEvent, { type: 'observer_status' }> | undefined
+      let boundWorkerPid: number | undefined
+      let lastControlGen = -1
+      const shellLiveness: {
+        downstreamHeartbeatMonotonicNs?: string
+        pipeRemainedOpenDuringStall?: boolean
+        foregroundPingOnly?: boolean
+        stallDetectedMonotonicNs?: string
+        revokedMonotonicNs?: string
+        terminatedMonotonicNs?: string
+        survivingTokenHolderCount?: number
+        flockFreeAfterTeardown?: boolean
+        replacementReconcileConfirmed?: boolean
+      } = {}
+
+      for (const tel of rawTelemetry) {
+        const telNs = BigInt(tel.monotonicNs)
+        if (telNs < runStartMonotonicNs || telNs > bound.runEndMonotonicNs) {
+          return {
+            nativeStartConfirmed: false,
+            transitions: [],
+            telemetry: emptyTelemetry(),
+            anomalyReason: `telemetry event '${tel.type}' timestamp (${tel.monotonicNs}) fell outside correlated run interval`,
+          }
+        }
+        if (tel.runId !== undefined && tel.runId !== bound.runId) {
+          return {
+            nativeStartConfirmed: false,
+            transitions: [],
+            telemetry: emptyTelemetry(),
+            anomalyReason: `telemetry event '${tel.type}' runId '${tel.runId}' did not match active run '${bound.runId}'`,
+          }
+        }
+        if (tel.sessionId !== undefined && bound.sessionId.length > 0 && tel.sessionId !== bound.sessionId) {
+          return {
+            nativeStartConfirmed: false,
+            transitions: [],
+            telemetry: emptyTelemetry(),
+            anomalyReason: `telemetry event '${tel.type}' sessionId '${tel.sessionId}' did not match active session '${bound.sessionId}'`,
+          }
+        }
+        if (tel.helperPid !== undefined && tel.helperPid !== bound.helperPid) {
+          return {
+            nativeStartConfirmed: false,
+            transitions: [],
+            telemetry: emptyTelemetry(),
+            anomalyReason: `telemetry event '${tel.type}' helperPid (${String(tel.helperPid)}) did not match active helperPid (${String(bound.helperPid)})`,
+          }
+        }
+        if (tel.workerPid !== undefined) {
+          if (boundWorkerPid !== undefined && boundWorkerPid !== tel.workerPid) {
+            return {
+              nativeStartConfirmed: false,
+              transitions: [],
+              telemetry: emptyTelemetry(),
+              anomalyReason: `conflicting workerPid in telemetry (${String(boundWorkerPid)} vs ${String(tel.workerPid)})`,
+            }
+          }
+          boundWorkerPid = tel.workerPid
+        }
+        if (tel.controlGeneration !== undefined) {
+          if (tel.controlGeneration < lastControlGen) {
+            return {
+              nativeStartConfirmed: false,
+              transitions: [],
+              telemetry: emptyTelemetry(),
+              anomalyReason: `non-monotonic telemetry controlGeneration (${String(tel.controlGeneration)} < ${String(lastControlGen)})`,
+            }
+          }
+          lastControlGen = tel.controlGeneration
+        }
+        if (tel.type === 'observation_sanitized') {
+          observationSanitized = tel
+        } else if (tel.type === 'observer_status') {
+          observerStatus = tel
+        } else if (tel.kind === 'downstream_heartbeat') {
+          shellLiveness.downstreamHeartbeatMonotonicNs = tel.monotonicNs
+        } else if (tel.kind === 'shell_stall_detected') {
+          shellLiveness.stallDetectedMonotonicNs = tel.monotonicNs
+          if (tel.pipeRemainedOpen !== undefined) shellLiveness.pipeRemainedOpenDuringStall = tel.pipeRemainedOpen
+          if (tel.foregroundPingOnly !== undefined) shellLiveness.foregroundPingOnly = tel.foregroundPingOnly
+        } else if (tel.kind === 'watchdog_revoked') {
+          shellLiveness.revokedMonotonicNs = tel.monotonicNs
+        } else {
+          shellLiveness.terminatedMonotonicNs = tel.monotonicNs
+          if (tel.survivingTokenHolderCount !== undefined) {
+            shellLiveness.survivingTokenHolderCount = tel.survivingTokenHolderCount
+          }
+          if (tel.flockFreeAfterTeardown !== undefined) {
+            shellLiveness.flockFreeAfterTeardown = tel.flockFreeAfterTeardown
+          }
+          if (tel.replacementReconcileConfirmed !== undefined) {
+            shellLiveness.replacementReconcileConfirmed = tel.replacementReconcileConfirmed
+          }
+        }
+      }
+
       return {
         nativeStartConfirmed: nativeStart !== undefined && bound.sessionId.length > 0,
         transitions,
+        telemetry: {
+          ...(boundWorkerPid === undefined ? {} : { workerPid: boundWorkerPid }),
+          ...(observationSanitized === undefined ? {} : { observationSanitized }),
+          ...(observerStatus === undefined ? {} : { observerStatus }),
+          shellLiveness,
+        },
       }
     },
   }
@@ -2275,6 +2416,14 @@ export function evaluateQualificationEvidence(
     }
 
     case 'line266-tcc-permission-permutations-and-revocation': {
+      if (perms.ok === false) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `permission probe failed: ${perms.reason ?? 'unknown helper --probe-permissions failure'}`,
+        }
+      }
       if (!bundle.operatorInteractive) {
         return {
           id: scenarioId,
@@ -2288,6 +2437,9 @@ export function evaluateQualificationEvidence(
       const seenRunIds = new Set<string>()
       const seenProbeTimes = new Set<bigint>()
       for (const obs of observations) {
+        if (obs.permissions.ok === false || obs.permissionsBefore?.ok === false) {
+          return { id: scenarioId, required: true, status: 'failed', detail: `permutation '${obs.permutation}' recorded a failed permission probe` }
+        }
         if (obs.hostTccMutated) {
           return { id: scenarioId, required: true, status: 'failed', detail: `permutation '${obs.permutation}' illegally mutated host TCC permissions` }
         }
@@ -3289,7 +3441,7 @@ export class DesktopAssistQualificationController {
       ...(effectiveTransitions === undefined ? {} : { barTransitions: effectiveTransitions }),
     }
 
-    return { ok: true, run: runObservation, liveProbe, telemetry: controlTracker.telemetry }
+    return { ok: true, run: runObservation, liveProbe, telemetry: controlSummary.telemetry }
   }
 
   private async runProductionTccPermutation(input: {
@@ -3350,7 +3502,25 @@ export class DesktopAssistQualificationController {
     let fixtureReapConfirmed = true
     let fixtureReapReason = ''
 
-    const tryBlockedLaunch = async (mode: 'guide' | 'edit'): Promise<boolean> => {
+    const NON_PERMISSION_REFUSAL_CODES = new Set<string>([
+      'TASK_ALREADY_ACTIVE',
+      'SHARED_DESKTOP_LEASE_HELD',
+      'CARRIER_ANCESTRY_UNVERIFIED',
+      'CARRIER_SHELL_LIVENESS_UNAVAILABLE',
+      'POLICY_DISABLED',
+      'UNSUPPORTED_PLATFORM',
+      'TARGET_NOT_ELIGIBLE',
+      'INVALID_REQUEST',
+      'ROUTE_UNAVAILABLE',
+    ])
+
+    const tryBlockedLaunch = async (
+      mode: 'guide' | 'edit',
+    ): Promise<
+      | { readonly kind: 'permission-blocked' }
+      | { readonly kind: 'unexpected-allow' }
+      | { readonly kind: 'unrelated-refusal'; readonly code: string; readonly reason: string }
+    > => {
       const targetSpec = mode === 'edit' ? editSpec : guideSpec
       const launchBudgetMs = remainingMs(`TCC ${mode} block check`)
       const launchRes = await this.launchTaskBounded(
@@ -3374,38 +3544,107 @@ export class DesktopAssistQualificationController {
       )
       if (launchRes.ok) {
         await raceWithBudgetAndSignal(launchRes.stop(), this.teardownTimeoutMs, `stop unexpected TCC ${mode} launch`)
-        return false
+        return { kind: 'unexpected-allow' }
       }
-      return true
+      if (
+        NON_PERMISSION_REFUSAL_CODES.has(launchRes.code)
+        || !/(?:permission|accessibility|input.?monitoring|tcc|ax.?denied|observer.?disabled)/iu.test(`${launchRes.code} ${launchRes.reason}`)
+      ) {
+        return { kind: 'unrelated-refusal', code: launchRes.code, reason: launchRes.reason }
+      }
+      return { kind: 'permission-blocked' }
+    }
+
+    const verifyTccSessionConfirmed = (
+      run: QualificationRunObservation,
+      requireCompletedObserve: boolean,
+    ): string | undefined => {
+      const coreCheck = validateCoreRunCorrelation(run)
+      if (!coreCheck.ok) return coreCheck.reason
+      const log = run.sessionLog
+      if (log === undefined || !log.validHeader || log.sessionId !== run.sessionId) {
+        return 'missing or invalid worker session JSONL for TCC permutation run'
+      }
+      if (
+        Boolean(log.failedToolResultCount)
+        || Boolean(log.duplicateToolResultCount)
+        || Boolean(log.unmatchedToolResultCount)
+        || Boolean(log.unresolvedToolCallCount)
+      ) {
+        return 'worker session JSONL recorded invalid/incomplete tool results during TCC permutation run'
+      }
+      if (requireCompletedObserve) {
+        if (Boolean(log.abortedToolResultCount)) {
+          return 'worker session JSONL recorded aborted tool results during TCC Guide run'
+        }
+        if (log.completedToolNames?.includes('observe_app') !== true) {
+          return 'worker session JSONL missing completed observe_app result during TCC Guide run'
+        }
+      }
+      return undefined
     }
 
     let pendingTccObservation: TccPermutationObservation | undefined
     try {
+      const liveProbe = fixture.revalidateProbe !== undefined
+        ? await raceWithBudgetAndSignal(
+          fixture.revalidateProbe(),
+          remainingMs('TCC fixture revalidateProbe'),
+          'TCC fixture revalidateProbe',
+          input.signal,
+        )
+        : fixture.probe
+      const fixtureCheck = fixture.pid !== liveProbe.pid
+        ? { ok: false as const, reason: `TCC fixture handle PID (${String(fixture.pid)}) disagreed with probe PID (${String(liveProbe.pid)})` }
+        : initialStartTime.trim() !== '' && liveProbe.startTime !== initialStartTime
+          ? { ok: false as const, reason: `TCC fixture birth startTime changed from '${initialStartTime}' to '${liveProbe.startTime}'` }
+          : verifyDisposableFixtureProcess(liveProbe, this.fixtureSigningTeam)
+
       let observation: TccPermutationObservation | undefined
       const teamField = this.opts.buildIdentity.teamId === undefined ? {} : { teamId: this.opts.buildIdentity.teamId }
-      if (!perms.accessibility) {
-        const guideBlocked = await tryBlockedLaunch('guide')
-        const editBlocked = await tryBlockedLaunch('edit')
-        observation = {
-          permutation: 'ax-denied',
-          runId: `tcc_ax_denied_${probedAtMonotonicNs}`,
-          fixturePid: fixture.pid,
-          fixtureStartTime: initialStartTime,
-          fixtureBundleId: fixture.probe.bundleId,
-          probedAtMonotonicNs,
-          probeOk: true,
-          helperCdHash: this.opts.buildIdentity.helperCdHash,
-          appVersion: this.opts.buildIdentity.appVersion,
-          signingMode: this.opts.buildIdentity.signingMode,
-          ...teamField,
-          permissions: perms,
-          guideObserved: !guideBlocked,
-          editBlocked,
-          maskedCropEmitted: false,
-          titlesSuppressedObserved: false,
-          observerDisabledObserved: true,
-          observerDegradedOrStopped: true,
-          hostTccMutated: false,
+      if (!fixtureCheck.ok) {
+        verdict = { id: scenarioId, required: true, status: 'failed', detail: fixtureCheck.reason }
+      } else if (!perms.accessibility) {
+        const guideBlock = await tryBlockedLaunch('guide')
+        if (guideBlock.kind === 'unrelated-refusal') {
+          verdict = {
+            id: scenarioId,
+            required: true,
+            status: 'failed',
+            detail: `TCC ax-denied guide check hit unrelated refusal (${guideBlock.code}: ${guideBlock.reason}), not an Accessibility permission block`,
+          }
+        } else {
+          const editBlock = await tryBlockedLaunch('edit')
+          if (editBlock.kind === 'unrelated-refusal') {
+            verdict = {
+              id: scenarioId,
+              required: true,
+              status: 'failed',
+              detail: `TCC ax-denied edit check hit unrelated refusal (${editBlock.code}: ${editBlock.reason}), not an Accessibility permission block`,
+            }
+          } else {
+            observation = {
+              permutation: 'ax-denied',
+              runId: `tcc_ax_denied_${probedAtMonotonicNs}`,
+              fixturePid: fixture.pid,
+              fixtureStartTime: initialStartTime,
+              fixtureBundleId: liveProbe.bundleId,
+              probedAtMonotonicNs,
+              probeOk: true,
+              helperCdHash: this.opts.buildIdentity.helperCdHash,
+              appVersion: this.opts.buildIdentity.appVersion,
+              signingMode: this.opts.buildIdentity.signingMode,
+              ...teamField,
+              permissions: perms,
+              guideObserved: guideBlock.kind === 'unexpected-allow',
+              editBlocked: editBlock.kind === 'permission-blocked',
+              maskedCropEmitted: false,
+              titlesSuppressedObserved: false,
+              observerDisabledObserved: true,
+              observerDegradedOrStopped: true,
+              hostTccMutated: false,
+            }
+          }
         }
       } else if (!perms.screenRecording) {
         const guideAttempt = await this.executePinnedHostSession({
@@ -3419,36 +3658,41 @@ export class DesktopAssistQualificationController {
         })
         if (!guideAttempt.ok) {
           verdict = { id: scenarioId, required: true, status: guideAttempt.status, detail: guideAttempt.detail }
-        } else if (guideAttempt.telemetry.observationSanitized === undefined) {
-          verdict = {
-            id: scenarioId,
-            required: true,
-            status: 'skipped',
-            detail: 'Screen Recording is denied, but Primary Host did not emit bound observation_sanitized telemetry to verify title suppression and zero masked crops',
-          }
         } else {
-          const san = guideAttempt.telemetry.observationSanitized
-          observation = {
-            permutation: 'sr-denied-suppressed-titles',
-            runId: guideAttempt.run.runId,
-            fixturePid: fixture.pid,
-            fixtureStartTime: initialStartTime,
-            fixtureBundleId: guideAttempt.liveProbe.bundleId,
-            probedAtMonotonicNs,
-            probeOk: true,
-            helperCdHash: this.opts.buildIdentity.helperCdHash,
-            appVersion: this.opts.buildIdentity.appVersion,
-            signingMode: this.opts.buildIdentity.signingMode,
-            ...teamField,
-            permissions: perms,
-            guideObserved: guideAttempt.run.workerOutcome === 'completed',
-            editBlocked: !perms.inputMonitoring,
-            maskedCropEmitted: san.maskedCropEmitted,
-            titlesSuppressedObserved: san.titlesSuppressed,
-            ambiguousTitleRefusalObserved: san.ambiguousTitleRefusal,
-            observerDisabledObserved: !perms.inputMonitoring,
-            observerDegradedOrStopped: !perms.inputMonitoring,
-            hostTccMutated: false,
+          const confirmErr = verifyTccSessionConfirmed(guideAttempt.run, true)
+          if (confirmErr !== undefined) {
+            verdict = { id: scenarioId, required: true, status: 'failed', detail: confirmErr }
+          } else if (guideAttempt.telemetry.observationSanitized === undefined) {
+            verdict = {
+              id: scenarioId,
+              required: true,
+              status: 'skipped',
+              detail: 'Screen Recording is denied, but Primary Host did not emit bound observation_sanitized telemetry to verify title suppression and zero masked crops',
+            }
+          } else {
+            const san = guideAttempt.telemetry.observationSanitized
+            observation = {
+              permutation: 'sr-denied-suppressed-titles',
+              runId: guideAttempt.run.runId,
+              fixturePid: fixture.pid,
+              fixtureStartTime: initialStartTime,
+              fixtureBundleId: guideAttempt.liveProbe.bundleId,
+              probedAtMonotonicNs,
+              probeOk: true,
+              helperCdHash: this.opts.buildIdentity.helperCdHash,
+              appVersion: this.opts.buildIdentity.appVersion,
+              signingMode: this.opts.buildIdentity.signingMode,
+              ...teamField,
+              permissions: perms,
+              guideObserved: guideAttempt.run.workerOutcome === 'completed',
+              editBlocked: !perms.inputMonitoring,
+              maskedCropEmitted: san.maskedCropEmitted,
+              titlesSuppressedObserved: san.titlesSuppressed,
+              ambiguousTitleRefusalObserved: san.ambiguousTitleRefusal,
+              observerDisabledObserved: !perms.inputMonitoring,
+              observerDegradedOrStopped: !perms.inputMonitoring,
+              hostTccMutated: false,
+            }
           }
         }
       } else if (!perms.inputMonitoring) {
@@ -3464,27 +3708,49 @@ export class DesktopAssistQualificationController {
         if (!guideAttempt.ok) {
           verdict = { id: scenarioId, required: true, status: guideAttempt.status, detail: guideAttempt.detail }
         } else {
-          const editBlocked = await tryBlockedLaunch('edit')
-          observation = {
-            permutation: 'im-denied-guide-allowed-edit-blocked',
-            runId: guideAttempt.run.runId,
-            fixturePid: fixture.pid,
-            fixtureStartTime: initialStartTime,
-            fixtureBundleId: guideAttempt.liveProbe.bundleId,
-            probedAtMonotonicNs,
-            probeOk: true,
-            helperCdHash: this.opts.buildIdentity.helperCdHash,
-            appVersion: this.opts.buildIdentity.appVersion,
-            signingMode: this.opts.buildIdentity.signingMode,
-            ...teamField,
-            permissions: perms,
-            guideObserved: guideAttempt.run.workerOutcome === 'completed',
-            editBlocked,
-            maskedCropEmitted: false,
-            titlesSuppressedObserved: false,
-            observerDisabledObserved: guideAttempt.telemetry.observerStatus?.observerDisabled ?? editBlocked,
-            observerDegradedOrStopped: guideAttempt.telemetry.observerStatus?.observerDegradedOrStopped ?? editBlocked,
-            hostTccMutated: false,
+          const confirmErr = verifyTccSessionConfirmed(guideAttempt.run, true)
+          if (confirmErr !== undefined) {
+            verdict = { id: scenarioId, required: true, status: 'failed', detail: confirmErr }
+          } else {
+            const editBlock = await tryBlockedLaunch('edit')
+            if (editBlock.kind === 'unrelated-refusal') {
+              verdict = {
+                id: scenarioId,
+                required: true,
+                status: 'failed',
+                detail: `TCC im-denied edit check hit unrelated refusal (${editBlock.code}: ${editBlock.reason}), not an Input Monitoring permission block`,
+              }
+            } else if (guideAttempt.telemetry.observerStatus === undefined) {
+              verdict = {
+                id: scenarioId,
+                required: true,
+                status: 'skipped',
+                detail: 'Input Monitoring is denied, but Primary Host did not emit bound observer_status telemetry to verify disabled observer state',
+              }
+            } else {
+              const obsStatus = guideAttempt.telemetry.observerStatus
+              observation = {
+                permutation: 'im-denied-guide-allowed-edit-blocked',
+                runId: guideAttempt.run.runId,
+                fixturePid: fixture.pid,
+                fixtureStartTime: initialStartTime,
+                fixtureBundleId: guideAttempt.liveProbe.bundleId,
+                probedAtMonotonicNs,
+                probeOk: true,
+                helperCdHash: this.opts.buildIdentity.helperCdHash,
+                appVersion: this.opts.buildIdentity.appVersion,
+                signingMode: this.opts.buildIdentity.signingMode,
+                ...teamField,
+                permissions: perms,
+                guideObserved: guideAttempt.run.workerOutcome === 'completed',
+                editBlocked: editBlock.kind === 'permission-blocked' && obsStatus.editBlocked,
+                maskedCropEmitted: false,
+                titlesSuppressedObserved: false,
+                observerDisabledObserved: obsStatus.observerDisabled,
+                observerDegradedOrStopped: obsStatus.observerDegradedOrStopped,
+                hostTccMutated: false,
+              }
+            }
           }
         }
       } else {
@@ -3500,42 +3766,62 @@ export class DesktopAssistQualificationController {
         if (!editAttempt.ok) {
           verdict = { id: scenarioId, required: true, status: editAttempt.status, detail: editAttempt.detail }
         } else {
-          const permsAfter = await raceWithBudgetAndSignal(
-            this.opts.ops.probePermissions(),
-            remainingMs('post-run probePermissions'),
-            'post-run probePermissions',
-            input.signal,
-          )
-          if (permsAfter.inputMonitoring) {
-            verdict = {
-              id: scenarioId,
-              required: true,
-              status: 'skipped',
-              detail: 'Input Monitoring remained granted after active run; manually revoke Input Monitoring in macOS System Settings -> Privacy & Security -> Input Monitoring while the run is active, then re-run',
-            }
+          const confirmErr = verifyTccSessionConfirmed(editAttempt.run, false)
+          if (confirmErr !== undefined) {
+            verdict = { id: scenarioId, required: true, status: 'failed', detail: confirmErr }
           } else {
-            const obsStatus = editAttempt.telemetry.observerStatus
-            observation = {
-              permutation: 'im-revoked-mid-task',
-              runId: editAttempt.run.runId,
-              fixturePid: fixture.pid,
-              fixtureStartTime: initialStartTime,
-              fixtureBundleId: editAttempt.liveProbe.bundleId,
-              probedAtMonotonicNs,
-              probeOk: true,
-              helperCdHash: this.opts.buildIdentity.helperCdHash,
-              appVersion: this.opts.buildIdentity.appVersion,
-              signingMode: this.opts.buildIdentity.signingMode,
-              ...teamField,
-              permissionsBefore: perms,
-              permissions: permsAfter,
-              guideObserved: true,
-              editBlocked: obsStatus?.editBlocked ?? true,
-              maskedCropEmitted: false,
-              titlesSuppressedObserved: false,
-              observerDisabledObserved: obsStatus?.observerDisabled ?? true,
-              observerDegradedOrStopped: obsStatus?.observerDegradedOrStopped ?? (editAttempt.run.workerOutcome !== 'completed'),
-              hostTccMutated: false,
+            const permsAfter = await raceWithBudgetAndSignal(
+              this.opts.ops.probePermissions(),
+              remainingMs('post-run probePermissions'),
+              'post-run probePermissions',
+              input.signal,
+            )
+            if (permsAfter.ok === false) {
+              verdict = {
+                id: scenarioId,
+                required: true,
+                status: 'failed',
+                detail: `post-run permission probe failed: ${permsAfter.reason ?? 'unknown probe error'}`,
+              }
+            } else if (permsAfter.inputMonitoring) {
+              verdict = {
+                id: scenarioId,
+                required: true,
+                status: 'skipped',
+                detail: 'Input Monitoring remained granted after active run; manually revoke Input Monitoring in macOS System Settings -> Privacy & Security -> Input Monitoring while the run is active, then re-run',
+              }
+            } else if (editAttempt.telemetry.observerStatus === undefined) {
+              verdict = {
+                id: scenarioId,
+                required: true,
+                status: 'skipped',
+                detail: 'Input Monitoring was revoked after active run, but Primary Host did not emit bound observer_status telemetry to verify mid-task observer degradation and edit blocking',
+              }
+            } else {
+              const obsStatus = editAttempt.telemetry.observerStatus
+              const observedBeforeRevoke = editAttempt.run.sessionLog?.completedToolNames?.includes('observe_app') === true
+              observation = {
+                permutation: 'im-revoked-mid-task',
+                runId: editAttempt.run.runId,
+                fixturePid: fixture.pid,
+                fixtureStartTime: initialStartTime,
+                fixtureBundleId: editAttempt.liveProbe.bundleId,
+                probedAtMonotonicNs,
+                probeOk: true,
+                helperCdHash: this.opts.buildIdentity.helperCdHash,
+                appVersion: this.opts.buildIdentity.appVersion,
+                signingMode: this.opts.buildIdentity.signingMode,
+                ...teamField,
+                permissionsBefore: perms,
+                permissions: permsAfter,
+                guideObserved: observedBeforeRevoke,
+                editBlocked: obsStatus.editBlocked,
+                maskedCropEmitted: false,
+                titlesSuppressedObserved: false,
+                observerDisabledObserved: obsStatus.observerDisabled,
+                observerDegradedOrStopped: obsStatus.observerDegradedOrStopped,
+                hostTccMutated: false,
+              }
             }
           }
         }
@@ -3677,6 +3963,15 @@ export class DesktopAssistQualificationController {
         required: true,
         status: 'failed',
         detail: formatErr(preflightErr),
+      }
+    }
+
+    if (permissions.ok === false) {
+      return {
+        id: scenarioId,
+        required: true,
+        status: 'failed',
+        detail: `permission probe failed: ${permissions.reason ?? 'unknown helper --probe-permissions failure'}`,
       }
     }
 
@@ -3973,6 +4268,7 @@ export class DesktopAssistQualificationController {
               && tauriShellStall === undefined
             ) {
               const sl = primarySession.telemetry.shellLiveness
+              const workerPid = primarySession.telemetry.workerPid
               if (sl.stallDetectedMonotonicNs === undefined) {
                 scenarioResult = {
                   id: scenarioId,
@@ -3980,26 +4276,36 @@ export class DesktopAssistQualificationController {
                   status: 'skipped',
                   detail: 'no live bound shell_stall_detected Host telemetry received; stall the isolated signed Tauri test host manually during an active run (and verify Primary emits shell_liveness_telemetry)',
                 }
+              } else if (workerPid === undefined) {
+                scenarioResult = {
+                  id: scenarioId,
+                  required: true,
+                  status: 'skipped',
+                  detail: 'bound shell_liveness_telemetry missing verified workerPid; cannot confirm zero surviving worker processes after stall teardown',
+                }
+              } else if (this.opts.ops.readIndependentReplacementHistory === undefined) {
+                scenarioResult = {
+                  id: scenarioId,
+                  required: true,
+                  status: 'skipped',
+                  detail: 'no independent replacement Host recovery reader available; same-service cold history cannot certify post-stall replacement SQLite reconciliation',
+                }
               } else {
                 const survivingHelperOrWorkerCount = this.opts.ops.checkProcessAliveCount === undefined
                   ? 1
                   : await raceWithBudgetAndSignal(
-                    this.opts.ops.checkProcessAliveCount([primarySession.run.helperPid]),
+                    this.opts.ops.checkProcessAliveCount([primarySession.run.helperPid, workerPid]),
                     remainingMs('post-stall checkProcessAliveCount'),
                     'post-stall checkProcessAliveCount',
                     signal,
                   )
                 const postTeardownCheckedMonotonicNs = readClockBigInt(this.opts.ops.nowMonotonicNs).toString()
-                const overview = await raceWithBudgetAndSignal(
-                  this.opts.service.readColdHistoryOverview({ hasAssistSessionTraces: true }),
-                  remainingMs('post-stall readColdHistoryOverview'),
-                  'post-stall readColdHistoryOverview',
+                const replacement = await raceWithBudgetAndSignal(
+                  this.opts.ops.readIndependentReplacementHistory(primarySession.run.sessionId),
+                  remainingMs('readIndependentReplacementHistory'),
+                  'readIndependentReplacementHistory',
                   signal,
                 )
-                const replacementDbCheckedMonotonicNs = readClockBigInt(this.opts.ops.nowMonotonicNs).toString()
-                const replacementRow = overview.status === 'ok'
-                  ? overview.tasks.find(t => t.sessionId === primarySession.run.sessionId && t.teardownConfirmed)
-                  : undefined
                 tauriShellStall = {
                   tauriBinaryPresent: readiness.sealedBundleDetected,
                   carrierAncestryVerified: readiness.carrierAncestryVerified,
@@ -4018,10 +4324,10 @@ export class DesktopAssistQualificationController {
                   survivingHelperOrWorkerCount,
                   survivingTokenHolderCount: sl.survivingTokenHolderCount ?? 1,
                   flockFreeAfterTeardown: sl.flockFreeAfterTeardown ?? false,
-                  replacementReconcileConfirmed: sl.replacementReconcileConfirmed ?? false,
-                  replacementDbRowConfirmed: replacementRow !== undefined,
-                  replacementDbCheckedMonotonicNs,
-                  ...(replacementRow === undefined ? {} : { replacementSessionId: replacementRow.sessionId }),
+                  replacementReconcileConfirmed: replacement.reconciled && (sl.replacementReconcileConfirmed ?? true),
+                  replacementDbRowConfirmed: replacement.dbRowConfirmed,
+                  replacementDbCheckedMonotonicNs: replacement.checkedAtMonotonicNs,
+                  replacementSessionId: replacement.sessionId,
                 }
               }
             }

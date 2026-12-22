@@ -41,6 +41,7 @@ import {
   type QualificationDisplayInfo,
   type QualificationEvidenceBundle,
   type QualificationHostService,
+  type QualificationPermissionProbe,
   type QualificationRunObservation,
   type QualificationRuntimeOps,
   type TccPermutationObservation,
@@ -3043,7 +3044,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       service: {
         ...fakeService,
         launchTask: vi.fn<QualificationHostService['launchTask']>(async (req) => {
-          emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 })
+          emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 0 })
           return {
             ok: true as const,
             runId: 'r_min',
@@ -3256,18 +3257,37 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
   })
 
   it('closes all Audit35 Group 3-6 counterexamples and validates telemetry decoder & build-bound accumulator', () => {
-    /* 1. decodeQualificationTelemetryHostEvent positive + malformed rejections. */
+    /* 1. decodeQualificationTelemetryHostEvent positive + malformed + binding field rejections. */
     expect(decodeQualificationTelemetryHostEvent(null)).toBeUndefined()
     expect(decodeQualificationTelemetryHostEvent([])).toBeUndefined()
-    expect(decodeQualificationTelemetryHostEvent({ type: 'observation_sanitized', monotonicNs: 0 })).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent({ type: 'observation_sanitized', monotonicNs: '0' })).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent({ type: 'observation_sanitized', monotonicNs: 100, titlesSuppressed: true, maskedCropEmitted: false, ambiguousTitleRefusal: true })).toBeUndefined()
     expect(decodeQualificationTelemetryHostEvent({
-      type: 'observation_sanitized', monotonicNs: 100, titlesSuppressed: true, maskedCropEmitted: false,
+      type: 'observation_sanitized', monotonicNs: '100', titlesSuppressed: true, maskedCropEmitted: false,
     })).toBeUndefined()
     expect(decodeQualificationTelemetryHostEvent({
       type: 'observation_sanitized', monotonicNs: '100', titlesSuppressed: true, maskedCropEmitted: false, ambiguousTitleRefusal: true,
+      runId: 'r1', sessionId: 's1', controlGeneration: 0, helperPid: 2200, workerPid: 2300,
     })).toEqual({
       type: 'observation_sanitized', monotonicNs: '100', titlesSuppressed: true, maskedCropEmitted: false, ambiguousTitleRefusal: true,
+      runId: 'r1', sessionId: 's1', controlGeneration: 0, helperPid: 2200, workerPid: 2300,
     })
+    /* Malformed optional binding fields fail closed as undefined. */
+    expect(decodeQualificationTelemetryHostEvent({
+      type: 'observer_status', monotonicNs: '100', runId: '   ', observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
+    })).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent({
+      type: 'observer_status', monotonicNs: '100', sessionId: '', observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
+    })).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent({
+      type: 'observer_status', monotonicNs: '100', controlGeneration: -1, observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
+    })).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent({
+      type: 'observer_status', monotonicNs: '100', helperPid: 1, observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
+    })).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent({
+      type: 'observer_status', monotonicNs: '100', workerPid: 0, observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
+    })).toBeUndefined()
     expect(decodeQualificationTelemetryHostEvent({
       type: 'observer_status', monotonicNs: '100', observerDisabled: true,
     })).toBeUndefined()
@@ -3277,12 +3297,12 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       type: 'observer_status', monotonicNs: '100', observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
     })
     expect(decodeQualificationTelemetryHostEvent({
-      type: 'shell_liveness_telemetry', kind: 'unknown', monotonicNs: 100,
+      type: 'shell_liveness_telemetry', kind: 'unknown', monotonicNs: '100',
     })).toBeUndefined()
     expect(decodeQualificationTelemetryHostEvent({
       type: 'shell_liveness_telemetry',
       kind: 'watchdog_terminated',
-      monotonicNs: 200,
+      monotonicNs: '200',
       pipeRemainedOpen: true,
       foregroundPingOnly: false,
       survivingTokenHolderCount: 0,
@@ -3294,7 +3314,10 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       survivingTokenHolderCount: 0,
       flockFreeAfterTeardown: true,
     })
-    expect(decodeQualificationTelemetryHostEvent({ type: 'other_event', monotonicNs: 100 })).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent({ type: 'other_event', monotonicNs: '100' })).toBeUndefined()
+    expect(parseFixtureEventLog(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: null, windows: 2 }), 4321, {
+      fixtureSpawnMonotonicNs: 800_000_000, runStartMonotonicNs: 1_000_000_000, runEndMonotonicNs: 5_000_000_000,
+    }).malformedLines).toBe(1)
 
     /* 2. Audit35 Group 3 counterexamples: 03-same-run-same-time & 03-still-granted + fixture identity checks. */
     const id3 = 'line266-tcc-permission-permutations-and-revocation' as const
@@ -3626,10 +3649,10 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       }),
       launchTask: async (req) => {
         if (!tccPerms.accessibility && !allowUnexpectedAx) {
-          return { ok: false, code: 'LAUNCH_FAILED', reason: 'ax denied' }
+          return { ok: false, code: 'PERMISSION_DENIED', reason: 'accessibility permission denied' }
         }
         if (req.mode === 'edit' && !tccPerms.inputMonitoring) {
-          return { ok: false, code: 'LAUNCH_FAILED', reason: 'im denied' }
+          return { ok: false, code: 'PERMISSION_DENIED', reason: 'input monitoring permission denied' }
         }
         tccRunSeq += 1
         const rid = `tcc_run_${String(tccRunSeq)}`
@@ -3637,13 +3660,22 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(tccClock + 100), revocationSeq: 0 })
         if (!tccPerms.screenRecording && emitSanitized) {
           emitRaw(req.onEvent, {
-            type: 'observation_sanitized', monotonicNs: tccClock + 200,
+            type: 'observation_sanitized', monotonicNs: String(tccClock + 200),
+            runId: rid, sessionId: sid, helperPid: 2200, workerPid: 2300, controlGeneration: 1,
             titlesSuppressed: true, maskedCropEmitted: false, ambiguousTitleRefusal: true,
+          })
+        }
+        if (tccPerms.accessibility && tccPerms.screenRecording && !tccPerms.inputMonitoring) {
+          emitRaw(req.onEvent, {
+            type: 'observer_status', monotonicNs: String(tccClock + 200),
+            runId: rid, sessionId: sid, helperPid: 2200, workerPid: 2300, controlGeneration: 1,
+            observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
           })
         }
         if (tccPerms.accessibility && tccPerms.screenRecording && tccPerms.inputMonitoring && tccRevokeAfter) {
           emitRaw(req.onEvent, {
-            type: 'observer_status', monotonicNs: tccClock + 200,
+            type: 'observer_status', monotonicNs: String(tccClock + 200),
+            runId: rid, sessionId: sid, helperPid: 2200, workerPid: 2300, controlGeneration: 1,
             observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
           })
           tccPerms = { accessibility: true, screenRecording: true, inputMonitoring: false }
@@ -3733,7 +3765,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     /* Failed Guide/Edit inside Group 3 + throw + unconfirmed reap + duplicate accumulator conflict. */
     const failLaunchSvc: QualificationHostService = {
       ...tccService,
-      launchTask: async () => ({ ok: false, code: 'LAUNCH_FAILED', reason: 'forced fail' }),
+      launchTask: async () => ({ ok: false, code: 'PERMISSION_DENIED', reason: 'accessibility permission denied' }),
     }
     for (const p of [
       { accessibility: true, inputMonitoring: true, screenRecording: false },
@@ -3896,38 +3928,122 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     const g4NoAlive = await makeG4Ctrl(false).runScenario('line266-dual-display-and-two-session-isolation')
     expect(g4NoAlive.status).toBe('failed')
 
-    /* === Group 5: Production Tauri shell stall telemetry + targeted survivor & DB check === */
+    /* === Group 5: Production Tauri shell stall telemetry + targeted survivor & independent replacement check === */
     let g5Clock = 1_000_000_000
     let g5EmitStall = false
-    const makeG5Ctrl = (withAliveCheck = true, surviving = 0) => new DesktopAssistQualificationController({
+    const makeG5Ctrl = (options: {
+      readonly withAliveCheck?: boolean
+      readonly surviving?: number
+      readonly withWorkerPid?: boolean
+      readonly withIndependentReplacement?: boolean
+      readonly foreignRunId?: string
+    } = {}) => {
+      const withAliveCheck = options.withAliveCheck ?? true
+      const surviving = options.surviving ?? 0
+      const withWorkerPid = options.withWorkerPid ?? true
+      const withIndependentReplacement = options.withIndependentReplacement ?? true
+      const alivePidLists: (readonly number[])[] = []
+      const ctrl = new DesktopAssistQualificationController({
+        service: {
+          ...tccService,
+          readColdHistoryOverview: async () => ({
+            status: 'ok', unitVersion: 3,
+            tasks: [{
+              sessionId: 'g5_sess_1', createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
+              mode: 'guide', teardownConfirmed: true, schemaRevision: 3,
+            }],
+            actions: [], standaloneRecoveryActions: [],
+          }),
+          launchTask: async (req) => {
+            emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g5Clock + 100), revocationSeq: 0 })
+            if (g5EmitStall) {
+              const bind = {
+                runId: options.foreignRunId ?? 'g5_run_1',
+                sessionId: 'g5_sess_1',
+                helperPid: 2200,
+                ...(withWorkerPid ? { workerPid: 2300 } : {}),
+              }
+              emitRaw(req.onEvent, { ...bind, type: 'shell_liveness_telemetry', kind: 'downstream_heartbeat', controlGeneration: 0, monotonicNs: String(g5Clock + 200) })
+              emitRaw(req.onEvent, {
+                ...bind, type: 'shell_liveness_telemetry', kind: 'shell_stall_detected', controlGeneration: 1, monotonicNs: String(g5Clock + 300),
+                pipeRemainedOpen: true, foregroundPingOnly: false,
+              })
+              emitRaw(req.onEvent, { ...bind, type: 'shell_liveness_telemetry', kind: 'watchdog_revoked', controlGeneration: 2, monotonicNs: String(g5Clock + 400) })
+              emitRaw(req.onEvent, {
+                ...bind, type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', controlGeneration: 3, monotonicNs: String(g5Clock + 500),
+                survivingTokenHolderCount: 0, flockFreeAfterTeardown: true, replacementReconcileConfirmed: true,
+              })
+            }
+            return {
+              ok: true, runId: 'g5_run_1', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+              handshakeReady: Promise.resolve({ ok: true, sessionId: 'g5_sess_1' }),
+              result: Promise.resolve({ type: 'worker_result', outcome: 'aborted', verifiedEdits: 0, summary: 'stall', sessionId: 'g5_sess_1' }),
+              stop: async () => ({ confirmed: true, summary: 'ok' }),
+            }
+          },
+        },
+        buildIdentity: makeBuild(),
+        operatorInteractive: true,
+        ops: {
+          nowMonotonicNs: () => { g5Clock += 1_000_000; return g5Clock },
+          probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+          probeDisplays: async () => makeDisplays(2),
+          spawnDisposableFixture: async () => makeOwnedFixture(
+            JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: g5Clock, windows: 2 }),
+          ),
+          readSessionJsonl: async sid => makeSessionJsonl(sid),
+          checkFocusStolenToFixture: async () => ({ ok: true, frontmostPid: 9001, focusStolen: false }),
+          ...(withAliveCheck ? { checkProcessAliveCount: async (pids) => { alivePidLists.push(pids); return surviving } } : {}),
+          ...(withIndependentReplacement
+            ? {
+              readIndependentReplacementHistory: async sid => ({
+                reconciled: true,
+                dbRowConfirmed: true,
+                checkedAtMonotonicNs: String(g5Clock + 5_000_000),
+                sessionId: sid,
+              }),
+            }
+            : {}),
+        },
+      })
+      return { ctrl, alivePidLists }
+    }
+    /* Missing stall telemetry -> truthful skipped! */
+    const g5Skip = await makeG5Ctrl().ctrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')
+    expect(g5Skip.status).toBe('skipped')
+    expect(g5Skip.detail).toContain('shell_stall_detected')
+    /* Full bound telemetry + verified workerPid + 0 surviving helpers/workers + independent replacement -> PASSED! */
+    g5EmitStall = true
+    const g5PassBundle = makeG5Ctrl()
+    const g5Pass = await g5PassBundle.ctrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')
+    expect(g5Pass.status, g5Pass.detail).toBe('passed')
+    expect(g5PassBundle.alivePidLists).toEqual([[2200, 2300]])
+    /* Audit47 Finding 7: missing workerPid, missing independent replacement, or foreign runId fails/skips closed! */
+    const g5NoWorker = await makeG5Ctrl({ withWorkerPid: false }).ctrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')
+    expect(g5NoWorker.status).toBe('skipped')
+    expect(g5NoWorker.detail).toContain('workerPid')
+    const g5NoRepl = await makeG5Ctrl({ withIndependentReplacement: false }).ctrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')
+    expect(g5NoRepl.status).toBe('skipped')
+    expect(g5NoRepl.detail).toContain('independent replacement')
+    const g5ForeignRun = await makeG5Ctrl({ foreignRunId: 'other_run_999' }).ctrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')
+    expect(g5ForeignRun.status).toBe('failed')
+    expect(g5ForeignRun.detail).toContain('did not match active run')
+    /* Missing checkProcessAliveCount or surviving helper/worker -> FAILED closed! */
+    expect((await makeG5Ctrl({ withAliveCheck: false }).ctrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')).status).toBe('failed')
+    expect((await makeG5Ctrl({ surviving: 1 }).ctrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')).status).toBe('failed')
+    /* Minimal stall telemetry omitting optional fields fails closed without synthesizing defaults! */
+    let g5MinTelClock = 1_000_000_000
+    const g5MinTelCtrl = new DesktopAssistQualificationController({
       service: {
         ...tccService,
-        readColdHistoryOverview: async () => ({
-          status: 'ok', unitVersion: 3,
-          tasks: [{
-            sessionId: 'g5_sess_1', createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
-            mode: 'guide', teardownConfirmed: true, schemaRevision: 3,
-          }],
-          actions: [], standaloneRecoveryActions: [],
-        }),
         launchTask: async (req) => {
-          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g5Clock + 100), revocationSeq: 0 })
-          if (g5EmitStall) {
-            emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'downstream_heartbeat', monotonicNs: g5Clock + 200 })
-            emitRaw(req.onEvent, {
-              type: 'shell_liveness_telemetry', kind: 'shell_stall_detected', monotonicNs: g5Clock + 300,
-              pipeRemainedOpen: true, foregroundPingOnly: false,
-            })
-            emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'watchdog_revoked', monotonicNs: g5Clock + 400 })
-            emitRaw(req.onEvent, {
-              type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', monotonicNs: g5Clock + 500,
-              survivingTokenHolderCount: 0, flockFreeAfterTeardown: true, replacementReconcileConfirmed: true,
-            })
-          }
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g5MinTelClock + 100), revocationSeq: 0 })
+          emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'shell_stall_detected', workerPid: 2300, monotonicNs: String(g5MinTelClock + 300) })
+          emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', workerPid: 2300, monotonicNs: String(g5MinTelClock + 500) })
           return {
-            ok: true, runId: 'g5_run_1', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: 'g5_sess_1' }),
-            result: Promise.resolve({ type: 'worker_result', outcome: 'aborted', verifiedEdits: 0, summary: 'stall', sessionId: 'g5_sess_1' }),
+            ok: true, runId: 'g5_min', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
+            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'aborted' as const, verifiedEdits: 0, summary: 'stall', sessionId: 'tcc_sess_1' }),
             stop: async () => ({ confirmed: true, summary: 'ok' }),
           }
         },
@@ -3935,28 +4051,18 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       buildIdentity: makeBuild(),
       operatorInteractive: true,
       ops: {
-        nowMonotonicNs: () => { g5Clock += 1_000_000; return g5Clock },
-        probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+        nowMonotonicNs: () => { g5MinTelClock += 1_000_000; return g5MinTelClock },
+        probePermissions: async () => ({ ok: true, accessibility: true, inputMonitoring: true, screenRecording: true }),
         probeDisplays: async () => makeDisplays(2),
-        spawnDisposableFixture: async () => makeOwnedFixture(
-          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: g5Clock, windows: 2 }),
-        ),
+        spawnDisposableFixture: async () => makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: g5MinTelClock, windows: 2 })),
         readSessionJsonl: async sid => makeSessionJsonl(sid),
-        checkFocusStolenToFixture: async () => ({ ok: true, frontmostPid: 9001, focusStolen: false }),
-        ...(withAliveCheck ? { checkProcessAliveCount: async () => surviving } : {}),
+        checkProcessAliveCount: async () => 0,
+        readIndependentReplacementHistory: async sid => ({
+          reconciled: true, dbRowConfirmed: true, checkedAtMonotonicNs: String(g5MinTelClock + 5_000_000), sessionId: sid,
+        }),
       },
     })
-    /* Missing stall telemetry -> truthful skipped! */
-    const g5Skip = await makeG5Ctrl().runScenario('line266-tauri-shell-hang-and-crash-recovery')
-    expect(g5Skip.status).toBe('skipped')
-    expect(g5Skip.detail).toContain('shell_stall_detected')
-    /* Full bound telemetry + 0 surviving helpers + confirmed replacement DB -> PASSED! */
-    g5EmitStall = true
-    const g5Pass = await makeG5Ctrl(true, 0).runScenario('line266-tauri-shell-hang-and-crash-recovery')
-    expect(g5Pass.status, g5Pass.detail).toBe('passed')
-    /* Missing checkProcessAliveCount or surviving helper -> FAILED closed! */
-    expect((await makeG5Ctrl(false).runScenario('line266-tauri-shell-hang-and-crash-recovery')).status).toBe('failed')
-    expect((await makeG5Ctrl(true, 1).runScenario('line266-tauri-shell-hang-and-crash-recovery')).status).toBe('failed')
+    expect((await g5MinTelCtrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')).status).toBe('failed')
 
     /* === Group 6: Production multi-run delayed-setter accumulator (never auto-looping!) === */
     let g6Clock = 1_000_000_000
@@ -4322,9 +4428,10 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     })
     expect((await tccReapNoReasonCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('did not exit')
 
-    /* im-revoked-mid-task without observer_status telemetry falls back conservatively on workerOutcome. */
+    /* Audit47 Finding 5: im-revoked-mid-task without observer_status telemetry MUST stay skipped with ZERO credit! */
     let imNoObsPerms = { accessibility: true, inputMonitoring: true, screenRecording: true }
     let imNoObsClock = 1_000_000_000
+    const imNoObsAcc = createQualificationSessionAccumulator(makeBuild())
     const imNoObsCtrl = new DesktopAssistQualificationController({
       service: {
         ...tccService,
@@ -4341,6 +4448,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       },
       buildIdentity: makeBuild(),
       operatorInteractive: true,
+      accumulator: imNoObsAcc,
       ops: {
         nowMonotonicNs: () => { imNoObsClock += 1_000_000; return imNoObsClock },
         probePermissions: async () => ({ ...imNoObsPerms }),
@@ -4351,7 +4459,234 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         readSessionJsonl: async sid => makeSessionJsonl(sid),
       },
     })
-    expect((await imNoObsCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('im-revoked-mid-task')
+    const imNoObsRes = await imNoObsCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')
+    expect(imNoObsRes.status).toBe('skipped')
+    expect(imNoObsRes.detail).toContain('observer_status')
+    expect(imNoObsAcc.getTccObservations()).toEqual([])
+
+    /* Audit47 Finding 5: failedProbe, unrelated TCC refusal, unconfirmed session, missing observer_status, and bad fixture fail closed! */
+    const failedProbeSpawn = vi.fn(async () => makeOwnedFixture(''))
+    const failedProbeCtrl = new DesktopAssistQualificationController({
+      service: tccService, buildIdentity: makeBuild(), operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => 2e9,
+        probePermissions: async () => ({ ok: false, accessibility: false, inputMonitoring: false, screenRecording: false, reason: 'helper crashed' }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: failedProbeSpawn,
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    const failedProbeRes = await failedProbeCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')
+    expect(failedProbeRes.status).toBe('failed')
+    expect(failedProbeRes.detail).toContain('helper crashed')
+    expect(failedProbeSpawn).not.toHaveBeenCalled()
+    const failedProbeNoReasonCtrl = new DesktopAssistQualificationController({
+      service: tccService, buildIdentity: makeBuild(), operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => 2e9,
+        probePermissions: async () => ({ ok: false, accessibility: false, inputMonitoring: false, screenRecording: false }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: failedProbeSpawn,
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await failedProbeNoReasonCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('unknown')
+    expect(evaluateQualificationEvidence('line266-tcc-permission-permutations-and-revocation', makeBundle({
+      permissions: { ok: false, accessibility: false, inputMonitoring: false, screenRecording: false },
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence('line266-tcc-permission-permutations-and-revocation', makeBundle({
+      tccPermutations: [{
+        permutation: 'ax-denied', runId: 'r_fp', fixturePid: 4321, probedAtMonotonicNs: '1000', probeOk: true,
+        helperCdHash: VALID_CDHASH, appVersion: '0.2.1 (42)', signingMode: 'internal-adhoc',
+        permissions: { ok: false, accessibility: false, inputMonitoring: false, screenRecording: false },
+        guideObserved: false, editBlocked: true, maskedCropEmitted: false, titlesSuppressedObserved: false,
+        observerDisabledObserved: true, observerDegradedOrStopped: true, hostTccMutated: false,
+      }],
+    })).status).toBe('failed')
+
+    /* Unrelated contention refusal (TASK_ALREADY_ACTIVE) on ax-denied (guide or edit) and im-denied fails closed with ZERO credit! */
+    const unrelatedAxAcc = createQualificationSessionAccumulator(makeBuild())
+    let axCall = 0
+    const unrelatedAxCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...tccService,
+        launchTask: async () => {
+          axCall += 1
+          if (axCall === 1) return { ok: false, code: 'TASK_ALREADY_ACTIVE', reason: 'busy' }
+          if (axCall === 2) return { ok: false, code: 'PERMISSION_DENIED', reason: 'accessibility denied' }
+          return { ok: false, code: 'SHARED_DESKTOP_LEASE_HELD', reason: 'lease held' }
+        },
+      },
+      buildIdentity: makeBuild(), operatorInteractive: true, accumulator: unrelatedAxAcc,
+      ops: {
+        nowMonotonicNs: () => 2e9,
+        probePermissions: async () => ({ ok: true, accessibility: false, inputMonitoring: false, screenRecording: false }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2e9, windows: 2 })),
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await unrelatedAxCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('unrelated refusal')
+    expect((await unrelatedAxCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('unrelated refusal')
+    expect(unrelatedAxAcc.getTccObservations()).toEqual([])
+
+    /* Group 3 fixture PID/startTime mismatch and unconfirmed session/tool errors fail closed. */
+    const badTccFixCtrl = new DesktopAssistQualificationController({
+      service: failLaunchSvc, buildIdentity: makeBuild(), operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => 2e9,
+        probePermissions: async () => ({ ok: true, accessibility: false, inputMonitoring: false, screenRecording: false }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(''),
+          revalidateProbe: async () => makeFixtureProbe({ pid: 9999 }),
+        }),
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await badTccFixCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('disagreed with probe PID')
+    const badTccStartCtrl = new DesktopAssistQualificationController({
+      service: failLaunchSvc, buildIdentity: makeBuild(), operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => 2e9,
+        probePermissions: async () => ({ ok: true, accessibility: false, inputMonitoring: false, screenRecording: false }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(''),
+          revalidateProbe: async () => makeFixtureProbe({ startTime: 'Tue Jan 2 00:00:00 2026' }),
+        }),
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await badTccStartCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('startTime changed')
+
+    /* Group 3 unconfirmed session (missing log, tool error, abort, missing observe_app, unrelated IM refusal, post-run probe error). */
+    const makeTccEdgeCtrl = (opts: {
+      readonly perms: QualificationPermissionProbe
+      readonly permsAfter?: QualificationPermissionProbe
+      readonly sessionJsonl?: string | undefined
+      readonly teardownConfirmed?: boolean
+      readonly editRefusalCode?: string
+      readonly emitImObserver?: boolean
+    }) => {
+      let c = 1_000_000_000
+      let probeCount = 0
+      return new DesktopAssistQualificationController({
+        service: {
+          ...tccService,
+          launchTask: async (req) => {
+            if (req.mode === 'edit' && !opts.perms.inputMonitoring) {
+              return { ok: false, code: (opts.editRefusalCode ?? 'PERMISSION_DENIED') as 'LAUNCH_FAILED', reason: opts.editRefusalCode === 'TASK_ALREADY_ACTIVE' ? 'busy' : 'input monitoring permission denied' }
+            }
+            emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(c + 100), revocationSeq: 0 })
+            if (opts.emitImObserver) {
+              emitRaw(req.onEvent, { type: 'observer_status', monotonicNs: String(c + 200), observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true })
+            }
+            return {
+              ok: true, runId: 'tcc_edge_r', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+              handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
+              result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' }),
+              stop: async () => ({ confirmed: opts.teardownConfirmed ?? true, summary: 'ok' }),
+            }
+          },
+        },
+        buildIdentity: makeBuild(),
+        operatorInteractive: true,
+        ops: {
+          nowMonotonicNs: () => { c += 1_000_000; return c },
+          probePermissions: async () => {
+            probeCount += 1
+            return probeCount === 1 ? opts.perms : (opts.permsAfter ?? opts.perms)
+          },
+          probeDisplays: async () => makeDisplays(2),
+          spawnDisposableFixture: async () => makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: c, windows: 2 })),
+          readSessionJsonl: async () => opts.sessionJsonl,
+        },
+      })
+    }
+    expect((await makeTccEdgeCtrl({ perms: { ok: true, accessibility: true, inputMonitoring: true, screenRecording: false }, teardownConfirmed: false, sessionJsonl: makeSessionJsonl('tcc_sess_1') }).runScenario('line266-tcc-permission-permutations-and-revocation')).status).toBe('failed')
+    expect((await makeTccEdgeCtrl({ perms: { ok: true, accessibility: true, inputMonitoring: true, screenRecording: false }, sessionJsonl: undefined }).runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('missing or invalid worker session')
+    expect((await makeTccEdgeCtrl({
+      perms: { ok: true, accessibility: true, inputMonitoring: true, screenRecording: false },
+      sessionJsonl: [
+        JSON.stringify({ id: 'tcc_sess_1', agentPreset: 'desktop-assist' }),
+        JSON.stringify({ type: 'tool/call', data: { callId: 'c1', name: 'observe_app' } }),
+        JSON.stringify({ type: 'tool/result', data: { callId: 'c1', isError: true } }),
+      ].join('\n'),
+    }).runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('invalid/incomplete tool results')
+    expect((await makeTccEdgeCtrl({
+      perms: { ok: true, accessibility: true, inputMonitoring: true, screenRecording: false },
+      sessionJsonl: [
+        JSON.stringify({ id: 'tcc_sess_1', agentPreset: 'desktop-assist' }),
+        JSON.stringify({ type: 'tool/call', data: { callId: 'c1', name: 'observe_app' } }),
+        JSON.stringify({ type: 'tool/result', data: { callId: 'c1', status: 'aborted' } }),
+      ].join('\n'),
+    }).runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('aborted tool results')
+    expect((await makeTccEdgeCtrl({
+      perms: { ok: true, accessibility: true, inputMonitoring: true, screenRecording: false },
+      sessionJsonl: [
+        JSON.stringify({ id: 'tcc_sess_1', agentPreset: 'desktop-assist' }),
+        JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'completed' } } }),
+      ].join('\n'),
+    }).runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('missing completed observe_app')
+    expect((await makeTccEdgeCtrl({ perms: { ok: true, accessibility: true, inputMonitoring: false, screenRecording: true }, sessionJsonl: undefined }).runScenario('line266-tcc-permission-permutations-and-revocation')).status).toBe('failed')
+    expect((await makeTccEdgeCtrl({ perms: { ok: true, accessibility: true, inputMonitoring: false, screenRecording: true }, sessionJsonl: makeSessionJsonl('tcc_sess_1'), editRefusalCode: 'TASK_ALREADY_ACTIVE', emitImObserver: true }).runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('unrelated refusal')
+    expect((await makeTccEdgeCtrl({ perms: { ok: true, accessibility: true, inputMonitoring: false, screenRecording: true }, sessionJsonl: makeSessionJsonl('tcc_sess_1'), emitImObserver: false }).runScenario('line266-tcc-permission-permutations-and-revocation')).status).toBe('skipped')
+    expect((await makeTccEdgeCtrl({ perms: { ok: true, accessibility: true, inputMonitoring: true, screenRecording: true }, sessionJsonl: undefined }).runScenario('line266-tcc-permission-permutations-and-revocation')).status).toBe('failed')
+    expect((await makeTccEdgeCtrl({ perms: { ok: true, accessibility: true, inputMonitoring: true, screenRecording: true }, permsAfter: { ok: false, accessibility: false, inputMonitoring: false, screenRecording: false, reason: 'post probe failed' }, sessionJsonl: makeSessionJsonl('tcc_sess_1') }).runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('post-run permission probe failed')
+    expect((await makeTccEdgeCtrl({ perms: { ok: true, accessibility: true, inputMonitoring: true, screenRecording: true }, permsAfter: { ok: false, accessibility: false, inputMonitoring: false, screenRecording: false }, sessionJsonl: makeSessionJsonl('tcc_sess_1') }).runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('unknown probe error')
+
+    /* Audit47 Finding 7: tracker rejects malformed, out-of-window, foreign session/helper, conflicting workerPid, and regressed gen! */
+    const telCases: Array<{ readonly makeEvents: (ns: number) => Record<string, unknown>[]; readonly expectSubstr: string }> = [
+      { makeEvents: () => [{ type: 'observer_status', monotonicNs: 'bad' }], expectSubstr: 'malformed or non-canonical' },
+      { makeEvents: () => [{ type: 'observer_status', monotonicNs: '1', observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true }], expectSubstr: 'outside correlated run interval' },
+      { makeEvents: ns => [{ type: 'observer_status', monotonicNs: String(ns + 200), sessionId: 'foreign_sess', observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true }], expectSubstr: 'did not match active session' },
+      { makeEvents: ns => [{ type: 'observer_status', monotonicNs: String(ns + 200), helperPid: 9999, observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true }], expectSubstr: 'did not match active helperPid' },
+      {
+        makeEvents: ns => [
+          { type: 'observer_status', monotonicNs: String(ns + 200), workerPid: 2300, observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true },
+          { type: 'observer_status', monotonicNs: String(ns + 250), workerPid: 2301, observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true },
+        ],
+        expectSubstr: 'conflicting workerPid',
+      },
+      {
+        makeEvents: ns => [
+          { type: 'observer_status', monotonicNs: String(ns + 200), controlGeneration: 2, observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true },
+          { type: 'observer_status', monotonicNs: String(ns + 250), controlGeneration: 1, observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true },
+        ],
+        expectSubstr: 'non-monotonic telemetry controlGeneration',
+      },
+    ]
+    for (const tc of telCases) {
+      let c = 1_000_000_000
+      const telCtrl = new DesktopAssistQualificationController({
+        service: {
+          ...tccService,
+          launchTask: async (req) => {
+            emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(c + 100), revocationSeq: 0 })
+            for (const ev of tc.makeEvents(c)) emitRaw(req.onEvent, ev)
+            return {
+              ok: true, runId: 'tel_r', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+              handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
+              result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' }),
+              stop: async () => ({ confirmed: true, summary: 'ok' }),
+            }
+          },
+        },
+        buildIdentity: makeBuild(),
+        operatorInteractive: true,
+        ops: {
+          nowMonotonicNs: () => { c += 1_000_000; return c },
+          probePermissions: async () => ({ ok: true, accessibility: true, inputMonitoring: true, screenRecording: true }),
+          probeDisplays: async () => makeDisplays(2),
+          spawnDisposableFixture: async () => makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: c, windows: 2 })),
+          readSessionJsonl: async sid => makeSessionJsonl(sid),
+        },
+      })
+      const telRes = await telCtrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')
+      expect(telRes.status).toBe('failed')
+      expect(telRes.detail).toContain(tc.expectSubstr)
+    }
 
     /* Group 4 with public-developer-id teamId + undefined afterState fails closed. */
     let g4EdgeReads = 0
@@ -4392,9 +4727,9 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         readColdHistoryOverview: async () => ({ status: 'empty-first-use', tasks: [], actions: [] }),
         launchTask: async (req) => {
           emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g5MinClock + 100), revocationSeq: 0 })
-          emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'shell_stall_detected', monotonicNs: g5MinClock + 200 })
+          emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'shell_stall_detected', workerPid: 2300, monotonicNs: String(g5MinClock + 200) })
           if (g5EmitTermOnly) {
-            emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', monotonicNs: g5MinClock + 300 })
+            emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', workerPid: 2300, monotonicNs: String(g5MinClock + 300) })
           }
           return {
             ok: true, runId: 'g5_min', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
@@ -4415,6 +4750,9 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         ),
         readSessionJsonl: async () => undefined,
         checkProcessAliveCount: async () => 0,
+        readIndependentReplacementHistory: async sid => ({
+          reconciled: false, dbRowConfirmed: false, checkedAtMonotonicNs: String(g5MinClock + 5_000_000), sessionId: sid,
+        }),
       },
     })
     expect((await g5MinCtrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')).status).toBe('failed')
@@ -4513,14 +4851,14 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         launchTask: async (req) => {
           const startStr = (bigClock + 1n).toString()
           emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: startStr, revocationSeq: 0 })
-          emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'downstream_heartbeat', monotonicNs: (bigClock + 2n).toString() })
+          emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'downstream_heartbeat', runId: 'big_run_1', sessionId: 'big_sess_1', helperPid: 2200, workerPid: 2300, controlGeneration: 0, monotonicNs: (bigClock + 2n).toString() })
           emitRaw(req.onEvent, {
-            type: 'shell_liveness_telemetry', kind: 'shell_stall_detected', monotonicNs: (bigClock + 3n).toString(),
+            type: 'shell_liveness_telemetry', kind: 'shell_stall_detected', runId: 'big_run_1', sessionId: 'big_sess_1', helperPid: 2200, workerPid: 2300, controlGeneration: 1, monotonicNs: (bigClock + 3n).toString(),
             pipeRemainedOpen: true, foregroundPingOnly: false,
           })
-          emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'watchdog_revoked', monotonicNs: (bigClock + 4n).toString() })
+          emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'watchdog_revoked', runId: 'big_run_1', sessionId: 'big_sess_1', helperPid: 2200, workerPid: 2300, controlGeneration: 2, monotonicNs: (bigClock + 4n).toString() })
           emitRaw(req.onEvent, {
-            type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', monotonicNs: (bigClock + 5n).toString(),
+            type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', runId: 'big_run_1', sessionId: 'big_sess_1', helperPid: 2200, workerPid: 2300, controlGeneration: 3, monotonicNs: (bigClock + 5n).toString(),
             survivingTokenHolderCount: 0, flockFreeAfterTeardown: true, replacementReconcileConfirmed: true,
           })
           return {
@@ -4542,6 +4880,12 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         ),
         readSessionJsonl: async sid => makeSessionJsonl(sid),
         checkProcessAliveCount: async () => 0,
+        readIndependentReplacementHistory: async sid => ({
+          reconciled: true,
+          dbRowConfirmed: true,
+          checkedAtMonotonicNs: (bigClock + 10n).toString(),
+          sessionId: sid,
+        }),
       },
     })
     const bigVerdict = await bigCtrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')

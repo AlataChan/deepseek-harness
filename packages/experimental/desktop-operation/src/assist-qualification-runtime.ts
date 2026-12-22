@@ -557,26 +557,64 @@ export function createDarwinQualificationRuntimeOps(
         env: {},
       })
       if (res.status !== 0) {
-        return Promise.resolve({ accessibility: false, inputMonitoring: false, screenRecording: false })
+        return Promise.resolve({
+          ok: false,
+          accessibility: false,
+          inputMonitoring: false,
+          screenRecording: false,
+          reason: `helper --probe-permissions exited with status ${String(res.status)}`,
+        })
       }
       try {
         const parsed: unknown = JSON.parse(res.stdout)
         if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-          return Promise.resolve({ accessibility: false, inputMonitoring: false, screenRecording: false })
+          return Promise.resolve({
+            ok: false,
+            accessibility: false,
+            inputMonitoring: false,
+            screenRecording: false,
+            reason: 'helper --probe-permissions returned non-object JSON',
+          })
         }
         const obj = parsed as Record<string, unknown>
         if (obj.ok !== true || typeof obj.permissions !== 'object' || obj.permissions === null || Array.isArray(obj.permissions)) {
-          return Promise.resolve({ accessibility: false, inputMonitoring: false, screenRecording: false })
+          return Promise.resolve({
+            ok: false,
+            accessibility: false,
+            inputMonitoring: false,
+            screenRecording: false,
+            reason: 'helper --probe-permissions reported ok!==true or missing permissions object',
+          })
         }
         const p = obj.permissions as Record<string, unknown>
+        if (
+          typeof p.accessibility !== 'boolean'
+          || typeof p.inputMonitoring !== 'boolean'
+          || typeof p.screenRecording !== 'boolean'
+        ) {
+          return Promise.resolve({
+            ok: false,
+            accessibility: false,
+            inputMonitoring: false,
+            screenRecording: false,
+            reason: 'helper --probe-permissions returned non-boolean permission flags',
+          })
+        }
         return Promise.resolve({
-          accessibility: p.accessibility === true,
-          inputMonitoring: p.inputMonitoring === true,
-          screenRecording: p.screenRecording === true,
+          ok: true,
+          accessibility: p.accessibility,
+          inputMonitoring: p.inputMonitoring,
+          screenRecording: p.screenRecording,
         })
       } catch (_probeErr: unknown) {
-        /* Malformed helper --probe-permissions JSON fails closed to all-false permissions. */
-        return Promise.resolve({ accessibility: false, inputMonitoring: false, screenRecording: false })
+        /* Malformed helper --probe-permissions JSON fails closed as probe error (never valid ax-denied). */
+        return Promise.resolve({
+          ok: false,
+          accessibility: false,
+          inputMonitoring: false,
+          screenRecording: false,
+          reason: 'helper --probe-permissions returned malformed JSON',
+        })
       }
     },
 

@@ -887,7 +887,8 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
         spawnSync: () => ({ status: 1, stdout: '', stderr: '' }),
       },
     })
-    expect(await errOps.probePermissions()).toEqual({ accessibility: false, inputMonitoring: false, screenRecording: false })
+    const failedProbeShape = { ok: false, accessibility: false, inputMonitoring: false, screenRecording: false }
+    expect(await errOps.probePermissions()).toMatchObject(failedProbeShape)
     expect(await errOps.probeDisplays()).toEqual([])
     expect(await errOps.checkFocusStolenToFixture!(123)).toMatchObject({ ok: false })
     expect(await errOps.readSessionJsonl('missing-sess')).toBeUndefined()
@@ -899,14 +900,20 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
           .mockReturnValueOnce({ status: 0, stdout: '{bad', stderr: '' })
           .mockReturnValueOnce({ status: 0, stdout: '[]', stderr: '' })
           .mockReturnValueOnce({ status: 0, stdout: JSON.stringify({ ok: false }), stderr: '' })
+          .mockReturnValueOnce({
+            status: 0,
+            stdout: JSON.stringify({ ok: true, permissions: { accessibility: 'yes', inputMonitoring: false, screenRecording: false } }),
+            stderr: '',
+          })
           .mockReturnValueOnce({ status: 0, stdout: 'not-a-pid\n', stderr: '' })
           .mockReturnValueOnce({ status: 0, stdout: '5150\n', stderr: '' })
           .mockReturnValueOnce({ status: 0, stdout: '9999\n', stderr: '' }),
       },
     })
-    expect(await badProbeJsonOps.probePermissions()).toEqual({ accessibility: false, inputMonitoring: false, screenRecording: false })
-    expect(await badProbeJsonOps.probePermissions()).toEqual({ accessibility: false, inputMonitoring: false, screenRecording: false })
-    expect(await badProbeJsonOps.probePermissions()).toEqual({ accessibility: false, inputMonitoring: false, screenRecording: false })
+    expect(await badProbeJsonOps.probePermissions()).toMatchObject(failedProbeShape)
+    expect(await badProbeJsonOps.probePermissions()).toMatchObject(failedProbeShape)
+    expect(await badProbeJsonOps.probePermissions()).toMatchObject(failedProbeShape)
+    expect(await badProbeJsonOps.probePermissions()).toMatchObject(failedProbeShape)
     expect(await badProbeJsonOps.checkFocusStolenToFixture!(5150)).toMatchObject({ ok: false })
     expect(await badProbeJsonOps.checkFocusStolenToFixture!(5150)).toEqual({ ok: true, frontmostPid: 5150, focusStolen: true })
     expect(await badProbeJsonOps.checkFocusStolenToFixture!(5150)).toEqual({ ok: true, frontmostPid: 9999, focusStolen: false })
