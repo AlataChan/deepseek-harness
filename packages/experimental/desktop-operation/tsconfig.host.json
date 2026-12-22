@@ -71,7 +71,10 @@
       "path": "../../llm/llm-deepseek"
     },
     {
-      "path": "../../session/session"
+      "path": "../../identity/anonymous-user-id"
+    },
+    {
+      "path": "../../core/session"
     }
   ]
 }

@@ -142,9 +142,16 @@ export interface DeepSeekAdapterOptions<Connection extends DeepSeekConnectionOpt
   /**
    * Optional pre-dispatch authorization hook invoked after image preparation, message serialization,
    * extension preparation, and header assembly, immediately before every HTTP `fetch` attempt
-   * (including internal retries). Throwing cancels dispatch locally before any network traffic.
+   * (including internal retries). Required when {@link inlineImagesOnly} is true. Synchronous hooks
+   * run without yielding a microtask before `fetch`. Throwing cancels dispatch locally before any
+   * network traffic.
    */
   beforeDispatch?: (request: DeepSeekPreDispatchRequest) => void | Promise<void>
+  /**
+   * Optional synchronous final authorization guard invoked with zero `await` points immediately
+   * before `fetch` (useful when {@link beforeDispatch} is asynchronous).
+   */
+  assertDispatchSync?: () => void
 }
 
 

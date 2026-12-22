@@ -2,8 +2,8 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import { AttachmentId, type AttachmentStore, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { AttachmentId, ImageVariantId, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
 import {
   createAssistantMessage,
@@ -17,7 +17,18 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { DeepSeekAdapter } from '../src/adapter.ts'
 import { resolveAdapterOptions } from '../src/config.ts'
 import type { DeepSeekPreDispatchRequest } from '../src/types.ts'
-import { MODEL, prepareExtensions, server, sse, textEvents } from './helpers.ts'
+import { requestImageStore, server, sse } from './helpers.ts'
+
+const APPROVED_ASSIST_MODEL = 'deepseek-flash'
+
+const assistTextEvents = [
+  { type: 'message_start', message: { id: 'msg_assist_1', model: APPROVED_ASSIST_MODEL, usage: { input_tokens: 12, output_tokens: 1 } } },
+  { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+  { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hello 世界' } },
+  { type: 'content_block_stop', index: 0 },
+  { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } },
+  { type: 'message_stop' },
+]
 
 const cleanup: Array<() => Promise<unknown>> = []
 afterEach(async () => {
@@ -29,56 +40,61 @@ const PNG_1X1 = Buffer.from(
   'base64',
 )
 
-function fakeAttachments(): AttachmentStore {
-  const store: Pick<AttachmentStore, 'readImageRequest'> = {
-    async readImageRequest(ref) {
-      return {
-        attachment: ref,
-        variantId: 'var-1' as never,
-        mediaType: 'image/png',
-        data: PNG_1X1,
-        bytes: PNG_1X1.length,
-        width: 1,
-        height: 1,
-        hasAlpha: false,
-      }
-    },
+const PNG_1X1_BASE64 = PNG_1X1.toString('base64')
+
+function makeImageRef(id: string): ImageAttachmentRef {
+  return {
+    attachmentId: AttachmentId(id),
+    mediaType: 'image/png',
+    bytes: PNG_1X1.length,
+    width: 1,
+    height: 1,
+    name: 'masked-crop.png',
   }
-  return store as AttachmentStore
+}
+
+function makeFakeAttachments() {
+  return requestImageStore(async ref => ({
+    attachment: ref,
+    variantId: ImageVariantId('var-1'),
+    mediaType: 'image/png',
+    data: PNG_1X1,
+    bytes: PNG_1X1.length,
+    width: 1,
+    height: 1,
+    depth: 'uchar',
+    space: 'srgb',
+    hasAlpha: false,
+  }))
 }
 
 describe('DeepSeekAdapter strict inline-only and pre-dispatch gate (desktop-assist)', () => {
-  it('bypasses Files API completely, omits handle text and local paths in user and tool-result images, and runs beforeDispatch', async () => {
+  it('bypasses Files API and prepareExtensions, omits handle text and paths in user and tool-result images, and verifies exact received bytes and headers', async () => {
     const http = await server((res) => {
-      res.end(sse(textEvents))
+      res.end(sse(assistTextEvents))
     })
     cleanup.push(() => http.close())
 
-    const home = await mkdtemp(join(tmpdir(), 'dsh-assist-strict-home-'))
-    cleanup.push(() => rm(home, { recursive: true, force: true }))
+    const dshHome = await mkdtemp(join(tmpdir(), 'dsh-assist-strict-home-'))
+    cleanup.push(() => rm(dshHome, { recursive: true, force: true }))
 
     const inspected: DeepSeekPreDispatchRequest[] = []
-    const imgRef: ImageAttachmentRef = {
-      attachmentId: AttachmentId('att-masked-1'),
-      mediaType: 'image/png',
-      name: 'masked-crop.png',
-    }
+    const resolveImageAccess = vi.fn(() => ({ readonlyPath: '/Users/secret/private/crop.png' }))
+    const prepareExtensionsSpy = vi.fn(async () => ({ fields: { injected_ext: true }, accept: async () => {} }))
+
+    const imgRef = makeImageRef('att-masked-1')
     const toolCallId = ToolCallId('call-obs-1')
 
     const llm = new DeepSeekAdapter({
       options: () => resolveAdapterOptions({
         baseURL: http.url,
-        models: [{ id: MODEL, inputModalities: ['text', 'image'], maxTokens: 4096 }],
+        models: [{ id: APPROVED_ASSIST_MODEL, inputModalities: ['text', 'image'], maxTokens: 4096 }],
       }),
       resolveAuth: async () => ({ headers: { 'x-api-key': 'test-managed-key' } }),
-      resolveUserId: () => 'anon-fixed-id-123' as AnonymousUserId,
-      resolveAttachments: () => fakeAttachments(),
-      /* Even if a path resolver is provided, strict inline mode MUST NOT leak local paths. */
-      resolveImageAccess: () => ({
-        localPath: '/Users/secret/private/crop.png',
-        displayPath: '/Users/secret/private/crop.png',
-      }),
-      prepareExtensions,
+      resolveUserId: () => '11111111-1111-4111-8111-111111111111' as AnonymousUserId,
+      resolveAttachments: () => makeFakeAttachments(),
+      resolveImageAccess,
+      prepareExtensions: prepareExtensionsSpy,
       inlineImagesOnly: true,
       beforeDispatch: (req) => {
         if (!req.url.startsWith('http://127.0.0.1:')) {
@@ -91,7 +107,7 @@ describe('DeepSeekAdapter strict inline-only and pre-dispatch gate (desktop-assi
     const chunks: string[] = []
     for await (const chunk of llm.stream({
       provider: 'deepseek-official',
-      model: MODEL,
+      model: APPROVED_ASSIST_MODEL,
       sessionId: SessionId('sess-assist-1'),
       system: 'Sealed desktop assistance prompt.',
       messages: [
@@ -103,6 +119,7 @@ describe('DeepSeekAdapter strict inline-only and pre-dispatch gate (desktop-assi
           ],
         }),
         createAssistantMessage({
+          source: { provider: 'deepseek-official', model: APPROVED_ASSIST_MODEL },
           content: [{ type: 'tool-call', id: toolCallId, name: 'observe_app', arguments: '{}' }],
         }),
         createToolResultMessage({
@@ -123,67 +140,188 @@ describe('DeepSeekAdapter strict inline-only and pre-dispatch gate (desktop-assi
     expect(http.requests[0]?.path).toBe('/anthropic/v1/messages')
     expect(inspected.length).toBe(1)
 
-    const wire = inspected[0]!
-    expect(wire.headers['x-deepseek-harness-user-id']).toBe('anon-fixed-id-123')
-    expect(wire.headers['x-deepseek-harness-session-id']).toBe('sess-assist-1')
-    expect(wire.headers['anthropic-version']).toBe('2023-06-01')
-    expect(wire.headers['anthropic-beta']).toBeUndefined()
-    expect(wire.headers['x-deepseek-harness-compact']).toBeUndefined()
+    /* Strict mode MUST NOT invoke prepareExtensions or resolveImageAccess at all! */
+    expect(prepareExtensionsSpy).not.toHaveBeenCalled()
+    expect(resolveImageAccess).not.toHaveBeenCalled()
 
-    /* Zero local paths, zero handle text, zero Files API file_id blocks in serialized payload! */
-    expect(wire.payload).not.toContain('/Users/secret')
-    expect(wire.payload).not.toContain('att-masked-1')
-    expect(wire.payload).not.toContain('file_id')
-    expect(wire.payload).toContain('"type":"base64"')
+    /* Assert headers and exact base64 bytes at the receiving loopback endpoint. */
+    const received = http.requests[0]!
+    expect(received.headers['x-deepseek-harness-user-id']).toBe('11111111-1111-4111-8111-111111111111')
+    expect(received.headers['x-deepseek-harness-session-id']).toBe('sess-assist-1')
+    expect(received.headers['anthropic-version']).toBe('2023-06-01')
+    expect(received.headers['anthropic-beta']).toBeUndefined()
+    expect(received.headers['x-deepseek-harness-compact']).toBeUndefined()
 
-    /* Confirm injected read-only resolveUserId did not create any anonymous-user-id file. */
-    expect(existsSync(join(home, 'anonymous-user-id'))).toBe(false)
+    const receivedJson = JSON.stringify(received.body)
+    expect(receivedJson).not.toContain('/Users/secret')
+    expect(receivedJson).not.toContain('att-masked-1')
+    expect(receivedJson).not.toContain('file_id')
+    expect(receivedJson).not.toContain('injected_ext')
+    expect(receivedJson).toContain(`"data":"${PNG_1X1_BASE64}"`)
+
+    /* Both direct user image AND nested tool-result image arrived as base64 only. */
+    const base64Occurrences = receivedJson.split(PNG_1X1_BASE64).length - 1
+    expect(base64Occurrences).toBe(2)
+
+    /* Read-only user ID resolver MUST NOT create `.anonymous-user-id` in isolated DSH_HOME. */
+    expect(existsSync(join(dshHome, '.anonymous-user-id'))).toBe(false)
   })
 
-  it('rejects historical tool-addition/tool-removal blocks and blocks dispatch before fetch when beforeDispatch throws', async () => {
+  it('rejects offloaded image blocks in BOTH direct user messages and nested tool results with zero HTTP requests', async () => {
     const http = await server((res) => {
-      res.end(sse(textEvents))
+      res.end(sse(assistTextEvents))
     })
     cleanup.push(() => http.close())
 
+    const imgRef = makeImageRef('att-offloaded-1')
+    const toolCallId = ToolCallId('call-obs-offload')
+
+    const llm = new DeepSeekAdapter({
+      options: () => resolveAdapterOptions({
+        baseURL: http.url,
+        models: [{ id: APPROVED_ASSIST_MODEL, inputModalities: ['text', 'image'], maxTokens: 4096 }],
+      }),
+      resolveAuth: async () => ({ headers: { 'x-api-key': 'test-key' } }),
+      resolveUserId: () => '11111111-1111-4111-8111-111111111111' as AnonymousUserId,
+      resolveAttachments: () => makeFakeAttachments(),
+      prepareExtensions: async () => ({ fields: {}, accept: async () => {} }),
+      inlineImagesOnly: true,
+      beforeDispatch: () => {},
+    })
+
+    /* 1. Direct user message with `{ type: 'image', offloaded: true }`. */
+    await expect(async () => {
+      for await (const _chunk of llm.stream({
+        provider: 'deepseek-official',
+        model: APPROVED_ASSIST_MODEL,
+        sessionId: SessionId('sess-offload-direct'),
+        messages: [
+          createUserMessage({
+            source: { kind: 'user' },
+            content: [
+              { type: 'text', text: 'Inspect offloaded image' },
+              { type: 'image', attachment: imgRef, offloaded: true },
+            ],
+          }),
+        ],
+      })) { /* consume */ }
+    }).rejects.toThrow(/rejects offloaded image placeholders/)
+    expect(http.requests.length).toBe(0)
+
+    /* 2. Nested tool-result message with `{ type: 'image', offloaded: true }`. */
+    await expect(async () => {
+      for await (const _chunk of llm.stream({
+        provider: 'deepseek-official',
+        model: APPROVED_ASSIST_MODEL,
+        sessionId: SessionId('sess-offload-tool'),
+        messages: [
+          createUserMessage({
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Inspect window' }],
+          }),
+          createAssistantMessage({
+            source: { provider: 'deepseek-official', model: APPROVED_ASSIST_MODEL },
+            content: [{ type: 'tool-call', id: toolCallId, name: 'observe_app', arguments: '{}' }],
+          }),
+          createToolResultMessage({
+            callId: toolCallId,
+            isError: false,
+            content: [
+              { type: 'text', text: '{"ok":true}' },
+              { type: 'image', attachment: imgRef, offloaded: true },
+            ],
+          }),
+        ],
+      })) { /* consume */ }
+    }).rejects.toThrow(/rejects offloaded image placeholders/)
+    expect(http.requests.length).toBe(0)
+  })
+
+  it('rejects strict mode without beforeDispatch, rejects tool-addition, and prevents microtask revocation races', async () => {
+    const http = await server((res) => {
+      res.end(sse(assistTextEvents))
+    })
+    cleanup.push(() => http.close())
+
+    /* 1. Strict mode without beforeDispatch fails closed with zero requests. */
+    const llmNoHook = new DeepSeekAdapter({
+      options: () => resolveAdapterOptions({ baseURL: http.url }),
+      resolveAuth: async () => ({ headers: { 'x-api-key': 'test-key' } }),
+      resolveUserId: () => '11111111-1111-4111-8111-111111111111' as AnonymousUserId,
+      prepareExtensions: async () => ({ fields: {}, accept: async () => {} }),
+      inlineImagesOnly: true,
+    })
+    await expect(async () => {
+      for await (const _chunk of llmNoHook.stream({
+        provider: 'deepseek-official',
+        model: APPROVED_ASSIST_MODEL,
+        sessionId: SessionId('sess-no-hook'),
+        messages: [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] })],
+      })) { /* consume */ }
+    }).rejects.toThrow(/requires a beforeDispatch/)
+    expect(http.requests.length).toBe(0)
+
+    /* 2. Historical tool-addition block is rejected locally (never triggers anthropic-beta). */
     let revoked = false
+    const abortController = new AbortController()
     const llm = new DeepSeekAdapter({
       options: () => resolveAdapterOptions({ baseURL: http.url }),
       resolveAuth: async () => ({ headers: { 'x-api-key': 'test-key' } }),
-      resolveUserId: () => 'anon-fixed-id-123' as AnonymousUserId,
-      prepareExtensions,
+      resolveUserId: () => '11111111-1111-4111-8111-111111111111' as AnonymousUserId,
+      prepareExtensions: async () => ({ fields: {}, accept: async () => {} }),
       inlineImagesOnly: true,
       beforeDispatch: () => {
         if (revoked) throw new LlmError('grant revoked before dispatch', 'ABORTED')
       },
+      assertDispatchSync: () => {
+        if (revoked) throw new LlmError('grant revoked synchronously before fetch', 'ABORTED')
+      },
     })
 
-    /* 1. Historical tool-addition block is rejected locally (never triggers anthropic-beta). */
     await expect(async () => {
       for await (const _chunk of llm.stream({
         provider: 'deepseek-official',
-        model: MODEL,
+        model: APPROVED_ASSIST_MODEL,
         sessionId: SessionId('sess-assist-2'),
         messages: [
           createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }),
-          createDeveloperMessage({ content: [{ type: 'tool-addition', toolName: 'propose_edit' }] }),
+          createDeveloperMessage({
+            source: { kind: 'tool-change', headerId: 'hdr-1' },
+            content: [{ type: 'tool-addition', toolName: 'propose_edit' }],
+          }),
         ],
       })) { /* consume */ }
     }).rejects.toThrow(/fixed-tool strict mode/)
     expect(http.requests.length).toBe(0)
 
-    /* 2. Revocation inside beforeDispatch blocks HTTP transmission completely (0 requests sent). */
-    revoked = true
+    /* 3. Microtask-queued revocation during async beforeDispatch is caught by assertDispatchSync + AbortSignal. */
+    const llmAsyncMicrotask = new DeepSeekAdapter({
+      options: () => resolveAdapterOptions({ baseURL: http.url }),
+      resolveAuth: async () => ({ headers: { 'x-api-key': 'test-key' } }),
+      resolveUserId: () => '11111111-1111-4111-8111-111111111111' as AnonymousUserId,
+      prepareExtensions: async () => ({ fields: {}, accept: async () => {} }),
+      inlineImagesOnly: true,
+      beforeDispatch: async () => {
+        queueMicrotask(() => {
+          revoked = true
+          abortController.abort(new LlmError('microtask revocation', 'ABORTED'))
+        })
+        await Promise.resolve()
+      },
+      assertDispatchSync: () => {
+        if (revoked) throw new LlmError('blocked synchronously after async beforeDispatch', 'ABORTED')
+      },
+    })
+
     await expect(async () => {
-      for await (const _chunk of llm.stream({
+      for await (const _chunk of llmAsyncMicrotask.stream({
         provider: 'deepseek-official',
-        model: MODEL,
-        sessionId: SessionId('sess-assist-2'),
-        messages: [
-          createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }),
-        ],
+        model: APPROVED_ASSIST_MODEL,
+        sessionId: SessionId('sess-assist-microtask'),
+        signal: abortController.signal,
+        messages: [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] })],
       })) { /* consume */ }
-    }).rejects.toThrow(/grant revoked before dispatch/)
+    }).rejects.toThrow(/aborted|revoked|blocked/i)
     expect(http.requests.length).toBe(0)
   })
 })

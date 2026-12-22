@@ -6,7 +6,7 @@
  */
 
 import { DatabaseSync } from 'node:sqlite'
-import { mkdir, open } from 'node:fs/promises'
+import { lstat, mkdir, open } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import type { KvUnitDescriptor } from '@deepseek-ai/dsh-storage'
 import {
@@ -39,6 +39,13 @@ export type AssistActionPhase =
   | 'verified'
   | 'unknown'
 
+/** Durable identity of the original target application instance for post-termination recovery checks. */
+export interface AssistTargetAppInstance {
+  readonly pid: number
+  readonly startTimeMs: number
+  readonly bundleId: string
+}
+
 /** Durable task row written at Start (including guidance-only and zero-edit tasks). */
 export interface AssistTaskRecord {
   readonly sessionId: string
@@ -47,6 +54,7 @@ export interface AssistTaskRecord {
   readonly mode: 'guide' | 'edit'
   readonly teardownConfirmed: boolean
   readonly schemaRevision: number
+  readonly targetAppInstance?: AssistTargetAppInstance
 }
 
 /** Durable action row persisted by the sealed worker before and after helper execution. */
@@ -58,6 +66,8 @@ export interface AssistActionRecord {
   readonly fieldLabel: string
   readonly windowRef: string
   readonly controlRef: string
+  readonly documentId?: string
+  readonly controlIdentifier?: string
   readonly sanitizedEvidence: string
   readonly createdAtMs: number
   readonly updatedAtMs: number
@@ -191,23 +201,28 @@ export function reconcileAssistActionOutcome(
 
 /**
  * Worker-exclusive SQLite writer for `desktop_assist_actions`.
- * Initializes the database, selects WAL, configures `busy_timeout` before first query,
- * runs declared monotonic migrations (`v1 -> v2 -> v3`) preserving unresolved records,
- * and enforces an independent operation deadline around durable writes.
+ * Inspects schema/unit compatibility BEFORE mutating journal mode or tables, configures
+ * `busy_timeout` bounded by the remaining monotonic operation budget before every query/write,
+ * enforces unique task/call identity and immutable terminal transitions, and runs declared
+ * monotonic migrations (`v1 -> v2 -> v3`) preserving unresolved records.
  */
 export class AssistActionsWriter {
   private readonly db: DatabaseSync
   private closed = false
 
-  private constructor(db: DatabaseSync, private readonly defaultDeadlineMs: number) {
+  private constructor(
+    db: DatabaseSync,
+    private readonly actionBusyTimeoutMs: number,
+    private readonly defaultDeadlineMs: number,
+  ) {
     this.db = db
   }
 
   /**
    * Open (or initialize & migrate) the worker-owned `desktop_assist_actions` SQLite database.
    * @param dbPath - absolute database file path under `$DSH_HOME`.
-   * @param actionBusyTimeoutMs - SQLite `busy_timeout` applied before first query.
-   * @param operationDeadlineMs - independent operation timeout bound.
+   * @param actionBusyTimeoutMs - SQLite `busy_timeout` cap applied before each query.
+   * @param operationDeadlineMs - independent monotonic operation timeout bound.
    * @returns initialized {@link AssistActionsWriter}.
    */
   static async open(
@@ -218,7 +233,28 @@ export class AssistActionsWriter {
     if (!Number.isInteger(actionBusyTimeoutMs) || actionBusyTimeoutMs < 1) {
       throw new Error('desktop-assist: actionBusyTimeoutMs must be a positive integer')
     }
+    if (!Number.isInteger(operationDeadlineMs) || operationDeadlineMs < 1) {
+      throw new Error('desktop-assist: operationDeadlineMs must be a positive integer')
+    }
+
+    const deadlineNs = process.hrtime.bigint() + BigInt(operationDeadlineMs) * 1_000_000n
+    const remainingBudgetMs = (): number => {
+      const rem = Number((deadlineNs - process.hrtime.bigint()) / 1_000_000n)
+      if (rem <= 0) {
+        throw new Error(`desktop-assist: AssistActionsWriter.open exceeded operation deadline (${String(operationDeadlineMs)} ms)`)
+      }
+      return rem
+    }
+
     const actual = resolve(dbPath)
+    let existed = false
+    try {
+      const st = await lstat(actual)
+      existed = st.size > 0
+    } catch {
+      existed = false
+    }
+
     await mkdir(dirname(actual), { recursive: true, mode: 0o700 })
     try {
       const handle = await open(actual, 'wx', 0o600)
@@ -231,15 +267,44 @@ export class AssistActionsWriter {
 
     const db = new DatabaseSync(actual)
     try {
-      db.exec(`PRAGMA busy_timeout = ${String(actionBusyTimeoutMs)}`)
-      db.exec('PRAGMA foreign_keys = ON')
-      db.exec('PRAGMA journal_mode = WAL')
-      db.exec('PRAGMA synchronous = FULL')
+      const preflightBusy = Math.max(1, Math.min(actionBusyTimeoutMs, remainingBudgetMs()))
+      db.exec(`PRAGMA busy_timeout = ${String(preflightBusy)}`)
 
+      /* Check schema and unit compatibility BEFORE changing journal_mode or creating any tables. */
       const { user_version: schemaVer } = db.prepare('PRAGMA user_version').get() as { user_version: number }
       if (schemaVer !== 0 && schemaVer !== STORAGE_SQLITE_SCHEMA_VERSION) {
         throw new Error(`desktop-assist: incompatible SQLite schema version ${String(schemaVer)}`)
       }
+      if (existed && schemaVer === STORAGE_SQLITE_SCHEMA_VERSION) {
+        const unitsTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'units'").get() as
+          | { name: string }
+          | undefined
+        if (unitsTable === undefined) {
+          throw new Error('desktop-assist: existing database is missing required units metadata table')
+        }
+        const preUnit = db.prepare('SELECT version FROM units WHERE name = ?').get(DESKTOP_ASSIST_ACTIONS_DOMAIN) as
+          | { version: number }
+          | undefined
+        if (preUnit !== undefined && (preUnit.version > DESKTOP_ASSIST_ACTIONS_VERSION || preUnit.version < 1)) {
+          throw new Error(`desktop-assist: unsupported desktop_assist_actions version ${String(preUnit.version)}`)
+        }
+        if (preUnit === undefined) {
+          for (const table of [tasksTableName(), actionsTableName()]) {
+            const surviving = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) as
+              | { name: string }
+              | undefined
+            if (surviving !== undefined) {
+              throw new Error(`desktop-assist: corrupt database has physical table '${table}' without units metadata row`)
+            }
+          }
+        }
+      }
+
+      const initBusy = Math.max(1, Math.min(actionBusyTimeoutMs, remainingBudgetMs()))
+      db.exec(`PRAGMA busy_timeout = ${String(initBusy)}`)
+      db.exec('PRAGMA foreign_keys = ON')
+      db.exec('PRAGMA journal_mode = WAL')
+      db.exec('PRAGMA synchronous = FULL')
 
       db.exec('BEGIN IMMEDIATE')
       try {
@@ -292,86 +357,154 @@ export class AssistActionsWriter {
         try { db.exec('ROLLBACK') } catch { /* ignore */ }
         throw error
       }
-      return new AssistActionsWriter(db, operationDeadlineMs)
+
+      /* Enforce monotonic deadline on open completion. */
+      remainingBudgetMs()
+      return new AssistActionsWriter(db, actionBusyTimeoutMs, operationDeadlineMs)
     } catch (error: unknown) {
       db.close()
       throw error
     }
   }
 
-  /** Persist the initial task row at Start (including guidance-only and zero-edit tasks). */
-  recordTaskStart(task: Omit<AssistTaskRecord, 'schemaRevision'>): AssistTaskRecord {
+  /**
+   * Persist the initial task row at Start (including guidance-only and zero-edit tasks).
+   * Rejects duplicate `sessionId` so a later Start can never overwrite or reopen a prior task.
+   */
+  recordTaskStart(task: Omit<AssistTaskRecord, 'schemaRevision'>, deadlineMs?: number): AssistTaskRecord {
     this.assertOpen()
     const full: AssistTaskRecord = { ...task, schemaRevision: DESKTOP_ASSIST_ACTIONS_VERSION }
+    if (!isValidAssistTaskRecord(full.sessionId, full)) {
+      throw new Error('desktop-assist: invalid AssistTaskRecord payload')
+    }
     this.runBounded(() => {
-      this.db.prepare(
-        `INSERT OR REPLACE INTO "${tasksTableName()}" (key, value) VALUES (?, ?)`,
-      ).run(full.sessionId, JSON.stringify(full))
-    })
+      this.inImmediateTx(() => {
+        this.db.prepare(
+          `INSERT INTO "${tasksTableName()}" (key, value) VALUES (?, ?)`,
+        ).run(full.sessionId, JSON.stringify(full))
+      })
+    }, deadlineMs)
     return full
   }
 
   /** Mark a task row's teardown confirmed once termination completes. */
-  markTaskTeardownConfirmed(sessionId: string): void {
+  markTaskTeardownConfirmed(sessionId: string, deadlineMs?: number): void {
     this.assertOpen()
     this.runBounded(() => {
-      const row = this.db.prepare(
-        `SELECT value FROM "${tasksTableName()}" WHERE key = ?`,
-      ).get(sessionId) as { value: string } | undefined
-      if (row === undefined) return
-      const existing = JSON.parse(row.value) as AssistTaskRecord
-      const updated: AssistTaskRecord = { ...existing, teardownConfirmed: true }
-      this.db.prepare(
-        `UPDATE "${tasksTableName()}" SET value = ? WHERE key = ?`,
-      ).run(JSON.stringify(updated), sessionId)
-    })
+      this.inImmediateTx(() => {
+        const row = this.db.prepare(
+          `SELECT value FROM "${tasksTableName()}" WHERE key = ?`,
+        ).get(sessionId) as { value: string } | undefined
+        if (row === undefined) return
+        const existing = JSON.parse(row.value) as AssistTaskRecord
+        if (existing.teardownConfirmed) return
+        const updated: AssistTaskRecord = { ...existing, teardownConfirmed: true }
+        this.db.prepare(
+          `UPDATE "${tasksTableName()}" SET value = ? WHERE key = ? AND value = ?`,
+        ).run(JSON.stringify(updated), sessionId, row.value)
+      })
+    }, deadlineMs)
   }
 
   /**
    * Durably persist `prepared` inside `propose_edit.execute()` BEFORE authorizing the helper.
-   * Rejects duplicate `actionId`s to guarantee single-use action identity.
+   * Enforces active `edit` task ownership (rejecting orphan, `guide`, or terminated tasks),
+   * unique `actionId`, and unique `(sessionId, toolCallId)` within one atomic transaction.
    */
-  persistPrepared(record: Omit<AssistActionRecord, 'phase'>): AssistActionRecord {
+  persistPrepared(record: Omit<AssistActionRecord, 'phase'>, deadlineMs?: number): AssistActionRecord {
     this.assertOpen()
     const full: AssistActionRecord = { ...record, phase: 'prepared' }
+    if (!isValidAssistActionRecord(full.actionId, full)) {
+      throw new Error('desktop-assist: invalid AssistActionRecord payload')
+    }
     this.runBounded(() => {
-      this.db.prepare(
-        `INSERT INTO "${actionsTableName()}" (key, value) VALUES (?, ?)`,
-      ).run(full.actionId, JSON.stringify(full))
-    })
+      this.inImmediateTx(() => {
+        const taskRow = this.db.prepare(
+          `SELECT value FROM "${tasksTableName()}" WHERE key = ?`,
+        ).get(full.sessionId) as { value: string } | undefined
+        if (taskRow === undefined) {
+          throw new Error(`desktop-assist: cannot persist prepared action for unknown session '${full.sessionId}'`)
+        }
+        const task: unknown = JSON.parse(taskRow.value)
+        if (!isValidAssistTaskRecord(full.sessionId, task)) {
+          throw new Error(`desktop-assist: owning task row '${full.sessionId}' is malformed`)
+        }
+        if (task.mode !== 'edit') {
+          throw new Error(`desktop-assist: cannot persist edit action under non-edit task mode '${task.mode}'`)
+        }
+        if (task.teardownConfirmed) {
+          throw new Error(`desktop-assist: cannot persist prepared action after task '${full.sessionId}' teardown confirmed`)
+        }
+
+        const existingRows = this.db.prepare(
+          `SELECT key, value FROM "${actionsTableName()}"`,
+        ).all() as Array<{ key: string; value: string }>
+        for (const row of existingRows) {
+          const parsed = JSON.parse(row.value) as Record<string, unknown>
+          if (parsed.sessionId === full.sessionId && parsed.toolCallId === full.toolCallId) {
+            throw new Error(
+              `desktop-assist: duplicate (sessionId, toolCallId) = (${full.sessionId}, ${full.toolCallId})`,
+            )
+          }
+        }
+
+        this.db.prepare(
+          `INSERT INTO "${actionsTableName()}" (key, value) VALUES (?, ?)`,
+        ).run(full.actionId, JSON.stringify(full))
+      })
+    }, deadlineMs)
     return full
   }
 
   /**
-   * Durably update an existing `prepared` action to its finalized phase (`rejected`,
+   * Atomically finalize an existing `prepared` action to its terminal phase (`rejected`,
    * `not-submitted`, `possibly-submitted`, `verified`, or `unknown`).
+   * Once finalized out of `prepared`, terminal phases are strictly immutable so late or
+   * conflicting callbacks, cancellations, or replays can never alter a committed outcome.
    */
   persistFinalPhase(
     actionId: string,
     phase: Exclude<AssistActionPhase, 'prepared'>,
     sanitizedEvidence: string,
     updatedAtMs: number = Date.now(),
+    deadlineMs?: number,
   ): AssistActionRecord {
     this.assertOpen()
     return this.runBounded(() => {
-      const row = this.db.prepare(
-        `SELECT value FROM "${actionsTableName()}" WHERE key = ?`,
-      ).get(actionId) as { value: string } | undefined
-      if (row === undefined) {
-        throw new Error(`desktop-assist: cannot finalize unknown actionId '${actionId}'`)
-      }
-      const existing = JSON.parse(row.value) as AssistActionRecord
-      const next: AssistActionRecord = {
-        ...existing,
-        phase,
-        sanitizedEvidence,
-        updatedAtMs,
-      }
-      this.db.prepare(
-        `UPDATE "${actionsTableName()}" SET value = ? WHERE key = ?`,
-      ).run(JSON.stringify(next), actionId)
-      return next
-    })
+      return this.inImmediateTx(() => {
+        const row = this.db.prepare(
+          `SELECT value FROM "${actionsTableName()}" WHERE key = ?`,
+        ).get(actionId) as { value: string } | undefined
+        if (row === undefined) {
+          throw new Error(`desktop-assist: cannot finalize unknown actionId '${actionId}'`)
+        }
+        const existing: unknown = JSON.parse(row.value)
+        if (!isValidAssistActionRecord(actionId, existing)) {
+          throw new Error(`desktop-assist: stored action '${actionId}' is malformed`)
+        }
+        if (existing.phase !== 'prepared') {
+          throw new Error(
+            `desktop-assist: action '${actionId}' already finalized in terminal phase '${existing.phase}' (cannot transition to '${phase}')`,
+          )
+        }
+        if (!Number.isFinite(updatedAtMs) || updatedAtMs < existing.createdAtMs) {
+          throw new Error(`desktop-assist: invalid updatedAtMs (${String(updatedAtMs)}) for action '${actionId}'`)
+        }
+        const next: AssistActionRecord = {
+          ...existing,
+          phase,
+          sanitizedEvidence,
+          updatedAtMs,
+        }
+        const res = this.db.prepare(
+          `UPDATE "${actionsTableName()}" SET value = ? WHERE key = ? AND value = ?`,
+        ).run(JSON.stringify(next), actionId, row.value)
+        if (res.changes !== 1) {
+          throw new Error(`desktop-assist: concurrent modification prevented finalization of action '${actionId}'`)
+        }
+        return next
+      })
+    }, deadlineMs)
   }
 
   /** Read one action row directly from the writer connection. */
@@ -394,11 +527,30 @@ export class AssistActionsWriter {
     if (this.closed) throw new Error('desktop-assist: AssistActionsWriter is closed')
   }
 
-  private runBounded<T>(fn: () => T): T {
-    const start = Date.now()
+  private inImmediateTx<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const value = fn()
+      this.db.exec('COMMIT')
+      return value
+    } catch (error: unknown) {
+      try { this.db.exec('ROLLBACK') } catch { /* ignore */ }
+      throw error
+    }
+  }
+
+  private runBounded<T>(fn: () => T, overrideDeadlineMs?: number): T {
+    const budgetMs = overrideDeadlineMs ?? this.defaultDeadlineMs
+    if (!Number.isFinite(budgetMs) || budgetMs <= 0) {
+      throw new Error(`desktop-assist: operation deadline already expired (${String(budgetMs)} ms)`)
+    }
+    const effectiveBusyMs = Math.max(1, Math.min(this.actionBusyTimeoutMs, Math.floor(budgetMs)))
+    this.db.exec(`PRAGMA busy_timeout = ${String(effectiveBusyMs)}`)
+    const startNs = process.hrtime.bigint()
     const result = fn()
-    if (Date.now() - start > this.defaultDeadlineMs) {
-      throw new Error(`desktop-assist: durable action write exceeded operation deadline (${String(this.defaultDeadlineMs)} ms)`)
+    const elapsedMs = Number((process.hrtime.bigint() - startNs) / 1_000_000n)
+    if (elapsedMs > budgetMs) {
+      throw new Error(`desktop-assist: durable action write exceeded operation deadline (${String(budgetMs)} ms)`)
     }
     return result
   }
@@ -445,22 +597,25 @@ function migrateActionsDomainInTransaction(db: DatabaseSync, fromVersion: number
 
 /**
  * Companion-side read-only snapshot reader for `desktop_assist_actions`.
- * Never creates the database, never runs DDL or migrations, and distinguishes confirmed
- * clean first-use from missing/unreadable/corrupt/busy/incompatible states.
+ * Never creates the database, never runs DDL or migrations, rejects any malformed/partial/inconsistent
+ * row or cross-record mismatch as `unavailable` (`corrupt`), and distinguishes confirmed clean
+ * first-use from missing/unreadable/corrupt/busy/incompatible states.
  * @param dbPath - expected `desktop_assist_actions` SQLite file path.
- * @param options - busy timeout and whether assist session headers/traces already exist on disk.
+ * @param options - busy timeout, optional monotonic deadline, and existing assist trace flags.
  * @returns typed {@link CompanionAssistSnapshot}.
  */
 export async function readAssistActionsSnapshot(
   dbPath: string,
   options: {
     readonly busyTimeoutMs?: number
+    readonly deadlineMs?: number
     readonly hasAssistSessionTraces: boolean
     readonly existingSessionLogIds?: ReadonlySet<string>
   },
 ): Promise<CompanionAssistSnapshot> {
   const snap = await readSqliteUnitSnapshot(dbPath, DESKTOP_ASSIST_ACTIONS_DESCRIPTOR, {
     busyTimeoutMs: options.busyTimeoutMs ?? 100,
+    ...(options.deadlineMs === undefined ? {} : { deadlineMs: options.deadlineMs }),
   })
 
   if (snap.status === 'absent') {
@@ -489,22 +644,91 @@ export async function readAssistActionsSnapshot(
     return { status: 'empty-first-use', tasks: [], actions: [] }
   }
 
-  const tasksMap = snap.tables.tasks ?? {}
-  const actionsMap = snap.tables.actions ?? {}
+  const tasksMap = snap.tables.tasks
+  const actionsMap = snap.tables.actions
+  if (tasksMap === undefined || actionsMap === undefined) {
+    return {
+      status: 'unavailable',
+      reason: 'corrupt',
+      detail: 'desktop_assist_actions snapshot missing required tasks or actions table',
+    }
+  }
+
   const tasks: AssistTaskRecord[] = []
+  const taskBySession = new Map<string, AssistTaskRecord>()
+  for (const [dbKey, val] of Object.entries(tasksMap)) {
+    if (!isValidAssistTaskRecord(dbKey, val)) {
+      return {
+        status: 'unavailable',
+        reason: 'corrupt',
+        detail: `malformed or key-mismatched task record '${dbKey}'`,
+      }
+    }
+    if (taskBySession.has(val.sessionId)) {
+      return {
+        status: 'unavailable',
+        reason: 'corrupt',
+        detail: `duplicate task sessionId '${val.sessionId}'`,
+      }
+    }
+    tasks.push(val)
+    taskBySession.set(val.sessionId, val)
+  }
+
   const actions: AssistActionRecord[] = []
+  const seenActionIds = new Set<string>()
+  const seenSessionCalls = new Set<string>()
+  for (const [dbKey, val] of Object.entries(actionsMap)) {
+    if (!isValidAssistActionRecord(dbKey, val)) {
+      return {
+        status: 'unavailable',
+        reason: 'corrupt',
+        detail: `malformed or key-mismatched action record '${dbKey}'`,
+      }
+    }
+    if (seenActionIds.has(val.actionId)) {
+      return {
+        status: 'unavailable',
+        reason: 'corrupt',
+        detail: `duplicate actionId '${val.actionId}'`,
+      }
+    }
+    seenActionIds.add(val.actionId)
 
-  for (const val of Object.values(tasksMap)) {
-    if (isAssistTaskRecord(val)) tasks.push(val)
-  }
-  for (const val of Object.values(actionsMap)) {
-    if (isAssistActionRecord(val)) actions.push(val)
+    const callKey = `${val.sessionId}\0${val.toolCallId}`
+    if (seenSessionCalls.has(callKey)) {
+      return {
+        status: 'unavailable',
+        reason: 'corrupt',
+        detail: `duplicate (sessionId, toolCallId) = (${val.sessionId}, ${val.toolCallId})`,
+      }
+    }
+    seenSessionCalls.add(callKey)
+
+    const task = taskBySession.get(val.sessionId)
+    if (task === undefined) {
+      return {
+        status: 'unavailable',
+        reason: 'corrupt',
+        detail: `orphan action '${val.actionId}' references missing task '${val.sessionId}'`,
+      }
+    }
+    if (task.mode !== 'edit') {
+      return {
+        status: 'unavailable',
+        reason: 'corrupt',
+        detail: `action '${val.actionId}' belongs to non-edit task '${val.sessionId}' (mode=${task.mode})`,
+      }
+    }
+    actions.push(val)
   }
 
-  const taskBySession = new Map(tasks.map(t => [t.sessionId, t]))
   const standaloneRecoveryActions = actions.filter((action) => {
     const task = taskBySession.get(action.sessionId)
     if (task === undefined || !task.teardownConfirmed) return false
+    /* Plan line 228: require validated original app instance, window, document, and control identity. */
+    if (task.targetAppInstance === undefined) return false
+    if (!isNonEmptyString(action.documentId) || !isNonEmptyString(action.controlIdentifier)) return false
     const sessionLogMissing = options.existingSessionLogIds !== undefined
       && !options.existingSessionLogIds.has(action.sessionId)
     const unresolved = action.phase === 'prepared'
@@ -522,18 +746,37 @@ export async function readAssistActionsSnapshot(
   }
 }
 
-function isAssistTaskRecord(value: unknown): value is AssistTaskRecord {
-  if (typeof value !== 'object' || value === null) return false
-  const r = value as Record<string, unknown>
-  return typeof r.sessionId === 'string'
-    && typeof r.createdAtMs === 'number'
-    && typeof r.appDisplayName === 'string'
-    && (r.mode === 'guide' || r.mode === 'edit')
-    && typeof r.teardownConfirmed === 'boolean'
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
 }
 
-function isAssistActionRecord(value: unknown): value is AssistActionRecord {
-  if (typeof value !== 'object' || value === null) return false
+function isValidTargetAppInstance(value: unknown): value is AssistTargetAppInstance {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const r = value as Record<string, unknown>
+  return typeof r.pid === 'number'
+    && Number.isInteger(r.pid)
+    && r.pid > 0
+    && typeof r.startTimeMs === 'number'
+    && Number.isFinite(r.startTimeMs)
+    && r.startTimeMs >= 0
+    && isNonEmptyString(r.bundleId)
+}
+
+function isValidAssistTaskRecord(dbKey: string, value: unknown): value is AssistTaskRecord {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const r = value as Record<string, unknown>
+  if (!isNonEmptyString(r.sessionId) || r.sessionId !== dbKey) return false
+  if (typeof r.createdAtMs !== 'number' || !Number.isFinite(r.createdAtMs) || r.createdAtMs < 0) return false
+  if (!isNonEmptyString(r.appDisplayName)) return false
+  if (r.mode !== 'guide' && r.mode !== 'edit') return false
+  if (typeof r.teardownConfirmed !== 'boolean') return false
+  if (r.schemaRevision !== DESKTOP_ASSIST_ACTIONS_VERSION) return false
+  if (r.targetAppInstance !== undefined && !isValidTargetAppInstance(r.targetAppInstance)) return false
+  return true
+}
+
+function isValidAssistActionRecord(dbKey: string, value: unknown): value is AssistActionRecord {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
   const r = value as Record<string, unknown>
   const phase = r.phase
   const validPhase = phase === 'prepared'
@@ -542,12 +785,21 @@ function isAssistActionRecord(value: unknown): value is AssistActionRecord {
     || phase === 'possibly-submitted'
     || phase === 'verified'
     || phase === 'unknown'
-  return typeof r.actionId === 'string'
-    && typeof r.sessionId === 'string'
-    && typeof r.toolCallId === 'string'
-    && validPhase
-    && typeof r.fieldLabel === 'string'
-    && typeof r.windowRef === 'string'
-    && typeof r.controlRef === 'string'
-    && typeof r.sanitizedEvidence === 'string'
+  if (!validPhase) return false
+  if (!isNonEmptyString(r.actionId) || r.actionId !== dbKey) return false
+  if (!isNonEmptyString(r.sessionId)) return false
+  if (!isNonEmptyString(r.toolCallId)) return false
+  if (!isNonEmptyString(r.fieldLabel)) return false
+  if (!isNonEmptyString(r.windowRef)) return false
+  if (!isNonEmptyString(r.controlRef)) return false
+  if (typeof r.sanitizedEvidence !== 'string') return false
+  if (typeof r.createdAtMs !== 'number' || !Number.isFinite(r.createdAtMs) || r.createdAtMs < 0) return false
+  if (typeof r.updatedAtMs !== 'number' || !Number.isFinite(r.updatedAtMs) || r.updatedAtMs < r.createdAtMs) return false
+  if (r.documentId !== undefined && !isNonEmptyString(r.documentId)) return false
+  if (r.controlIdentifier !== undefined && !isNonEmptyString(r.controlIdentifier)) return false
+  if (r.migrationTrail !== undefined) {
+    if (!Array.isArray(r.migrationTrail) || r.migrationTrail.length === 0) return false
+    if (!r.migrationTrail.every(n => typeof n === 'number' && Number.isInteger(n) && n >= 1)) return false
+  }
+  return true
 }

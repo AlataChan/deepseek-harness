@@ -77,8 +77,20 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
   ): AsyncGenerator<StreamChunk> {
     signal.throwIfAborted()
     const inlineOnly = this.dependencies.inlineImagesOnly === true
-    if (inlineOnly && options.messages.some(m => m.content.some(b => b.type === 'image-offloaded'))) {
-      throw new LlmError('DeepSeek Messages strict inline mode rejects offloaded image placeholders', 'UNSUPPORTED_CONTENT')
+    if (inlineOnly) {
+      if (this.dependencies.beforeDispatch === undefined) {
+        throw new LlmError('DeepSeek Messages strict inline mode requires a beforeDispatch authorization hook', 'INVALID_REQUEST')
+      }
+      for (const message of options.messages) {
+        for (const block of message.content) {
+          if (block.type === 'image' && block.offloaded === true) {
+            throw new LlmError('DeepSeek Messages strict inline mode rejects offloaded image placeholders', 'UNSUPPORTED_CONTENT')
+          }
+          if (block.type === 'file') {
+            throw new LlmError('DeepSeek Messages strict inline mode rejects file attachment blocks', 'UNSUPPORTED_CONTENT')
+          }
+        }
+      }
     }
     const { messages, versions } = await prepareImages(
       options.messages, connection, options.model, this.dependencies.resolveAttachments?.(),
@@ -111,13 +123,15 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
         const body = serialize(options, connection, history, versions, inlineOnly ? () => undefined : this.imageAccess, (reason) => {
           this.dependencies.onReplayDegrade?.({ provider: options.provider, model: options.model, reason })
         }, fileIds, inlineOnly ? { omitImageHandleText: true, disallowToolChanges: true } : undefined)
-        const extensions = await prepareRequestExtensions(body as Readonly<Record<string, DeepSeekLlmApiJson>>, {
-          signal,
-          ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
-          ...options.purpose === undefined ? {} : { purpose: options.purpose },
-        }, this.dependencies.prepareExtensions, (fields, error) => {
-          this.dependencies.onExtensionsOmitted?.({ provider: options.provider, model: options.model, fields, error })
-        })
+        const extensions = inlineOnly
+          ? { payload: JSON.stringify(body), accept: async () => {} }
+          : await prepareRequestExtensions(body as Readonly<Record<string, DeepSeekLlmApiJson>>, {
+            signal,
+            ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
+            ...options.purpose === undefined ? {} : { purpose: options.purpose },
+          }, this.dependencies.prepareExtensions, (fields, error) => {
+            this.dependencies.onExtensionsOmitted?.({ provider: options.provider, model: options.model, fields, error })
+          })
         signal.throwIfAborted()
         const betas = [
           ...fileIds !== undefined && fileIds.size > 0 ? [MESSAGES_FILES_BETA] : [],
@@ -137,7 +151,7 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
           ...options.purpose === 'compaction' ? { 'x-deepseek-harness-compact': '1' } : {},
         }
         if (this.dependencies.beforeDispatch !== undefined) {
-          await this.dependencies.beforeDispatch({
+          const hookResult = this.dependencies.beforeDispatch({
             url,
             method: 'POST',
             headers,
@@ -147,8 +161,12 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
             ...(options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) }),
             attempt,
           })
-          signal.throwIfAborted()
+          if (hookResult !== undefined && typeof (hookResult as PromiseLike<void>).then === 'function') {
+            await hookResult
+          }
         }
+        this.dependencies.assertDispatchSync?.()
+        signal.throwIfAborted()
         const response = await fetch(url, {
           method: 'POST', signal, body: extensions.payload, redirect: 'error',
           headers,

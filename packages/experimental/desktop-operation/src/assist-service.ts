@@ -8,9 +8,11 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { load as loadYaml } from 'js-yaml'
+import type { AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
 import type { ReadOnlyHistoryPolicy } from '@deepseek-ai/dsh-agent-preset-registry'
 import { LlmError } from '@deepseek-ai/dsh-llm'
@@ -59,6 +61,7 @@ export interface AssistLaunchTicket {
   readonly taskText: string
   readonly taskTextDigest: string
   readonly targetPid: number
+  readonly targetStartTimeMs?: number
   readonly targetBundleId: string
   readonly targetSigningTeam: string
   readonly targetVersion: string
@@ -179,6 +182,7 @@ export interface AssistAttachmentPort {
 interface LocalControlBinding {
   readonly controlRef: string
   readonly windowRef: string
+  readonly documentId: string
   readonly windowIndex: number
   readonly targetRevision: number
   readonly role: string
@@ -186,6 +190,30 @@ interface LocalControlBinding {
   readonly staticLabel: string
   readonly localValueSha256: string
   readonly editable: boolean
+}
+
+const ANONYMOUS_USER_ID_FILE = '.anonymous-user-id'
+const ANONYMOUS_USER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * Read an existing valid anonymous user ID strictly from `$DSH_HOME/.anonymous-user-id`
+ * without creating, writing, or mutating the file. Fails closed when absent or invalid.
+ * @param dshHome - absolute `$DSH_HOME` directory.
+ * @returns existing valid {@link AnonymousUserId}.
+ */
+export function readAssistAnonymousUserId(dshHome: string): AnonymousUserId {
+  const idPath = join(dshHome, ANONYMOUS_USER_ID_FILE)
+  let raw: string
+  try {
+    raw = readFileSync(idPath, 'utf8')
+  } catch (error: unknown) {
+    throw new Error(`desktop-assist: existing '${ANONYMOUS_USER_ID_FILE}' is missing or unreadable: ${String(error)}`)
+  }
+  const trimmed = raw.trim()
+  if (!ANONYMOUS_USER_ID_RE.test(trimmed)) {
+    throw new Error(`desktop-assist: '${ANONYMOUS_USER_ID_FILE}' does not contain a valid UUID`)
+  }
+  return trimmed as AnonymousUserId
 }
 
 const ALLOWED_REQUEST_HEADERS = new Set([
@@ -321,6 +349,7 @@ export class DesktopAssistRuntime {
   private readonly controlBindings = new Map<string, LocalControlBinding>()
   private readonly loggedAttachments = new Set<string>()
   private readonly nowMs: () => number
+  private revocationController = new AbortController()
 
   constructor(
     policyInput: Partial<DesktopAssistPolicyConfig>,
@@ -341,6 +370,9 @@ export class DesktopAssistRuntime {
 
   /** Current transition sequence counter. */
   getTransitionSeq(): number { return this.transitionSeq }
+
+  /** AbortSignal aborted synchronously on every pause, takeover, ownership loss, or termination. */
+  getRevocationSignal(): AbortSignal { return this.revocationController.signal }
 
   /** Fixed tool names admitted for the currently bound mode. */
   admittedToolNames(): readonly string[] {
@@ -419,6 +451,7 @@ export class DesktopAssistRuntime {
         this.activeTicket = ticket
         this.verifiedRoute = expected
         this.grantGeneration += 1
+        this.revocationController = new AbortController()
         this.transition('active')
         this.issueObservationPermit()
         this.writer.recordTaskStart({
@@ -427,6 +460,11 @@ export class DesktopAssistRuntime {
           appDisplayName: ticket.appDisplayName,
           mode: ticket.mode,
           teardownConfirmed: false,
+          targetAppInstance: {
+            pid: ticket.targetPid,
+            startTimeMs: ticket.targetStartTimeMs ?? 0,
+            bundleId: ticket.targetBundleId,
+          },
         })
       },
     }
@@ -447,6 +485,9 @@ export class DesktopAssistRuntime {
     this.observationPermitUsed = true
     this.controlBindings.clear()
     this.transition('paused')
+    if (!this.revocationController.signal.aborted) {
+      this.revocationController.abort(new LlmError('desktop-assist: grant revoked and paused', 'ABORTED'))
+    }
   }
 
   /** Resume a paused task ONLY via verified native Resume; unresolved submissions require termination. */
@@ -455,6 +496,7 @@ export class DesktopAssistRuntime {
       throw new Error(`desktop-assist: cannot resume from state '${this.state}'`)
     }
     this.grantGeneration += 1
+    this.revocationController = new AbortController()
     this.transition('active')
     this.issueObservationPermit()
   }
@@ -466,6 +508,9 @@ export class DesktopAssistRuntime {
     this.observationPermitUsed = true
     this.controlBindings.clear()
     this.transition('terminated')
+    if (!this.revocationController.signal.aborted) {
+      this.revocationController.abort(new LlmError('desktop-assist: grant revoked and terminated', 'ABORTED'))
+    }
     if (this.owningSessionId !== undefined) {
       this.writer.markTaskTeardownConfirmed(this.owningSessionId)
     }
@@ -545,6 +590,7 @@ export class DesktopAssistRuntime {
           this.controlBindings.set(controlRef, {
             controlRef,
             windowRef,
+            documentId: win.document || `win:${String(win.windowIndex)}`,
             windowIndex: win.windowIndex,
             targetRevision: nextRev,
             role: ctrl.role,
@@ -664,6 +710,8 @@ export class DesktopAssistRuntime {
         fieldLabel: binding.staticLabel || binding.identifier,
         windowRef: binding.windowRef,
         controlRef: binding.controlRef,
+        documentId: binding.documentId,
+        controlIdentifier: binding.identifier || binding.staticLabel,
         sanitizedEvidence: 'prepared before helper submission',
         createdAtMs: this.nowMs(),
         updatedAtMs: this.nowMs(),
