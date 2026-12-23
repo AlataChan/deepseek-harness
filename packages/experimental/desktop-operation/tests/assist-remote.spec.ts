@@ -5,12 +5,16 @@
  * launch methods on `DesktopAssistService`.
  */
 
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it, vi } from 'vitest'
 import { DEFAULT_ASSIST_POLICY_CONFIG } from '../src/assist-config.ts'
 import {
   applyAssistHostEventToRunView,
   DesktopAssistService,
+  inferQuickAppTargetFromTask,
   parseCodesignDisplayIdentity,
   type DesktopAssistHostOps,
 } from '../src/assist-host.ts'
@@ -359,8 +363,8 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
       locale: 'zh',
     })).toEqual({
       ok: false,
-      code: 'INVALID_TARGET',
-      reason: 'Select a running local application first',
+      code: 'POLICY_DISABLED',
+      reason: 'Guide me assistance mode is disabled by default-off sealed policy',
     })
 
     const policyRefusal = await remote.startTask({
@@ -391,37 +395,79 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
     expect(editPolicyRefusal.ok).toBe(false)
     expect(editPolicyRefusal.code).toBe('POLICY_DISABLED')
 
-    /* Enabled service: auto-discover canonical allowedDocuments from --probe --pid or reject empty scope. */
-    const emptyDocSvc = new DesktopAssistService({}, [], makeHostOps({
+    /* Enabled service: synthesize canonical octopus-app:// / octopus-window:// scope for non-file windows
+       (e.g. Notes or untitled TextEdit) instead of rejecting them, while non-darwin without docs still fails closed. */
+    const nonFileSvc = new DesktopAssistService({}, [], makeHostOps({
       sealedPolicy: {
         ...DEFAULT_ASSIST_POLICY_CONFIG,
         guideEnabled: true,
         editEnabled: true,
         editAllowlist: [{
-          bundleId: 'com.apple.TextEdit',
-          signingTeam: 'apple',
-          minVersion: '1.0',
-          maxVersion: '2.99',
+          bundleId: '*',
+          signingTeam: '*',
+          minVersion: '0.0',
+          maxVersion: '9999.99',
           controlRole: 'AXTextArea',
         }],
       },
       runHelperCli: () => ({ status: 0, stdout: JSON.stringify({ ok: true, windows: [], documents: [] }) }),
     }))
-    const emptyDocZh = await emptyDocSvc.startInteractiveTask({
+    const nonFileDocs: Array<readonly string[] | undefined> = []
+    vi.spyOn(nonFileSvc, 'launchTask').mockImplementation(async (req) => {
+      nonFileDocs.push(req.allowedDocuments)
+      return { ok: false, code: 'POLICY_DISABLED', reason: 'stubbed' }
+    })
+    await nonFileSvc.startInteractiveTask({
       mode: 'guide',
       taskText: '帮我填表',
       targetPid: 4242,
-      targetBundleId: 'com.apple.TextEdit',
+      targetBundleId: 'com.apple.Notes',
       targetSigningTeam: 'apple',
-      targetVersion: '1.20',
-      appDisplayName: 'TextEdit',
+      targetVersion: '4.13',
+      appDisplayName: 'Notes',
+      startingWindowId: 77,
       preferTextOnly: true,
       locale: 'zh',
     })
-    expect(emptyDocZh.ok).toBe(false)
-    expect(emptyDocZh.code).toBe('INVALID_DOCUMENT_SCOPE')
+    expect(nonFileDocs[0]).toEqual(['octopus-window://4242/77', 'octopus-app://4242'])
 
-    const emptyDocEn = await emptyDocSvc.startInteractiveTask({
+    await nonFileSvc.startInteractiveTask({
+      mode: 'guide',
+      taskText: 'Help fill form',
+      targetPid: 4242,
+      targetBundleId: 'com.apple.Notes',
+      targetSigningTeam: 'apple',
+      targetVersion: '4.13',
+      appDisplayName: 'Notes',
+      preferTextOnly: true,
+      locale: 'en',
+    })
+    expect(nonFileDocs[1]).toEqual(['octopus-app://4242'])
+    expect(await nonFileSvc.startInteractiveTask({
+      mode: 'guide',
+      taskText: 'Help fill form',
+      targetPid: 1,
+      targetBundleId: 'com.apple.Notes',
+      targetSigningTeam: 'apple',
+      targetVersion: '4.13',
+      appDisplayName: 'Notes',
+      preferTextOnly: true,
+      locale: 'zh',
+    })).toEqual({
+      ok: false,
+      code: 'INVALID_TARGET',
+      reason: 'Select a running local application first',
+    })
+
+    const winNoDocSvc = new DesktopAssistService({}, [], makeHostOps({
+      platform: () => 'win32',
+      arch: () => 'x64',
+      sealedPolicy: {
+        ...DEFAULT_ASSIST_POLICY_CONFIG,
+        guideEnabled: true,
+      },
+    }))
+    expect((await winNoDocSvc.startInteractiveTask({
       mode: 'guide',
       taskText: 'Help fill form',
       targetPid: 4242,
@@ -431,9 +477,18 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
       appDisplayName: 'TextEdit',
       preferTextOnly: true,
       locale: 'en',
-    })
-    expect(emptyDocEn.ok).toBe(false)
-    expect(emptyDocEn.code).toBe('INVALID_DOCUMENT_SCOPE')
+    })).code).toBe('INVALID_DOCUMENT_SCOPE')
+    expect((await winNoDocSvc.startInteractiveTask({
+      mode: 'guide',
+      taskText: '帮我填表',
+      targetPid: 4242,
+      targetBundleId: 'com.apple.TextEdit',
+      targetSigningTeam: 'apple',
+      targetVersion: '1.20',
+      appDisplayName: 'TextEdit',
+      preferTextOnly: true,
+      locale: 'zh',
+    })).code).toBe('INVALID_DOCUMENT_SCOPE')
 
     const pilotSvc = new DesktopAssistService({}, [], makeHostOps({
       sealedPolicy: {
@@ -556,6 +611,14 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
     })
     expect(started).toEqual({ ok: true, runId: 'run-1', sessionId: 'sess-123' })
     expect(observedDocs[0]).toEqual(['file:///tmp/draft.txt'])
+    expect(pilotSvc.inspectSetup({ includeProbe: false }).lastCompletedRun).toMatchObject({
+      sessionId: 'sess-123',
+      appDisplayName: 'TextEdit',
+      mode: 'guide',
+      outcome: 'completed',
+      verifiedEdits: 1,
+      summary: 'done',
+    })
 
     launchSpy.mockResolvedValueOnce({
       ok: true,
@@ -632,5 +695,143 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
     expect(applyAssistHostEventToRunView(s3, { type: 'worker_result', sessionId: '', outcome: 'done', verifiedEdits: 0, summary: 'ok' })).toEqual(s3)
 
     await fiber.dispose()
+  })
+
+  it('infers quick app intent, prepares TextEdit draft / Notes via DesktopAssistRemote, and auto-prepares on startTask', async () => {
+    expect(inferQuickAppTargetFromTask('   ')).toBeUndefined()
+    expect(inferQuickAppTargetFromTask('打开记事本，新建一个文档，写入“我今天非常的开心”', 'com.apple.Notes')).toBe('textedit-new')
+    expect(inferQuickAppTargetFromTask('新建 TextEdit 文档写入内容', 'com.apple.TextEdit')).toBe('textedit-new')
+    expect(inferQuickAppTargetFromTask('在 TextEdit 里修改第一行', 'com.apple.TextEdit')).toBeUndefined()
+    expect(inferQuickAppTargetFromTask('打开备忘录写一段话', 'com.apple.TextEdit')).toBe('notes')
+    expect(inferQuickAppTargetFromTask('在备忘录写一段话', 'com.apple.Notes')).toBeUndefined()
+
+    const tempDraftDir = mkdtempSync(join(tmpdir(), 'octopus-assist-draft-test-'))
+    try {
+      const openedArgs: string[][] = []
+      const prepSvc = new DesktopAssistService({}, [], makeHostOps({
+        draftDir: () => tempDraftDir,
+        sleepMs: async () => {},
+        inspectTargetApp: () => ({ signingTeam: 'apple', version: '1.20' }),
+        runOpenCommand: (args) => {
+          openedArgs.push([...args])
+          return { status: 0 }
+        },
+        runHelperCli: (_bin, args) => {
+          if (args[0] === '--probe') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                ok: true,
+                permissions: { accessibility: true, inputMonitoring: true, screenRecording: true },
+                windows: [
+                  {
+                    windowId: 501,
+                    pid: 8801,
+                    appName: 'TextEdit',
+                    bundleId: 'com.apple.TextEdit',
+                    title: 'draft.txt',
+                    order: 0,
+                    bounds: { x: 0, y: 0, width: 500, height: 400 },
+                  },
+                  {
+                    windowId: 502,
+                    pid: 8802,
+                    appName: 'Notes',
+                    bundleId: 'com.apple.Notes',
+                    title: 'Notes',
+                    order: 1,
+                    bounds: { x: 40, y: 40, width: 600, height: 480 },
+                  },
+                ],
+              }),
+            }
+          }
+          return { status: 0, stdout: '{"ok":true}' }
+        },
+        sealedPolicy: {
+          ...DEFAULT_ASSIST_POLICY_CONFIG,
+          guideEnabled: true,
+          editEnabled: true,
+          editAllowlist: [{
+            bundleId: '*',
+            signingTeam: '*',
+            minVersion: '0.0',
+            maxVersion: '9999.99',
+            controlRole: 'AXTextArea',
+          }],
+        },
+      }))
+      const ctx = new Context()
+      const fiber = ctx.plugin(DesktopAssistRemote, { service: prepSvc })
+      await fiber.await()
+      const remote = ctx.get('desktopAssistRemote')!
+
+      const teRes = await remote.prepareQuickApp({ target: 'textedit-new' })
+      expect(teRes).toMatchObject({
+        ok: true,
+        pid: 8801,
+        bundleId: 'com.apple.TextEdit',
+        windowId: 501,
+      })
+      expect(teRes.document).toMatch(/^file:\/\//)
+      expect(openedArgs[0]?.slice(0, 3)).toEqual(['-g', '-a', 'TextEdit'])
+
+      const notesRes = await remote.prepareQuickApp({ target: 'notes' })
+      expect(notesRes).toMatchObject({
+        ok: true,
+        pid: 8802,
+        bundleId: 'com.apple.Notes',
+        windowId: 502,
+      })
+      expect(openedArgs[1]).toEqual(['-g', '-a', 'Notes'])
+
+      /* Auto-prepare TextEdit draft even when caller had Notes selected or targetPid === 0. */
+      const launchedReqs: Array<{ targetPid: number; targetBundleId: string; allowedDocuments?: readonly string[] | undefined }> = []
+      vi.spyOn(prepSvc, 'launchTask').mockImplementation(async (req) => {
+        launchedReqs.push({
+          targetPid: req.targetPid,
+          targetBundleId: req.targetBundleId,
+          allowedDocuments: req.allowedDocuments,
+        })
+        return { ok: false, code: 'POLICY_DISABLED', reason: 'stubbed' }
+      })
+      await remote.startTask({
+        mode: 'edit',
+        taskText: '打开记事本，新建一个文档，写入“我今天非常的开心”',
+        targetPid: 0,
+        targetBundleId: '',
+        targetSigningTeam: '',
+        targetVersion: '',
+        appDisplayName: '',
+        preferTextOnly: true,
+        locale: 'zh',
+      })
+      expect(launchedReqs[0]?.targetPid).toBe(8801)
+      expect(launchedReqs[0]?.targetBundleId).toBe('com.apple.TextEdit')
+      expect(launchedReqs[0]?.allowedDocuments?.[0]).toMatch(/^file:\/\//)
+
+      await fiber.dispose()
+
+      /* Error branches for prepareQuickApp. */
+      const winSvc = new DesktopAssistService({}, [], makeHostOps({ platform: () => 'win32', arch: () => 'x64' }))
+      expect(await winSvc.prepareQuickApp('notes')).toEqual({ ok: false, reason: 'unsupported_platform' })
+      const unsealedSvc = new DesktopAssistService({}, [], makeHostOps({ execPath: () => '/usr/bin/node' }))
+      expect(await unsealedSvc.prepareQuickApp('notes')).toEqual({ ok: false, reason: 'unsealed_runtime' })
+      const openFailSvc = new DesktopAssistService({}, [], makeHostOps({
+        draftDir: () => tempDraftDir,
+        runOpenCommand: () => ({ status: 1, stderr: 'open failed' }),
+      }))
+      expect(await openFailSvc.prepareQuickApp('textedit-new')).toEqual({ ok: false, reason: 'open failed' })
+      expect(await openFailSvc.prepareQuickApp('notes')).toEqual({ ok: false, reason: 'open failed' })
+      const timeoutSvc = new DesktopAssistService({}, [], makeHostOps({
+        draftDir: () => tempDraftDir,
+        sleepMs: async () => {},
+        runHelperCli: () => ({ status: 0, stdout: JSON.stringify({ ok: true, windows: [] }) }),
+      }))
+      expect(await timeoutSvc.prepareQuickApp('textedit-new')).toEqual({ ok: false, reason: 'textedit_window_timeout' })
+      expect(await timeoutSvc.prepareQuickApp('notes')).toEqual({ ok: false, reason: 'notes_window_timeout' })
+    } finally {
+      rmSync(tempDraftDir, { recursive: true, force: true })
+    }
   })
 })

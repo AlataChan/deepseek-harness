@@ -2580,6 +2580,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Whether Finder reveal succeeded.',
       },
       {
+        signature: 'async prepareQuickApp(target: DesktopAssistQuickAppTarget): Promise<DesktopAssistPrepareQuickAppResult>',
+        description: 'Prepare a supported macOS local app (fresh empty TextEdit draft or Apple Notes) without stealing foreground focus, then wait briefly until the helper probe observes its process and visible window.',
+        parameters: [{ name: 'target', description: 'Closed quick-prepare target (`textedit-new` or `notes`).' }],
+        returns: 'Prepared process/window metadata or failure reason.',
+      },
+      {
         signature: 'async startInteractiveTask(input: DesktopAssistStartTaskInput): Promise<DesktopAssistStartTaskResult>',
         description: 'Launch one interactive desktop assistance task from the Client setup modal and await the native SwiftUI confirmation + worker handshake result.',
         parameters: [{ name: 'input', description: 'Untrusted client launch parameters (re-validated against sealed policy on Host).' }],
@@ -2621,6 +2627,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Reveal the responsible sealed `.app` bundle in Finder as an accessible fallback to dragging the app icon.',
         parameters: [],
         returns: 'Whether Finder reveal succeeded.',
+      },
+      {
+        signature: '@Remote async prepareQuickApp(input: { readonly target: DesktopAssistQuickAppTarget }): Promise<DesktopAssistPrepareQuickAppResult>',
+        description: 'Prepare a supported macOS local app (such as a fresh TextEdit draft or Apple Notes) on demand without stealing foreground focus so the user can launch immediately.',
+        parameters: [{ name: 'input', description: 'Closed quick-prepare target identifier.' }],
+        returns: 'Prepared process/window metadata or refusal detail.',
       },
       {
         signature: '@Remote async startTask(input: DesktopAssistStartTaskInput): Promise<DesktopAssistStartTaskResult>',
@@ -10315,6 +10327,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DesktopAssistCarrierReadiness {\n    readonly platformSupported: boolean;\n    readonly policy: DesktopAssistPolicyConfig;\n    readonly sealedBundleDetected: boolean;\n    readonly canonicalAppDataDir: string | undefined;\n    readonly carrierAncestryVerified: boolean;\n    readonly shellLivenessChannelAttached: boolean;\n    readonly canLaunchGuide: boolean;\n    readonly canLaunchEdit: boolean;\n    readonly blockers: readonly string[];\n}',
   },
   {
+    name: 'DesktopAssistCompletedRunView',
+    declaration: 'export interface DesktopAssistCompletedRunView {\n    readonly runId: string;\n    readonly sessionId?: string | undefined;\n    readonly appDisplayName: string;\n    readonly mode: \'guide\' | \'edit\';\n    readonly outcome: string;\n    readonly verifiedEdits: number;\n    readonly summary: string;\n    readonly error?: string | undefined;\n}',
+  },
+  {
     name: 'DesktopAssistControlAction',
     declaration: 'export type DesktopAssistControlAction = \'next\' | \'takeover\' | \'resume\' | \'stop\' | \'observer_pause\';',
   },
@@ -10343,8 +10359,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DesktopAssistPolicyConfig {\n    readonly guideEnabled: boolean;\n    readonly editEnabled: boolean;\n    readonly imageAssistEnabled: boolean;\n    readonly editAllowlist: readonly EditAllowlistEntry[];\n    readonly confirmationTimeoutMs: number;\n    readonly launchTicketTtlMs: number;\n    readonly pausedLeaseTimeoutMs: number;\n    readonly inputQuietMs: number;\n    readonly axMessagingTimeoutMs: number;\n    readonly readbackTimeoutMs: number;\n    readonly actionBusyTimeoutMs: number;\n    readonly helperHandshakeTimeoutMs: number;\n    readonly helperHeartbeatMs: number;\n    readonly helperHeartbeatMissLimit: number;\n    readonly helperShutdownGraceMs: number;\n    readonly replacementReconcileAttemptMs: number;\n    readonly maxObservationNodes: number;\n    readonly maxObservationBytes: number;\n    readonly maxCropPixels: number;\n    readonly maxCropBytes: number;\n    readonly approvedRoutes: readonly ApprovedCatalogRoute[];\n}',
   },
   {
+    name: 'DesktopAssistPrepareQuickAppResult',
+    declaration: 'export interface DesktopAssistPrepareQuickAppResult {\n    readonly ok: boolean;\n    readonly pid?: number | undefined;\n    readonly bundleId?: string | undefined;\n    readonly appName?: string | undefined;\n    readonly signingTeam?: string | undefined;\n    readonly version?: string | undefined;\n    readonly windowId?: number | undefined;\n    readonly document?: string | undefined;\n    readonly reason?: string | undefined;\n}',
+  },
+  {
     name: 'DesktopAssistPrivacyPane',
     declaration: 'export type DesktopAssistPrivacyPane = \'accessibility\' | \'input-monitoring\' | \'screen-recording\';',
+  },
+  {
+    name: 'DesktopAssistQuickAppTarget',
+    declaration: 'export type DesktopAssistQuickAppTarget = \'textedit-new\' | \'notes\';',
   },
   {
     name: 'DesktopAssistRecoveryActionOutcome',
@@ -10380,7 +10404,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DesktopAssistSetupSnapshot',
-    declaration: 'export interface DesktopAssistSetupSnapshot {\n    readonly platformSupported: boolean;\n    readonly platform: string;\n    readonly arch: string;\n    readonly guideEnabled: boolean;\n    readonly editEnabled: boolean;\n    readonly imageAssistEnabled: boolean;\n    readonly canLaunchGuide: boolean;\n    readonly canLaunchEdit: boolean;\n    readonly approvedRoutes: readonly DesktopAssistApprovedRouteView[];\n    readonly permissions?: DesktopAssistPermissionState | undefined;\n    readonly responsibleBuild: DesktopAssistResponsibleBuildInfo;\n    readonly runningApps: readonly DesktopAssistRunningAppCandidate[];\n    readonly activeRun?: DesktopAssistActiveRunView | undefined;\n    readonly blockers: readonly string[];\n}',
+    declaration: 'export interface DesktopAssistSetupSnapshot {\n    readonly platformSupported: boolean;\n    readonly platform: string;\n    readonly arch: string;\n    readonly guideEnabled: boolean;\n    readonly editEnabled: boolean;\n    readonly imageAssistEnabled: boolean;\n    readonly canLaunchGuide: boolean;\n    readonly canLaunchEdit: boolean;\n    readonly approvedRoutes: readonly DesktopAssistApprovedRouteView[];\n    readonly permissions?: DesktopAssistPermissionState | undefined;\n    readonly responsibleBuild: DesktopAssistResponsibleBuildInfo;\n    readonly runningApps: readonly DesktopAssistRunningAppCandidate[];\n    readonly activeRun?: DesktopAssistActiveRunView | undefined;\n    readonly lastCompletedRun?: DesktopAssistCompletedRunView | undefined;\n    readonly blockers: readonly string[];\n}',
   },
   {
     name: 'DesktopAssistShellLivenessKind',
@@ -10392,7 +10416,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DesktopAssistStartTaskInput',
-    declaration: 'export interface DesktopAssistStartTaskInput {\n    readonly mode: \'guide\' | \'edit\';\n    readonly taskText: string;\n    readonly targetPid: number;\n    readonly targetBundleId: string;\n    readonly targetSigningTeam: string;\n    readonly targetVersion: string;\n    readonly appDisplayName: string;\n    readonly startingWindowId?: number | undefined;\n    readonly preferTextOnly: boolean;\n    readonly locale: \'en\' | \'zh\';\n}',
+    declaration: 'export interface DesktopAssistStartTaskInput {\n    readonly mode: \'guide\' | \'edit\';\n    readonly taskText: string;\n    readonly targetPid: number;\n    readonly targetBundleId: string;\n    readonly targetSigningTeam: string;\n    readonly targetVersion: string;\n    readonly appDisplayName: string;\n    readonly startingWindowId?: number | undefined;\n    readonly allowedDocuments?: readonly string[] | undefined;\n    readonly preferTextOnly: boolean;\n    readonly locale: \'en\' | \'zh\';\n}',
   },
   {
     name: 'DesktopAssistStartTaskResult',
@@ -10412,7 +10436,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DesktopAssistWindowCandidate',
-    declaration: 'export interface DesktopAssistWindowCandidate {\n    readonly windowId: number;\n    readonly title: string;\n    readonly order: number;\n    readonly bounds: DesktopAssistWindowBounds;\n}',
+    declaration: 'export interface DesktopAssistWindowCandidate {\n    readonly windowId: number;\n    readonly title: string;\n    readonly order: number;\n    readonly bounds: DesktopAssistWindowBounds;\n    readonly document?: string | undefined;\n}',
   },
   {
     name: 'DesktopBrowserActionResult',

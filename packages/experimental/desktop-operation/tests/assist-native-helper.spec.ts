@@ -633,7 +633,12 @@ int main(void) {
     bool symlinkParentMatch = document_matches_scope(@"${symlinkAliasPath}", allowed, 2);
     bool symlinkParentUrlMatch = document_matches_scope(@"file://${symlinkAliasPath}", allowed, 2);
     bool encodedDotDotMatch = document_matches_scope(@"file://${scopeDir}/jump/%2e%2e/fixtureA", allowed, 2);
-    printf("{\\"exact\\":%s,\\"localhost\\":%s,\\"trailingSpace\\":%s,\\"encodedTrailingSpace\\":%s,\\"remoteHost\\":%s,\\"query\\":%s,\\"emptyQuery\\":%s,\\"emptyHash\\":%s,\\"tabUri\\":%s,\\"backslashUri\\":%s,\\"unencodedSpaceUrl\\":%s,\\"symlinkParent\\":%s,\\"symlinkParentUrl\\":%s,\\"encodedDotDot\\":%s}\\n",
+    const char *appAllowed[] = { "octopus-app://1234" };
+    bool appWindowMatch = document_matches_scope(@"octopus-window://1234/56", appAllowed, 1);
+    bool appOtherPidMatch = document_matches_scope(@"octopus-window://9999/56", appAllowed, 1);
+    bool appDoesNotMatchFile = document_matches_scope(@"/tmp/fixtureA", appAllowed, 1);
+    bool invalidZeroPid = canonicalize_document_identity(@"octopus-app://0") != nil;
+    printf("{\\"exact\\":%s,\\"localhost\\":%s,\\"trailingSpace\\":%s,\\"encodedTrailingSpace\\":%s,\\"remoteHost\\":%s,\\"query\\":%s,\\"emptyQuery\\":%s,\\"emptyHash\\":%s,\\"tabUri\\":%s,\\"backslashUri\\":%s,\\"unencodedSpaceUrl\\":%s,\\"symlinkParent\\":%s,\\"symlinkParentUrl\\":%s,\\"encodedDotDot\\":%s,\\"appWindowMatch\\":%s,\\"appOtherPidMatch\\":%s,\\"appDoesNotMatchFile\\":%s,\\"invalidZeroPid\\":%s}\\n",
       exactMatch ? "true" : "false",
       localhostMatch ? "true" : "false",
       trailingSpaceMatch ? "true" : "false",
@@ -647,7 +652,11 @@ int main(void) {
       unencodedSpaceUrlMatch ? "true" : "false",
       symlinkParentMatch ? "true" : "false",
       symlinkParentUrlMatch ? "true" : "false",
-      encodedDotDotMatch ? "true" : "false");
+      encodedDotDotMatch ? "true" : "false",
+      appWindowMatch ? "true" : "false",
+      appOtherPidMatch ? "true" : "false",
+      appDoesNotMatchFile ? "true" : "false",
+      invalidZeroPid ? "true" : "false");
   }
   return 0;
 }
@@ -676,6 +685,10 @@ int main(void) {
         symlinkParent: false,
         symlinkParentUrl: false,
         encodedDotDot: false,
+        appWindowMatch: true,
+        appOtherPidMatch: false,
+        appDoesNotMatchFile: false,
+        invalidZeroPid: false,
       })
 
       /* 2. Production & test-harness helper --recovery-check MUST enforce mandatory confirmation, exact identity, and zero hash return! */

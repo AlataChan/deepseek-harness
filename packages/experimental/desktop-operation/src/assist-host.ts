@@ -19,11 +19,13 @@
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { accessSync, constants as fsConstants, existsSync, realpathSync, statSync } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { mkdir, open, readdir, readFile, unlink } from 'node:fs/promises'
 import { connect, createServer, type Socket } from 'node:net'
+import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION, SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
 import { acquireDesktopLeaseSet, type DesktopLeaseSet } from './lease.ts'
@@ -74,8 +76,11 @@ import {
 } from './assist-teardown.ts'
 import type {
   DesktopAssistActiveRunView,
+  DesktopAssistCompletedRunView,
   DesktopAssistPermissionState,
+  DesktopAssistPrepareQuickAppResult,
   DesktopAssistPrivacyPane,
+  DesktopAssistQuickAppTarget,
   DesktopAssistResponsibleBuildInfo,
   DesktopAssistRunningAppCandidate,
   DesktopAssistSetupSnapshot,
@@ -439,6 +444,10 @@ export interface DesktopAssistHostOps {
   readonly inspectTargetApp?: (pid: number, bundleId: string) => { readonly signingTeam: string; readonly version: string }
   /** Optional seam for invoking `/usr/bin/open` in tests. */
   readonly runOpenCommand?: (args: readonly string[]) => { readonly status: number | null; readonly stderr?: string }
+  /** Optional seam overriding the draft directory created by `prepareQuickApp('textedit-new')`. */
+  readonly draftDir?: () => string
+  /** Optional seam overriding polling sleep duration inside `prepareQuickApp`. */
+  readonly sleepMs?: (ms: number) => Promise<void>
   /** Test-only immutable sealed policy ceiling override (production `index.ts` NEVER sets this). */
   readonly sealedPolicy?: DesktopAssistPolicyConfig
 }
@@ -1389,6 +1398,7 @@ export class DesktopAssistService {
     readonly stop: () => Promise<TeardownResult>
   } | undefined
   private activeRunView: DesktopAssistActiveRunView | undefined
+  private lastCompletedRun: DesktopAssistCompletedRunView | undefined
   private inFlightLaunch: {
     readonly cancel: () => void
     readonly settled: Promise<void>
@@ -4064,6 +4074,7 @@ export class DesktopAssistService {
       responsibleBuild,
       runningApps,
       ...(this.activeRunView === undefined ? {} : { activeRun: this.activeRunView }),
+      ...(this.lastCompletedRun === undefined ? {} : { lastCompletedRun: this.lastCompletedRun }),
       blockers: readiness.blockers,
     }
   }
@@ -4142,6 +4153,96 @@ export class DesktopAssistService {
   }
 
   /**
+   * Prepare a supported macOS local app (fresh empty TextEdit draft or Apple Notes)
+   * without stealing foreground focus, then wait briefly until the helper probe observes
+   * its process and visible window.
+   * @param target - Closed quick-prepare target (`textedit-new` or `notes`).
+   * @returns Prepared process/window metadata or failure reason.
+   */
+  async prepareQuickApp(target: DesktopAssistQuickAppTarget): Promise<DesktopAssistPrepareQuickAppResult> {
+    if (this.ops.platform() !== 'darwin' || this.ops.arch() !== 'arm64') {
+      return { ok: false, reason: 'unsupported_platform' }
+    }
+    const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
+    if (sealed === undefined) {
+      return { ok: false, reason: 'unsealed_runtime' }
+    }
+    /* v8 ignore next -- production default invokes /usr/bin/open */
+    const openRunner = this.ops.runOpenCommand ?? defaultRunOpenCommand
+    /* v8 ignore next -- production default invokes signed helper subprocess */
+    const cliRunner = this.ops.runHelperCli ?? defaultRunHelperCli
+    /* v8 ignore next -- production default invokes ps/codesign/PlistBuddy */
+    const appMetaResolver = this.ops.inspectTargetApp ?? inspectTargetAppDarwin
+    /* v8 ignore next -- production default uses wall-clock setTimeout */
+    const waitMs = this.ops.sleepMs ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)))
+
+    let canonicalDraftDoc: string | undefined
+    if (target === 'textedit-new') {
+      const baseDir = this.ops.draftDir?.() ?? join(homedir(), 'Documents', 'Octopus-Drafts')
+      mkdirSync(baseDir, { recursive: true })
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const draftPath = join(baseDir, `draft-${stamp}.txt`)
+      writeFileSync(draftPath, '', 'utf8')
+      try {
+        canonicalDraftDoc = pathToFileURL(realpathSync(draftPath)).href
+      } catch {
+        canonicalDraftDoc = pathToFileURL(draftPath).href
+      }
+      const openRes = openRunner(['-g', '-a', 'TextEdit', draftPath])
+      if (openRes.status !== 0) {
+        return { ok: false, reason: openRes.stderr?.trim() || 'open_textedit_failed' }
+      }
+    } else {
+      const openRes = openRunner(['-g', '-a', 'Notes'])
+      if (openRes.status !== 0) {
+        return { ok: false, reason: openRes.stderr?.trim() || 'open_notes_failed' }
+      }
+    }
+
+    const targetBundle = target === 'textedit-new' ? 'com.apple.TextEdit' : 'com.apple.Notes'
+    const excludedPids = new Set<number>([process.pid, process.ppid])
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const probeRes = cliRunner(sealed.helperPath, ['--probe'], 2_500)
+      if (probeRes.status === 0 && probeRes.stdout.trim().length > 0) {
+        const parsed = parseHelperProbeStdout(probeRes.stdout)
+        const grouped = groupProbeWindowsByApp(
+          parsed.windows,
+          excludedPids,
+          parsed.permissions?.screenRecording === true,
+          appMetaResolver,
+        )
+        const app = grouped.find(a => a.bundleId === targetBundle)
+        if (app !== undefined && app.windows.length > 0) {
+          const matchedWin = canonicalDraftDoc !== undefined
+            ? app.windows.find(w => w.document === canonicalDraftDoc)
+            : undefined
+          const chosenWin = matchedWin ?? app.windows[0]
+          if (chosenWin !== undefined) {
+            const doc = chosenWin.document ?? canonicalDraftDoc
+            return {
+              ok: true,
+              pid: app.pid,
+              bundleId: app.bundleId,
+              appName: app.appName,
+              signingTeam: app.signingTeam,
+              version: app.version,
+              windowId: chosenWin.windowId,
+              ...(doc === undefined ? {} : { document: doc }),
+            }
+          }
+        }
+      }
+      if (attempt < 11) {
+        await waitMs(180)
+      }
+    }
+    return {
+      ok: false,
+      reason: target === 'textedit-new' ? 'textedit_window_timeout' : 'notes_window_timeout',
+    }
+  }
+
+  /**
    * Launch one interactive desktop assistance task from the Client setup modal and await
    * the native SwiftUI confirmation + worker handshake result.
    * @param input - Untrusted client launch parameters (re-validated against sealed policy on Host).
@@ -4152,9 +4253,6 @@ export class DesktopAssistService {
     if (trimmedTask.length === 0) {
       return { ok: false, code: 'INVALID_TASK', reason: 'Task description cannot be empty' }
     }
-    if (!Number.isInteger(input.targetPid) || input.targetPid <= 1) {
-      return { ok: false, code: 'INVALID_TARGET', reason: 'Select a running local application first' }
-    }
     if (input.mode === 'guide' && !this.policy.guideEnabled) {
       return { ok: false, code: 'POLICY_DISABLED', reason: 'Guide me assistance mode is disabled by default-off sealed policy' }
     }
@@ -4162,20 +4260,53 @@ export class DesktopAssistService {
       return { ok: false, code: 'POLICY_DISABLED', reason: 'Do it for me assistance mode is disabled by default-off sealed policy' }
     }
 
+    let targetPid = input.targetPid
+    let targetBundleId = input.targetBundleId
+    let targetSigningTeam = input.targetSigningTeam
+    let targetVersion = input.targetVersion
+    let appDisplayName = input.appDisplayName
+    let startingWindowId = input.startingWindowId
     let allowedDocuments: string[] = input.allowedDocuments !== undefined
       ? input.allowedDocuments.filter(d => typeof d === 'string' && d.trim().length > 0)
       : []
+
+    const autoTarget = inferQuickAppTargetFromTask(trimmedTask, targetBundleId)
+    if (autoTarget !== undefined && this.ops.platform() === 'darwin' && this.ops.arch() === 'arm64') {
+      const prep = await this.prepareQuickApp(autoTarget)
+      if (prep.ok && prep.pid !== undefined) {
+        targetPid = prep.pid
+        targetBundleId = prep.bundleId ?? targetBundleId
+        targetSigningTeam = prep.signingTeam ?? targetSigningTeam
+        targetVersion = prep.version ?? targetVersion
+        appDisplayName = prep.appName ?? appDisplayName
+        startingWindowId = prep.windowId
+        if (prep.document !== undefined && allowedDocuments.length === 0) {
+          allowedDocuments = [prep.document]
+        }
+      } else if (!Number.isInteger(targetPid) || targetPid <= 1) {
+        return {
+          ok: false,
+          code: 'INVALID_TARGET',
+          reason: prep.reason ?? 'Failed to open requested local application',
+        }
+      }
+    }
+
+    if (!Number.isInteger(targetPid) || targetPid <= 1) {
+      return { ok: false, code: 'INVALID_TARGET', reason: 'Select a running local application first' }
+    }
+
     if (allowedDocuments.length === 0 && this.ops.platform() === 'darwin' && this.ops.arch() === 'arm64') {
       const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
       if (sealed !== undefined) {
         /* v8 ignore next -- production default invokes signed helper subprocess */
         const cliRunner = this.ops.runHelperCli ?? defaultRunHelperCli
-        const probeRes = cliRunner(sealed.helperPath, ['--probe', '--pid', String(input.targetPid)], 2_500)
+        const probeRes = cliRunner(sealed.helperPath, ['--probe', '--pid', String(targetPid)], 2_500)
         if (probeRes.status === 0 && probeRes.stdout.trim().length > 0) {
           const parsed = parseHelperProbeStdout(probeRes.stdout)
-          const selectedDoc = input.startingWindowId === undefined
+          const selectedDoc = startingWindowId === undefined
             ? undefined
-            : parsed.windows.find(w => w.windowId === input.startingWindowId && typeof w.document === 'string')?.document
+            : parsed.windows.find(w => w.windowId === startingWindowId && typeof w.document === 'string')?.document
           if (selectedDoc !== undefined) {
             allowedDocuments = [selectedDoc]
           } else {
@@ -4190,6 +4321,11 @@ export class DesktopAssistService {
           }
         }
       }
+      if (allowedDocuments.length === 0) {
+        allowedDocuments = startingWindowId !== undefined && Number.isInteger(startingWindowId) && startingWindowId > 0
+          ? [`octopus-window://${String(targetPid)}/${String(startingWindowId)}`, `octopus-app://${String(targetPid)}`]
+          : [`octopus-app://${String(targetPid)}`]
+      }
     }
     if (allowedDocuments.length === 0) {
       return {
@@ -4201,20 +4337,33 @@ export class DesktopAssistService {
       }
     }
 
+    this.lastCompletedRun = undefined
     const launch = await this.launchTask({
       mode: input.mode,
       taskText: trimmedTask,
-      targetPid: input.targetPid,
-      targetBundleId: input.targetBundleId,
-      targetSigningTeam: input.targetSigningTeam,
-      targetVersion: input.targetVersion,
-      appDisplayName: input.appDisplayName,
+      targetPid,
+      targetBundleId,
+      targetSigningTeam,
+      targetVersion,
+      appDisplayName,
       allowedDocuments,
       preferTextOnly: input.preferTextOnly,
       locale: input.locale,
       onEvent: (ev) => {
         if (this.activeRunView !== undefined) {
           this.activeRunView = applyAssistHostEventToRunView(this.activeRunView, ev)
+        }
+        if (ev.type === 'worker_result') {
+          this.lastCompletedRun = {
+            runId: this.activeRunView?.runId ?? 'completed',
+            ...(ev.sessionId.length > 0 ? { sessionId: ev.sessionId } : {}),
+            appDisplayName,
+            mode: input.mode,
+            outcome: ev.outcome,
+            verifiedEdits: ev.verifiedEdits,
+            summary: ev.summary,
+            ...(ev.error === undefined ? {} : { error: ev.error }),
+          }
         }
       },
     })
@@ -4882,6 +5031,40 @@ function inspectTargetAppDarwin(pid: number, _bundleId: string): { readonly sign
   return { signingTeam, version }
 }
 /* v8 ignore stop */
+
+/**
+ * Infer whether a user task explicitly asks to open or create a fresh document in
+ * macOS TextEdit (`textedit-new`) or Apple Notes (`notes`) when the currently selected
+ * target does not already satisfy that request.
+ * @param taskText - User task instruction text.
+ * @param selectedBundleId - Currently selected target bundle ID, if any.
+ * @returns Closed quick-prepare target or `undefined`.
+ */
+export function inferQuickAppTargetFromTask(
+  taskText: string,
+  selectedBundleId?: string,
+): DesktopAssistQuickAppTarget | undefined {
+  const lower = taskText.trim().toLowerCase()
+  if (lower.length === 0) return undefined
+  const mentionsTextEdit = lower.includes('记事本')
+    || lower.includes('文本编辑')
+    || lower.includes('textedit')
+    || lower.includes('notepad')
+  if (mentionsTextEdit) {
+    const asksNewDoc = lower.includes('新建')
+      || lower.includes('new doc')
+      || lower.includes('new file')
+      || lower.includes('new draft')
+    if (selectedBundleId !== 'com.apple.TextEdit' || asksNewDoc) {
+      return 'textedit-new'
+    }
+  }
+  const mentionsNotes = lower.includes('备忘录') || lower.includes('apple notes')
+  if (mentionsNotes && selectedBundleId !== 'com.apple.Notes') {
+    return 'notes'
+  }
+  return undefined
+}
 
 /**
  * Apply one Host supervision event to the sanitized active-run banner state.

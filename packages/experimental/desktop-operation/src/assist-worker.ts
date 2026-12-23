@@ -768,7 +768,7 @@ export async function runSealedAssistWorkerSession(options: {
     const approvedModel: DeepSeekCatalogModel = {
       id: ASSIST_APPROVED_MODEL_ID,
       inputModalities: ['text', 'image'],
-      maxTokens: 4096,
+      maxTokens: 8192,
     }
     const allowMaskedImages = options.ticket.imagePolicy === 'masked' && options.policy.imageAssistEnabled
     const localAttachmentStore = new LocalAttachmentStore(ctx, { dshHome: options.dshHome })
@@ -953,7 +953,15 @@ export async function runSealedAssistWorkerSession(options: {
 
     const endpoint = options.ticket.route.canonicalEndpointUrl
     const baseURL = endpoint.endsWith('/v1/messages') ? endpoint.slice(0, -'/v1/messages'.length) : endpoint
-    const systemPrompt = 'Sealed Octopus Desktop Assistance worker. Use only admitted desktop-assist tools.'
+    const systemPrompt = [
+      'You are the sealed Octopus Desktop Assistance worker operating on the user-authorized macOS application.',
+      'Rules:',
+      '1. Always call observe_app first to inspect the available windows and opaque controlRef identifiers.',
+      '2. In Guide me mode (only observe_app and point_to_control available), guide the user step by step using point_to_control with an observed controlRef and concise instruction.',
+      '3. In Do it for me mode (propose_edit available), choose the most relevant editable control (prefer AXTextArea for document or note bodies and AXTextField for single-line form fields) and call propose_edit for at most one control per turn.',
+      '4. Never click buttons, send messages, or submit destructive forms. If no editable control matches the task, explain clearly what is visible and stop.',
+      '5. After completing the requested edit or guidance, reply concisely in the same language as the user request.',
+    ].join('\n')
     const sessionFolder = join(options.dshHome, 'sessions', '_no-cwd', encodeURIComponent(options.sessionId))
     let pendingToolRenderRef: ImageAttachmentRef | undefined
     const errorDetail = (err: unknown): string => (err instanceof Error ? err.message : String(err))
@@ -1547,13 +1555,22 @@ export async function executeAssistWorkerCli(
       ...(ticketMaxCropBytes === undefined ? {} : { maxCropBytes: ticketMaxCropBytes }),
       ...(ticketMaxCropPixels === undefined ? {} : { maxCropPixels: ticketMaxCropPixels }),
       ...(mode === 'edit' ? {
-        editAllowlist: [{
-          bundleId: targetBundleId,
-          signingTeam: targetSigningTeam,
-          minVersion: targetVersion,
-          maxVersion: targetVersion,
-          controlRole: 'AXTextField',
-        }],
+        editAllowlist: [
+          {
+            bundleId: targetBundleId,
+            signingTeam: targetSigningTeam,
+            minVersion: targetVersion,
+            maxVersion: targetVersion,
+            controlRole: 'AXTextField',
+          },
+          {
+            bundleId: targetBundleId,
+            signingTeam: targetSigningTeam,
+            minVersion: targetVersion,
+            maxVersion: targetVersion,
+            controlRole: 'AXTextArea',
+          },
+        ],
       } : {}),
       approvedRoutes: [{
         providerId: ASSIST_APPROVED_PROVIDER_ID,
@@ -1623,15 +1640,15 @@ export async function executeAssistWorkerCli(
          AND filter to the verified target bundle/team/version! */
       const narrowedAllowlist = mode === 'edit'
         ? candidateRules.filter((rule) => {
-          if (rule.bundleId !== targetBundleId
-            || rule.signingTeam !== targetSigningTeam
+          if ((rule.bundleId !== '*' && rule.bundleId !== targetBundleId)
+            || (rule.signingTeam !== '*' && rule.signingTeam !== targetSigningTeam)
             || compareDotted(targetVersion, rule.minVersion) < 0
             || compareDotted(targetVersion, rule.maxVersion) > 0) {
             return false
           }
           return sealedCeiling.editAllowlist.some(sealed =>
-            sealed.bundleId === rule.bundleId
-            && sealed.signingTeam === rule.signingTeam
+            (sealed.bundleId === '*' || sealed.bundleId === rule.bundleId)
+            && (sealed.signingTeam === '*' || sealed.signingTeam === rule.signingTeam)
             && sealed.controlRole === rule.controlRole
             && compareDotted(rule.minVersion, sealed.minVersion) >= 0
             && compareDotted(rule.maxVersion, sealed.maxVersion) <= 0

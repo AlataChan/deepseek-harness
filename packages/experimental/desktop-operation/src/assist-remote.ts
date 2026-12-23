@@ -11,7 +11,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { DesktopAssistService } from './assist-host.ts'
 import type {
+  DesktopAssistPrepareQuickAppResult,
   DesktopAssistPrivacyPane,
+  DesktopAssistQuickAppTarget,
   DesktopAssistSetupSnapshot,
   DesktopAssistSimpleActionResult,
   DesktopAssistStartTaskInput,
@@ -93,6 +95,19 @@ export class DesktopAssistRemote extends TypertRemoteService {
   @Remote
   revealResponsibleApp(): Promise<DesktopAssistSimpleActionResult> {
     return Promise.resolve(this.service.revealAppInFinder())
+  }
+
+  /**
+   * Prepare a supported macOS local app (such as a fresh TextEdit draft or Apple Notes)
+   * on demand without stealing foreground focus so the user can launch immediately.
+   * @param input - Closed quick-prepare target identifier.
+   * @returns Prepared process/window metadata or refusal detail.
+   */
+  @Remote
+  async prepareQuickApp(input: {
+    readonly target: DesktopAssistQuickAppTarget
+  }): Promise<DesktopAssistPrepareQuickAppResult> {
+    return await this.service.prepareQuickApp(input.target)
   }
 
   /**

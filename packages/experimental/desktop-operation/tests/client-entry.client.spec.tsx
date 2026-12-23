@@ -22,6 +22,8 @@ import type {
   AssistClientRecoveryCheckValue,
   AssistClientRecoveryOutcome,
   AssistClientRecoveryReadValue,
+  DesktopAssistPrepareQuickAppResult,
+  DesktopAssistQuickAppTarget,
   DesktopAssistSetupSnapshot,
   DesktopAssistSimpleActionResult,
   DesktopAssistStartTaskResult,
@@ -137,6 +139,7 @@ function makeRemote(overrides: Partial<DesktopAssistRemoteClient> = {}): {
     highlightWindow: Array<{ pid: number; windowId: number; durationMs?: number }>
     openPrivacySettings: string[]
     revealCount: number
+    prepareQuickApp: DesktopAssistQuickAppTarget[]
     startTask: unknown[]
     stopCount: number
   }
@@ -146,6 +149,7 @@ function makeRemote(overrides: Partial<DesktopAssistRemoteClient> = {}): {
     highlightWindow: [] as Array<{ pid: number; windowId: number; durationMs?: number }>,
     openPrivacySettings: [] as string[],
     revealCount: 0,
+    prepareQuickApp: [] as DesktopAssistQuickAppTarget[],
     startTask: [] as unknown[],
     stopCount: 0,
   }
@@ -165,6 +169,18 @@ function makeRemote(overrides: Partial<DesktopAssistRemoteClient> = {}): {
     async revealResponsibleApp() {
       calls.revealCount += 1
       return ok<DesktopAssistSimpleActionResult>({ ok: true, detail: '/Applications/octopus_DSH.app' })
+    },
+    async prepareQuickApp(input) {
+      calls.prepareQuickApp.push(input.target)
+      return ok<DesktopAssistPrepareQuickAppResult>({
+        ok: true,
+        pid: 4242,
+        bundleId: input.target === 'textedit-new' ? 'com.apple.TextEdit' : 'com.apple.Notes',
+        appName: input.target === 'textedit-new' ? 'TextEdit' : 'Notes',
+        signingTeam: 'apple',
+        version: '1.20',
+        windowId: 101,
+      })
     },
     async startTask(input) {
       calls.startTask.push(input)
@@ -248,10 +264,12 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
       bind: () => (k: string) => k,
       getSnapshot: () => ({ active: 'zh-CN' }),
     }
+    const openedSessions: string[] = []
     const baseCtx = {
       get(key: string) {
         if (key === 'remote') return { desktopAssist: remote, session: makeRecoveryClient(), $mount: async () => async () => {} }
         if (key === 'sessions') return sessions
+        if (key === 'workspaceNavigation') return { openSession: (id: string) => { openedSessions.push(id) } }
         return undefined
       },
       slots,
@@ -272,7 +290,11 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
       if (typeof cb.getActiveSessionId === 'function') {
         expect((cb.getActiveSessionId as () => string | undefined)()).toBe('s-1')
       }
+      if (typeof cb.onOpenSessionHistory === 'function') {
+        ;(cb.onOpenSessionHistory as (id: string) => void)('s-1')
+      }
     }
+    expect(openedSessions).toEqual(['s-1'])
     /* Also cover sessions list with no mainView row and non-string agentPreset. */
     const sessionsPlain = {
       list: {
@@ -298,9 +320,17 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     }
     const emptyCtx = {
       ...baseCtx,
-      get: (k: string) => (k === 'sessions' ? sessionsEmpty : baseCtx.get(k)),
+      get: (k: string) => (
+        k === 'sessions'
+          ? sessionsEmpty
+          : (k === 'workspaceNavigation' ? { openSession: null } : baseCtx.get(k))
+      ),
     } as never as ClientContext
     const dEmpty = registerAssistUi(emptyCtx, remote)
+    const lastModalCb = injectedCallbacks.at(-4)
+    if (typeof lastModalCb?.onOpenSessionHistory === 'function') {
+      ;(lastModalCb.onOpenSessionHistory as (id: string) => void)('s-idle')
+    }
     const lastCard = injectedCallbacks.at(-1)
     if (typeof lastCard?.getActiveSessionId === 'function') {
       expect((lastCard.getActiveSessionId as () => string | undefined)()).toBeUndefined()
@@ -651,6 +681,9 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
       async revealResponsibleApp() {
         return fail('reveal failed')
       },
+      async prepareQuickApp() {
+        return fail('prep failed')
+      },
       async startTask() {
         return fail('start failed')
       },
@@ -669,6 +702,7 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     const failSource = createAssistSource(failRemote, failRecovery)
     expect(await failSource.refreshSetup(true)).toBeNull()
     expect(failSource.getSnapshot().error).toBe('probe failed')
+    expect((await failSource.prepareQuickApp('textedit-new')).ok).toBe(false)
     expect((await failSource.highlightWindow(1, 2)).ok).toBe(false)
     expect((await failSource.openPrivacySettings('accessibility')).ok).toBe(false)
     expect((await failSource.revealResponsibleApp()).ok).toBe(false)
@@ -694,6 +728,7 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
       async highlightWindow() { throw new Error('boom-hl') },
       async openPrivacySettings() { throw 'boom-open' },
       async revealResponsibleApp() { throw 'boom-reveal' },
+      async prepareQuickApp() { throw new Error('boom-prep') },
       async startTask() { throw new Error('boom-start') },
       async stopActiveTask() { throw 'boom-stop' },
     }
@@ -703,6 +738,7 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     }
     const throwSource = createAssistSource(throwRemote, throwRecovery)
     expect(await throwSource.refreshSetup()).toBeNull()
+    expect((await throwSource.prepareQuickApp('notes')).reason).toBe('boom-prep')
     expect((await throwSource.highlightWindow(1, 2)).detail).toBe('boom-hl')
     expect((await throwSource.openPrivacySettings('accessibility')).detail).toBe('boom-open')
     expect((await throwSource.revealResponsibleApp()).detail).toBe('boom-reveal')
@@ -725,6 +761,7 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     /* Missing remote / disposed source paths. */
     const noRemoteSource = createAssistSource(undefined, undefined)
     expect(await noRemoteSource.refreshSetup()).toBeNull()
+    expect((await noRemoteSource.prepareQuickApp('notes')).ok).toBe(false)
     expect((await noRemoteSource.highlightWindow(1, 2)).ok).toBe(false)
     expect((await noRemoteSource.openPrivacySettings('accessibility')).ok).toBe(false)
     expect((await noRemoteSource.revealResponsibleApp()).ok).toBe(false)
@@ -773,6 +810,7 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
           if (typeof injected.readComposerDraft === 'function') (injected.readComposerDraft as () => void)()
           if (typeof injected.getUiLocale === 'function') (injected.getUiLocale as () => void)()
           if (typeof injected.getActiveSessionId === 'function') (injected.getActiveSessionId as () => void)()
+          if (typeof injected.onOpenSessionHistory === 'function') (injected.onOpenSessionHistory as (id: string) => void)('s-none')
           if (typeof injected.bindInputActions === 'function') {
             const rel = (injected.bindInputActions as (a: undefined) => () => void)(undefined)
             rel()
@@ -1379,5 +1417,238 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     u2.unmount()
     rejectImg(new Error('late-img-err'))
     await Promise.resolve()
+  })
+
+  it('preserves runningApps and permissions across refreshSetup(false), supports quick-prepare buttons, activeRun polling, auto-intent start, and completedRun banner', async () => {
+    /* 1. Regression check: refreshSetup(false) merges prior permissions/runningApps when probe was omitted,
+       and startTask refusal does NOT wipe out the running-apps list. */
+    let statusPollCount = 0
+    const { remote: mergeRemote, calls: mergeCalls } = makeRemote({
+      async getSetupSnapshot(input) {
+        mergeCalls.getSetupSnapshot.push(input)
+        if (!input.probeApps) {
+          statusPollCount += 1
+          return ok(makeSnapshot({
+            guideEnabled: true,
+            editEnabled: true,
+            canLaunchGuide: true,
+            canLaunchEdit: true,
+            permissions: undefined,
+            runningApps: [],
+            activeRun: statusPollCount === 1
+              ? { runId: 'r-poll', mode: 'edit', appDisplayName: 'TextEdit', targetPid: 4242, status: 'running' }
+              : undefined,
+            lastCompletedRun: statusPollCount >= 2
+              ? {
+                runId: 'r-poll',
+                sessionId: 'sess-done',
+                appDisplayName: 'TextEdit',
+                mode: 'edit',
+                outcome: 'completed',
+                verifiedEdits: 1,
+                summary: 'Wrote greeting',
+              }
+              : undefined,
+          }))
+        }
+        return ok(makeSnapshot({
+          guideEnabled: true,
+          editEnabled: true,
+          canLaunchGuide: true,
+          canLaunchEdit: true,
+        }))
+      },
+      async startTask(input) {
+        mergeCalls.startTask.push(input)
+        return ok({ ok: false, code: 'POLICY_DISABLED', reason: 'refused without wiping apps' })
+      },
+    })
+    const mergeSource = createAssistSource(mergeRemote)
+    await mergeSource.refreshSetup(true)
+    expect(mergeSource.getSnapshot().snapshot?.runningApps).toHaveLength(1)
+    expect(mergeSource.getSnapshot().snapshot?.permissions?.accessibility).toBe(true)
+
+    /* Start refusal keeps runningApps and does NOT trigger refreshSetup(false). */
+    const refused = await mergeSource.startTask({
+      mode: 'edit',
+      taskText: 'hello',
+      targetPid: 4242,
+      targetBundleId: 'com.apple.TextEdit',
+      targetSigningTeam: 'apple',
+      targetVersion: '1.20',
+      appDisplayName: 'TextEdit',
+      preferTextOnly: true,
+      locale: 'zh',
+    })
+    expect(refused.ok).toBe(false)
+    expect(mergeSource.getSnapshot().snapshot?.runningApps).toHaveLength(1)
+    expect(mergeCalls.getSetupSnapshot).toHaveLength(1)
+
+    /* Non-probe refreshSetup(false) keeps prior permissions and runningApps intact. */
+    await mergeSource.refreshSetup(false)
+    expect(mergeSource.getSnapshot().snapshot?.runningApps).toHaveLength(1)
+    expect(mergeSource.getSnapshot().snapshot?.permissions?.accessibility).toBe(true)
+    expect(mergeSource.getSnapshot().snapshot?.activeRun?.runId).toBe('r-poll')
+
+    /* Also cover refreshSetup(false) when prior snapshot itself had permissions: undefined. */
+    const noPermSrc = createAssistSource(makeRemote({
+      getSetupSnapshot: async () => ok(makeSnapshot({ permissions: undefined, runningApps: [] })),
+    }).remote)
+    await noPermSrc.refreshSetup(true)
+    await noPermSrc.refreshSetup(false)
+    expect(noPermSrc.getSnapshot().snapshot?.permissions).toBeUndefined()
+
+    /* 2. Quick-prepare buttons, auto-intent start on empty app list, activeRun 1.5s polling, and completedRun banner. */
+    const onOpenCompleted = vi.fn()
+    let prepAttempt = 0
+    const { remote: quickRemote, calls: quickCalls } = makeRemote({
+      async getSetupSnapshot(input) {
+        quickCalls.getSetupSnapshot.push(input)
+        return ok(makeSnapshot({
+          guideEnabled: true,
+          editEnabled: true,
+          canLaunchGuide: true,
+          canLaunchEdit: true,
+          runningApps: [],
+          lastCompletedRun: {
+            runId: 'r-done',
+            sessionId: 'sess-completed',
+            appDisplayName: 'TextEdit',
+            mode: 'edit',
+            outcome: 'completed',
+            verifiedEdits: 1,
+            summary: 'Wrote text',
+            error: 'minor note',
+          },
+        }))
+      },
+      async prepareQuickApp(input) {
+        quickCalls.prepareQuickApp.push(input.target)
+        prepAttempt += 1
+        if (prepAttempt === 1) {
+          return ok({
+            ok: true,
+            pid: 9001,
+            bundleId: 'com.apple.TextEdit',
+            appName: 'TextEdit',
+            signingTeam: 'apple',
+            version: '1.20',
+          })
+        }
+        if (prepAttempt === 2) {
+          return ok({ ok: true })
+        }
+        if (prepAttempt === 3) {
+          return ok({ ok: false, reason: 'notes unavailable' })
+        }
+        return ok({ ok: false })
+      },
+    })
+    const quickSource = createAssistSource(quickRemote)
+    quickSource.openModal('real')
+    const { rerender } = render(
+      <DesktopAssistModal
+        source={quickSource}
+        readComposerDraft={() => ''}
+        getUiLocale={() => 'zh'}
+        onOpenSessionHistory={onOpenCompleted}
+        t={tEn}
+      />,
+    )
+    await waitFor(() => {
+      expect(document.querySelector('[data-assist-quick-app="textedit-new"]')).toBeTruthy()
+    })
+
+    /* Even with runningApps: [] and selectedWindowId === null, typing a Notepad/TextEdit task enables Start and calls startTask. */
+    const taskInput = screen.getByLabelText(en['prepare.taskLabel']) as HTMLTextAreaElement
+    fireEvent.change(taskInput, { target: { value: '打开记事本，新建一个文档，写入我今天非常的开心' } })
+    const startBtn = document.querySelector('[data-assist-start-button]') as HTMLButtonElement
+    expect(startBtn.disabled).toBe(false)
+    fireEvent.click(startBtn)
+    await waitFor(() => {
+      expect(quickCalls.startTask).toHaveLength(1)
+    })
+
+    /* Click quick-prepare TextEdit (succeeds with undefined windowId, then ok without pid) and Notes (fails with & without reason). */
+    fireEvent.click(document.querySelector('[data-assist-quick-app="textedit-new"]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(quickCalls.prepareQuickApp).toEqual(['textedit-new'])
+    })
+    fireEvent.click(document.querySelector('[data-assist-quick-app="textedit-new"]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(quickCalls.prepareQuickApp).toHaveLength(2)
+    })
+    fireEvent.click(document.querySelector('[data-assist-quick-app="notes"]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(screen.getByText('notes unavailable')).toBeTruthy()
+    })
+    fireEvent.click(document.querySelector('[data-assist-quick-app="notes"]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(screen.getByText(en['recovery.unavailable'])).toBeTruthy()
+    })
+
+    /* Completed run banner renders (both with error+summary and clean empty summary) and opens session history. */
+    expect(document.querySelector('[data-assist-completed-banner]')).toBeTruthy()
+    fireEvent.click(document.querySelector('[data-assist-open-completed-session]') as HTMLButtonElement)
+    expect(onOpenCompleted).toHaveBeenCalledWith('sess-completed')
+    expect(quickSource.getSnapshot().modalOpen).toBe(false)
+
+    const cleanDoneSource = createAssistSource(makeRemote({
+      getSetupSnapshot: async () => ok(makeSnapshot({
+        guideEnabled: true,
+        canLaunchGuide: true,
+        lastCompletedRun: {
+          runId: 'r-clean',
+          appDisplayName: 'Notes',
+          mode: 'guide',
+          outcome: 'completed',
+          verifiedEdits: 0,
+          summary: '',
+        },
+      })),
+    }).remote)
+    cleanDoneSource.openModal('real')
+    rerender(
+      <DesktopAssistModal
+        source={cleanDoneSource}
+        readComposerDraft={() => ''}
+        getUiLocale={() => 'en'}
+        t={tEn}
+      />,
+    )
+    await waitFor(() => {
+      expect(document.querySelector('[data-assist-completed-banner]')).toBeTruthy()
+    })
+
+    /* Active run polling interval fires refreshSetup(false) every 1500ms while open. */
+    vi.useFakeTimers()
+    const pollCalls: Array<{ probeApps: boolean }> = []
+    const pollSource = createAssistSource(makeRemote({
+      async getSetupSnapshot(input) {
+        pollCalls.push(input)
+        return ok(makeSnapshot({
+          guideEnabled: true,
+          editEnabled: true,
+          canLaunchGuide: true,
+          canLaunchEdit: true,
+          activeRun: { runId: 'r-active', mode: 'edit', appDisplayName: 'TextEdit', targetPid: 4242, status: 'running' },
+        }))
+      },
+    }).remote)
+    pollSource.openModal('real')
+    await act(async () => { await Promise.resolve() })
+    rerender(
+      <DesktopAssistModal
+        source={pollSource}
+        readComposerDraft={() => ''}
+        getUiLocale={() => 'en'}
+        t={tEn}
+      />,
+    )
+    await act(async () => {
+      vi.advanceTimersByTime(1_600)
+    })
+    expect(pollCalls.some(c => c.probeApps === false)).toBe(true)
+    vi.useRealTimers()
   })
 })

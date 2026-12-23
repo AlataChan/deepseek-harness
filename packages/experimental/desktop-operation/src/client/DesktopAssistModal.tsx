@@ -28,6 +28,7 @@ import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
   AssistClientRecoveryCheckValue,
   DesktopAssistPrivacyPane,
+  DesktopAssistQuickAppTarget,
   DesktopAssistRunningAppCandidate,
   DesktopAssistWindowCandidate,
 } from '../assist-remote-types.ts'
@@ -56,6 +57,16 @@ function isHowToRequest(text: string): boolean {
     || lower.includes('教我')
     || lower.includes('怎么')
     || lower.includes('如何')
+}
+
+function hasQuickAppIntent(text: string): boolean {
+  const lower = text.trim().toLowerCase()
+  return lower.includes('记事本')
+    || lower.includes('文本编辑')
+    || lower.includes('textedit')
+    || lower.includes('notepad')
+    || lower.includes('备忘录')
+    || lower.includes('apple notes')
 }
 
 function formatWindowLabel(
@@ -177,6 +188,17 @@ export function DesktopAssistModal({
       }
     }
   }, [state.snapshot, selectedPid, taskText])
+
+  /* Poll active run status while modal is open on Real tab and a run is active. */
+  useEffect(() => {
+    if (!state.modalOpen || state.activeTab !== 'real' || state.snapshot?.activeRun === undefined) {
+      return undefined
+    }
+    const timer = setInterval(() => {
+      void source.refreshSetup(false)
+    }, 1_500)
+    return () => { clearInterval(timer) }
+  }, [source, state.modalOpen, state.activeTab, state.snapshot?.activeRun])
 
   /* Simulated background fill progression in Practice Do it for me mode. */
   useEffect(() => {
@@ -316,6 +338,17 @@ export function DesktopAssistModal({
     void source.openPrivacySettings(pane)
   }
 
+  const handlePrepareQuickApp = async (target: DesktopAssistQuickAppTarget): Promise<void> => {
+    setLaunchNotice(null)
+    const res = await source.prepareQuickApp(target)
+    if (res.ok && res.pid !== undefined) {
+      setSelectedPid(res.pid)
+      setSelectedWindowId(res.windowId ?? null)
+    } else if (!res.ok) {
+      setLaunchNotice({ ok: false, text: res.reason ?? t('recovery.unavailable') })
+    }
+  }
+
   const handleStartRealTask = async (): Promise<void> => {
     setLaunchNotice(null)
     const trimmed = taskText.trim()
@@ -323,20 +356,20 @@ export function DesktopAssistModal({
       setLaunchNotice({ ok: false, text: t('prepare.needTaskError') })
       return
     }
-    /* v8 ignore next 4 -- start button is disabled whenever selectedApp is undefined */
-    if (selectedApp === undefined) {
+    const autoIntent = hasQuickAppIntent(trimmed)
+    /* v8 ignore next 4 -- start button is disabled whenever selectedApp is undefined and task has no quick-app intent */
+    if (selectedApp === undefined && !autoIntent) {
       setLaunchNotice({ ok: false, text: t('prepare.needTargetError') })
       return
     }
     const res = await source.startTask({
       mode: selectedMode,
       taskText: trimmed,
-      targetPid: selectedApp.pid,
-      targetBundleId: selectedApp.bundleId,
-      targetSigningTeam: selectedApp.signingTeam,
-      targetVersion: selectedApp.version,
-      appDisplayName: selectedApp.appName,
-      /* v8 ignore next -- selectedWindowId is always initialized alongside selectedApp */
+      targetPid: selectedApp?.pid ?? 0,
+      targetBundleId: selectedApp?.bundleId ?? '',
+      targetSigningTeam: selectedApp?.signingTeam ?? '',
+      targetVersion: selectedApp?.version ?? '',
+      appDisplayName: selectedApp?.appName ?? '',
       ...(selectedWindowId === null ? {} : { startingWindowId: selectedWindowId }),
       preferTextOnly,
       locale: getUiLocale(),
@@ -360,10 +393,13 @@ export function DesktopAssistModal({
 
   const activeRun = snapshot?.activeRun
   const activeRunSessionId = activeRun?.sessionId
+  const completedRun = activeRun === undefined ? snapshot?.lastCompletedRun : undefined
+  const completedRunSessionId = completedRun?.sessionId
   const anyRealModeEnabled = snapshot !== null && (snapshot.guideEnabled || snapshot.editEnabled)
   const canLaunchSelectedMode = snapshot !== null && (
     selectedMode === 'edit' ? snapshot.canLaunchEdit : snapshot.canLaunchGuide
   )
+  const quickAppIntentMatched = hasQuickAppIntent(taskText)
   const perms = snapshot?.permissions
   const missingAnyRequiredPerm = perms !== undefined && (!perms.accessibility || !perms.inputMonitoring)
 
@@ -503,6 +539,37 @@ export function DesktopAssistModal({
                   <span>{state.stopping ? t('active.stopping') : t('active.stopButton')}</span>
                 </button>
               </div>
+            </div>
+          )}
+
+          {completedRun !== undefined && (
+            <div className={css.activeBanner} data-assist-completed-banner="">
+              <div className={css.permMeta}>
+                <span className={css.permNameRow}>
+                  <StateDot state={completedRun.error === undefined ? 'done' : 'error'} />
+                  <span>{t('completed.bannerTitle')} · {completedRun.appDisplayName}</span>
+                </span>
+                <p className={css.note}>
+                  {t('completed.verifiedEdits', { count: String(completedRun.verifiedEdits) })}
+                  {completedRun.summary.length > 0 ? ` · ${completedRun.summary}` : ''}
+                  {completedRun.error !== undefined ? ` · ${completedRun.error}` : ''}
+                </p>
+              </div>
+              {completedRunSessionId !== undefined && onOpenSessionHistory !== undefined && (
+                <div className={css.rowActions}>
+                  <button
+                    type="button"
+                    className={css.pillBtn}
+                    data-assist-open-completed-session=""
+                    onClick={() => {
+                      onOpenSessionHistory(completedRunSessionId)
+                      source.closeModal()
+                    }}
+                  >
+                    {t('completed.openSession')}
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -750,15 +817,47 @@ export function DesktopAssistModal({
               <div className={css.card} data-assist-picker-card="">
                 <div className={css.cardHeader}>
                   <h3 className={css.sectionTitle}>{t('picker.title')}</h3>
-                  <button
-                    type="button"
-                    className={css.pillBtn}
-                    disabled={state.loading}
-                    onClick={() => { void source.refreshSetup(true) }}
-                  >
-                    <IconRefreshOutlineRegular size={13} />
-                    <span>{state.loading ? t('real.checking') : t('real.refreshApps')}</span>
-                  </button>
+                  <div className={css.rowActions}>
+                    {anyRealModeEnabled && snapshot.platformSupported && (
+                      <>
+                        <button
+                          type="button"
+                          className={css.pillBtn}
+                          data-assist-quick-app="textedit-new"
+                          disabled={state.preparingApp !== null || state.loading}
+                          onClick={() => { void handlePrepareQuickApp('textedit-new') }}
+                        >
+                          <span>
+                            {state.preparingApp === 'textedit-new'
+                              ? t('picker.preparing')
+                              : t('picker.quickNewTextEdit')}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className={css.pillBtn}
+                          data-assist-quick-app="notes"
+                          disabled={state.preparingApp !== null || state.loading}
+                          onClick={() => { void handlePrepareQuickApp('notes') }}
+                        >
+                          <span>
+                            {state.preparingApp === 'notes'
+                              ? t('picker.preparing')
+                              : t('picker.quickOpenNotes')}
+                          </span>
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className={css.pillBtn}
+                      disabled={state.loading || state.preparingApp !== null}
+                      onClick={() => { void source.refreshSetup(true) }}
+                    >
+                      <IconRefreshOutlineRegular size={13} />
+                      <span>{state.loading ? t('real.checking') : t('real.refreshApps')}</span>
+                    </button>
+                  </div>
                 </div>
 
                 {perms !== undefined && !perms.screenRecording && (
@@ -892,7 +991,7 @@ export function DesktopAssistModal({
                     type="button"
                     className={`${css.pillBtn} ${css.pillBtnPrimary}`}
                     data-assist-start-button=""
-                    disabled={!canLaunchSelectedMode || state.starting || selectedApp === undefined}
+                    disabled={!canLaunchSelectedMode || state.starting || (selectedApp === undefined && !quickAppIntentMatched)}
                     onClick={() => { void handleStartRealTask() }}
                   >
                     <IconPlayOutlineRegular size={12} />

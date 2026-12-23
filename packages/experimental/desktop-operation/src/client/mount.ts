@@ -46,6 +46,16 @@ function readSessionRecoveryRemote(ctx: ClientContext): DesktopAssistSessionReco
   return remote?.session
 }
 
+function openWorkspaceSession(ctx: ClientContext, sessionId: string): void {
+  const nav: unknown = Reflect.apply(ctx.get, ctx, ['workspaceNavigation'])
+  if (typeof nav === 'object' && nav !== null && 'openSession' in nav) {
+    const openFn = Reflect.get(nav, 'openSession')
+    if (typeof openFn === 'function') {
+      Reflect.apply(openFn, nav, [sessionId])
+    }
+  }
+}
+
 function getMainViewSessionRow(ctx: ClientContext): { readonly id: string; readonly agentPreset?: string } | undefined {
   const sessions = ctx.get('sessions')
   if (sessions === undefined) return undefined
@@ -160,6 +170,7 @@ export function registerAssistUi(
           source,
           readComposerDraft: () => '',
           getUiLocale: () => (ctx.locale.getSnapshot().active.startsWith('en') ? 'en' : 'zh'),
+          onOpenSessionHistory: (sessionId: string) => { openWorkspaceSession(ctx, sessionId) },
         }),
       }, DesktopAssistModal)))
 

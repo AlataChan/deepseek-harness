@@ -194,6 +194,15 @@ openPrivacySettings(pane: DesktopAssistPrivacyPane): DesktopAssistSimpleActionRe
 revealAppInFinder(): DesktopAssistSimpleActionResult
 
 /**
+ * Prepare a supported macOS local app (fresh empty TextEdit draft or Apple Notes)
+ * without stealing foreground focus, then wait briefly until the helper probe observes
+ * its process and visible window.
+ * @param target - Closed quick-prepare target (`textedit-new` or `notes`).
+ * @returns Prepared process/window metadata or failure reason.
+ */
+async prepareQuickApp(target: DesktopAssistQuickAppTarget): Promise<DesktopAssistPrepareQuickAppResult>
+
+/**
  * Launch one interactive desktop assistance task from the Client setup modal and await
  * the native SwiftUI confirmation + worker handshake result.
  * @param input - Untrusted client launch parameters (re-validated against sealed policy on Host).
@@ -247,6 +256,14 @@ Host Typert Remote namespace (`desktopAssist`) mounted alongside `ctx.desktopAss
  * @returns Whether Finder reveal succeeded.
  */
 @Remote revealResponsibleApp(): Promise<DesktopAssistSimpleActionResult>
+
+/**
+ * Prepare a supported macOS local app (such as a fresh TextEdit draft or Apple Notes)
+ * on demand without stealing foreground focus so the user can launch immediately.
+ * @param input - Closed quick-prepare target identifier.
+ * @returns Prepared process/window metadata or refusal detail.
+ */
+@Remote async prepareQuickApp(input: { readonly target: DesktopAssistQuickAppTarget }): Promise<DesktopAssistPrepareQuickAppResult>
 
 /**
  * Prepare one desktop assistance task and hand off to the signed native helper's

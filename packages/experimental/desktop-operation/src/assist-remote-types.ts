@@ -54,6 +54,34 @@ export interface DesktopAssistRunningAppCandidate {
   readonly windows: readonly DesktopAssistWindowCandidate[]
 }
 
+/** Closed quick-prepare target applications that Host can launch or open a clean draft for on demand. */
+export type DesktopAssistQuickAppTarget = 'textedit-new' | 'notes'
+
+/** Result returned after preparing a quick target app or clean draft window on macOS. */
+export interface DesktopAssistPrepareQuickAppResult {
+  readonly ok: boolean
+  readonly pid?: number | undefined
+  readonly bundleId?: string | undefined
+  readonly appName?: string | undefined
+  readonly signingTeam?: string | undefined
+  readonly version?: string | undefined
+  readonly windowId?: number | undefined
+  readonly document?: string | undefined
+  readonly reason?: string | undefined
+}
+
+/** Terminal summary of the most recently completed desktop assistance run owned by this Host. */
+export interface DesktopAssistCompletedRunView {
+  readonly runId: string
+  readonly sessionId?: string | undefined
+  readonly appDisplayName: string
+  readonly mode: 'guide' | 'edit'
+  readonly outcome: string
+  readonly verifiedEdits: number
+  readonly summary: string
+  readonly error?: string | undefined
+}
+
 /** Summary of an active supervised assistance run owned by this Host. */
 export interface DesktopAssistActiveRunView {
   readonly runId: string
@@ -96,6 +124,7 @@ export interface DesktopAssistSetupSnapshot {
   readonly responsibleBuild: DesktopAssistResponsibleBuildInfo
   readonly runningApps: readonly DesktopAssistRunningAppCandidate[]
   readonly activeRun?: DesktopAssistActiveRunView | undefined
+  readonly lastCompletedRun?: DesktopAssistCompletedRunView | undefined
   readonly blockers: readonly string[]
 }
 

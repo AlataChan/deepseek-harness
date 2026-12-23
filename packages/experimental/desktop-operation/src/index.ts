@@ -220,6 +220,7 @@ export {
   createDarwinAxCarrierLivenessChannel,
   DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER,
   DesktopAssistService,
+  inferQuickAppTargetFromTask,
   parseCodesignDisplayIdentity,
   verifyDarwinCarrierAncestry,
 } from './assist-host.ts'
@@ -228,8 +229,11 @@ export { DESKTOP_ASSIST_TOOL_WIRE_NAMES } from './assist-remote-types.ts'
 export type {
   DesktopAssistActiveRunView,
   DesktopAssistApprovedRouteView,
+  DesktopAssistCompletedRunView,
   DesktopAssistPermissionState,
+  DesktopAssistPrepareQuickAppResult,
   DesktopAssistPrivacyPane,
+  DesktopAssistQuickAppTarget,
   DesktopAssistResponsibleBuildInfo,
   DesktopAssistRunningAppCandidate,
   DesktopAssistSetupSnapshot,

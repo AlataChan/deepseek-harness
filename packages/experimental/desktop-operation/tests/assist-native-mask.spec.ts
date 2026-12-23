@@ -1188,7 +1188,7 @@ print("{\\"ok\\":true}")
     const strStart = axSrc.indexOf('static NSString *ax_copy_string_strict(')
     const strEnd = axSrc.indexOf('static bool ax_copy_frame_strict(')
     const predStart = axSrc.indexOf('static bool is_secure_control(')
-    const predEnd = axSrc.indexOf('static uint32_t ax_window_cg_id(')
+    const predEnd = axSrc.indexOf('static uint32_t ax_window_cg_id(', predStart)
     const pathStart = axSrc.indexOf('static bool path_has_dot_segments(')
     const collectorEnd = axSrc.indexOf('char *assist_collect_app_controls_scoped_json(')
     const auditStart = axSrc.indexOf('static void audit_window_visual_layout_only(')
@@ -1364,6 +1364,10 @@ static bool ax_copy_frame_strict(CFTypeRef e, CGRect *r) {
 static bool control_supports_conditional_write(CFTypeRef e, NSString **rev) {
   if (rev != NULL) *rev = @"1:0";
   return [(__bridge NSDictionary *)e objectForKey:@"cas"] != nil;
+}
+
+static bool control_supports_standard_ax_value_write(CFTypeRef e) {
+  return [(__bridge NSDictionary *)e objectForKey:@"stdWrite"] != nil;
 }
 
 #define sha256_hex_nsstring(...) ((void)0)

@@ -99,8 +99,8 @@ private func allowlistRuleMatchesTarget(
   signingTeam: String,
   version: String
 ) -> Bool {
-  rule.bundleId == bundleId
-    && rule.signingTeam == signingTeam
+  (rule.bundleId == "*" || rule.bundleId == bundleId)
+    && (rule.signingTeam == "*" || rule.signingTeam == signingTeam)
     && compareDottedVersions(version, rule.minVersion) >= 0
     && compareDottedVersions(version, rule.maxVersion) <= 0
 }

@@ -14,7 +14,9 @@ import type {
   AssistClientRecoveryReadRequest,
   AssistClientRecoveryReadValue,
   AssistClientRecoverySummary,
+  DesktopAssistPrepareQuickAppResult,
   DesktopAssistPrivacyPane,
+  DesktopAssistQuickAppTarget,
   DesktopAssistSetupSnapshot,
   DesktopAssistSimpleActionResult,
   DesktopAssistStartTaskInput,
@@ -33,6 +35,9 @@ export interface DesktopAssistRemoteClient {
     input: { readonly pane: DesktopAssistPrivacyPane },
   ) => Promise<RemoteResult<DesktopAssistSimpleActionResult>>
   readonly revealResponsibleApp: () => Promise<RemoteResult<DesktopAssistSimpleActionResult>>
+  readonly prepareQuickApp: (
+    input: { readonly target: DesktopAssistQuickAppTarget },
+  ) => Promise<RemoteResult<DesktopAssistPrepareQuickAppResult>>
   readonly startTask: (
     input: DesktopAssistStartTaskInput,
   ) => Promise<RemoteResult<DesktopAssistStartTaskResult>>
@@ -58,6 +63,7 @@ export interface DesktopAssistUiState {
   activeTab: DesktopAssistModalTab
   snapshot: DesktopAssistSetupSnapshot | null
   loading: boolean
+  preparingApp: DesktopAssistQuickAppTarget | null
   starting: boolean
   stopping: boolean
   error: string | null
@@ -73,6 +79,7 @@ export interface AssistSource {
   readonly closeModal: () => void
   readonly setActiveTab: (tab: DesktopAssistModalTab) => void
   readonly refreshSetup: (probeApps?: boolean) => Promise<DesktopAssistSetupSnapshot | null>
+  readonly prepareQuickApp: (target: DesktopAssistQuickAppTarget) => Promise<DesktopAssistPrepareQuickAppResult>
   readonly highlightWindow: (pid: number, windowId: number) => Promise<DesktopAssistSimpleActionResult>
   readonly openPrivacySettings: (pane: DesktopAssistPrivacyPane) => Promise<DesktopAssistSimpleActionResult>
   readonly revealResponsibleApp: () => Promise<DesktopAssistSimpleActionResult>
@@ -94,6 +101,7 @@ const INITIAL_STATE: DesktopAssistUiState = {
   activeTab: 'practice',
   snapshot: null,
   loading: false,
+  preparingApp: null,
   starting: false,
   stopping: false,
   error: null,
@@ -139,8 +147,18 @@ export function createAssistSource(
         setState({ loading: false, error: res.error.message })
         return null
       }
-      setState({ loading: false, snapshot: res.value, error: null })
-      return res.value
+      const prevSnap = store.getSnapshot().snapshot
+      const mergedSnapshot: DesktopAssistSetupSnapshot = !probeApps
+        && prevSnap !== null
+        && res.value.permissions === undefined
+        ? {
+          ...res.value,
+          ...(prevSnap.permissions === undefined ? {} : { permissions: prevSnap.permissions }),
+          runningApps: prevSnap.runningApps,
+        }
+        : res.value
+      setState({ loading: false, snapshot: mergedSnapshot, error: null })
+      return mergedSnapshot
     } catch (error: unknown) {
       if (!isDisposed() && seq === refreshSeq) {
         setState({ loading: false, error: formatErrorDetail(error) })
@@ -227,6 +245,31 @@ export function createAssistSource(
     }
   }
 
+  const prepareQuickApp = async (
+    target: DesktopAssistQuickAppTarget,
+  ): Promise<DesktopAssistPrepareQuickAppResult> => {
+    if (remote === undefined) {
+      return { ok: false, reason: 'Desktop assistance remote unavailable' }
+    }
+    setState({ preparingApp: target, error: null })
+    try {
+      const res = await remote.prepareQuickApp({ target })
+      if (!res.ok) {
+        setState({ preparingApp: null, error: res.error.message })
+        return { ok: false, reason: res.error.message }
+      }
+      setState({ preparingApp: null, error: res.value.ok ? null : (res.value.reason ?? null) })
+      if (res.value.ok) {
+        await refreshSetup(true)
+      }
+      return res.value
+    } catch (error: unknown) {
+      const msg = formatErrorDetail(error)
+      setState({ preparingApp: null, error: msg })
+      return { ok: false, reason: msg }
+    }
+  }
+
   const startTask = async (input: DesktopAssistStartTaskInput): Promise<DesktopAssistStartTaskResult> => {
     if (remote === undefined) return { ok: false, code: 'UNAVAILABLE', reason: 'Desktop assistance remote unavailable' }
     setState({ starting: true, error: null })
@@ -237,7 +280,9 @@ export function createAssistSource(
         return { ok: false, code: res.error.code, reason: res.error.message }
       }
       setState({ starting: false, error: res.value.ok ? null : (res.value.reason ?? null) })
-      void refreshSetup(false)
+      if (res.value.ok) {
+        void refreshSetup(false)
+      }
       return res.value
     } catch (error: unknown) {
       const msg = formatErrorDetail(error)
@@ -297,6 +342,7 @@ export function createAssistSource(
     closeModal,
     setActiveTab,
     refreshSetup,
+    prepareQuickApp,
     highlightWindow,
     openPrivacySettings,
     revealResponsibleApp,

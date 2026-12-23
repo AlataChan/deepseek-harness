@@ -98,6 +98,9 @@ function hasDotPathSegments(path: string): boolean {
  */
 export function canonicalizeDocumentScopeIdentity(raw: string): string | undefined {
   if (raw.length === 0 || raw.includes('\0')) return undefined
+  if (/^octopus-app:\/\/[1-9]\d{0,9}$/.test(raw) || /^octopus-window:\/\/[1-9]\d{0,9}\/[1-9]\d{0,9}$/.test(raw)) {
+    return raw
+  }
   let fsPath: string
   if (raw.startsWith('file://')) {
     /* Reject unencoded leading/trailing whitespace, ANY ASCII control char (tabs/CR/LF/NUL/DEL),
@@ -857,7 +860,14 @@ export class DesktopAssistRuntime {
       for (const win of raw.windows) {
         if (canonicalAllowedDocs !== undefined) {
           const canonWinDoc = canonicalizeDocumentScopeIdentity(win.document)
-          if (canonWinDoc === undefined || !canonicalAllowedDocs.has(canonWinDoc)) {
+          const windowAppScope = canonWinDoc?.startsWith('octopus-window://')
+            ? `octopus-app://${canonWinDoc.slice('octopus-window://'.length).split('/')[0] ?? ''}`
+            : undefined
+          const docAllowed = canonWinDoc !== undefined && (
+            canonicalAllowedDocs.has(canonWinDoc)
+            || (windowAppScope !== undefined && canonicalAllowedDocs.has(windowAppScope))
+          )
+          if (!docAllowed) {
             continue
           }
         }
@@ -1078,8 +1088,8 @@ export class DesktopAssistRuntime {
     this.awaitingModelDeliveryAfterEdit = true
 
     const allowlisted = this.policy.editAllowlist.some(entry =>
-      entry.bundleId === ticket.targetBundleId
-      && entry.signingTeam === ticket.targetSigningTeam
+      (entry.bundleId === '*' || entry.bundleId === ticket.targetBundleId)
+      && (entry.signingTeam === '*' || entry.signingTeam === ticket.targetSigningTeam)
       && compareDottedVersions(ticket.targetVersion, entry.minVersion) >= 0
       && compareDottedVersions(ticket.targetVersion, entry.maxVersion) <= 0
       && entry.controlRole === binding.role

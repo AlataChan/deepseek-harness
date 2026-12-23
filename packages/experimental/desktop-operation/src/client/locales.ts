@@ -40,6 +40,10 @@ export const zh = {
   'active.stopping': '正在停止…',
   'active.openHistory': '查看只读记录',
 
+  'completed.bannerTitle': '上次桌面协助已完成',
+  'completed.verifiedEdits': '已核验填写 {count} 处',
+  'completed.openSession': '打开会话记录',
+
   'practice.banner': '本地模拟双窗口练习：不启动辅助进程、不请求系统权限、不调用模型，随时可以试手。',
   'practice.modeGuide': '教我做（指给我看）',
   'practice.modeEdit': '帮我做（后台填写）',
@@ -107,6 +111,9 @@ export const zh = {
   'picker.previewWindow': '闪烁预览窗口',
   'picker.previewing': '正在框选…',
   'picker.previewFailed': '未能预览该窗口，请刷新窗口列表后重试。',
+  'picker.quickNewTextEdit': '新建文本编辑草稿',
+  'picker.quickOpenNotes': '打开备忘录',
+  'picker.preparing': '正在打开…',
 
   'prepare.title': '任务与模式设置',
   'prepare.modeLabel': '协作模式',
@@ -176,6 +183,10 @@ export const en: Record<DesktopAssistKey, string> = {
   'active.stopping': 'Stopping…',
   'active.openHistory': 'View read-only log',
 
+  'completed.bannerTitle': 'Last desktop assistance finished',
+  'completed.verifiedEdits': '{count} verified edit(s)',
+  'completed.openSession': 'Open session log',
+
   'practice.banner': 'Local simulated two-window practice: spawns no helper, requests no OS permissions, and makes no model calls.',
   'practice.modeGuide': 'Guide me',
   'practice.modeEdit': 'Do it for me (background)',
@@ -243,6 +254,9 @@ export const en: Record<DesktopAssistKey, string> = {
   'picker.previewWindow': 'Preview window',
   'picker.previewing': 'Flashing…',
   'picker.previewFailed': 'Could not preview this window. Refresh the list and try again.',
+  'picker.quickNewTextEdit': 'New TextEdit draft',
+  'picker.quickOpenNotes': 'Open Notes',
+  'picker.preparing': 'Opening…',
 
   'prepare.title': 'Task & mode',
   'prepare.modeLabel': 'Mode',
