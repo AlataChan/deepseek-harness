@@ -2544,10 +2544,95 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'refusal code or live supervised run handle ({@link DesktopAssistLaunchOutcome}).',
       },
       {
+        signature: 'getActiveRunView(): DesktopAssistActiveRunView | undefined',
+        description: 'Read the sanitized status of any active desktop assistance run owned by this Host.',
+        parameters: [],
+        returns: 'Current active run view or `undefined` when idle.',
+      },
+      {
+        signature: 'async stopActiveRun(): Promise<DesktopAssistSimpleActionResult>',
+        description: 'Immediately stop and tear down the active desktop assistance run owned by this Host.',
+        parameters: [],
+        returns: 'Teardown result.',
+      },
+      {
+        signature: 'inspectSetup(options?: { readonly includeProbe?: boolean }): DesktopAssistSetupSnapshot',
+        description: 'Inspect setup readiness, sealed policy flags, responsible `.app` signing metadata, active run status, and — only when `options.includeProbe` is `true` — non-prompting macOS privacy permissions and visible running user apps via `octopus-assist-helper --probe`. Never prompts for OS permissions and never runs at startup.',
+        parameters: [{ name: 'options', description: 'Optional probe control (`includeProbe` defaults to `false`).' }],
+        returns: 'Structured {@link DesktopAssistSetupSnapshot}.',
+      },
+      {
+        signature: 'highlightTargetWindow(input: { readonly pid: number readonly windowId: number readonly durationMs?: number | undefined }): DesktopAssistSimpleActionResult',
+        description: 'Flash a zero-pixel local click-through outline around one running app window via `octopus-assist-helper --highlight-window` so users can identify untitled or duplicate windows.',
+        parameters: [{ name: 'input', description: 'Target PID, CGWindowID, and bounded duration in milliseconds.' }],
+        returns: 'Whether the highlight preview succeeded.',
+      },
+      {
+        signature: 'openPrivacySettings(pane: DesktopAssistPrivacyPane): DesktopAssistSimpleActionResult',
+        description: 'Open one exact macOS System Settings Privacy & Security pane from the closed 3-member enum.',
+        parameters: [{ name: 'pane', description: 'Privacy pane target (`accessibility`, `input-monitoring`, or `screen-recording`).' }],
+        returns: 'Whether `/usr/bin/open` launched cleanly.',
+      },
+      {
+        signature: 'revealAppInFinder(): DesktopAssistSimpleActionResult',
+        description: 'Reveal the responsible sealed `.app` bundle in Finder (`open -R`) as an accessible fallback to dragging.',
+        parameters: [],
+        returns: 'Whether Finder reveal succeeded.',
+      },
+      {
+        signature: 'async startInteractiveTask(input: DesktopAssistStartTaskInput): Promise<DesktopAssistStartTaskResult>',
+        description: 'Launch one interactive desktop assistance task from the Client setup modal and await the native SwiftUI confirmation + worker handshake result.',
+        parameters: [{ name: 'input', description: 'Untrusted client launch parameters (re-validated against sealed policy on Host).' }],
+        returns: 'Structured start result with `runId` / `sessionId` or refusal code.',
+      },
+      {
         signature: 'runInstalledDiagnostic(signingMode: AssistSigningVerificationMode = \'internal-adhoc\'): { readonly ok: boolean readonly readiness: DesktopAssistCarrierReadiness readonly diagnostic?: { readonly executed: number; readonly passed: number; readonly failed: number } readonly error?: string }',
         description: 'Run the sealed native attribution diagnostic fixture (`octopus-assist-diagnostic-fixture`) through the Host service without weakening default-off policy or mutating OS permissions.',
         parameters: [{ name: 'signingMode', description: 'signature verification mode (`internal-adhoc` or `public-developer-id`).' }],
         returns: 'structured carrier readiness plus executed diagnostic counts.',
+      },
+    ],
+  },
+  {
+    key: 'desktopAssistRemote',
+    summary: 'Host Typert Remote namespace (`desktopAssist`) mounted alongside `ctx.desktopAssist`.',
+    description: 'Host Typert Remote namespace (`desktopAssist`) mounted alongside `ctx.desktopAssist`. Performs zero startup probes or background timers; every inspection runs strictly on demand.',
+    methods: [
+      {
+        signature: '@Remote getSetupSnapshot(input: { readonly probeApps: boolean }): Promise<DesktopAssistSetupSnapshot>',
+        description: 'Inspect platform readiness, sealed policy posture, active run status, and (when `probeApps` is `true`) non-prompting macOS permissions and visible user windows.',
+        parameters: [{ name: 'input', description: 'Whether to invoke the short-lived non-prompting helper `--probe`.' }],
+        returns: 'Structured setup snapshot.',
+      },
+      {
+        signature: '@Remote highlightWindow(input: { readonly pid: number readonly windowId: number readonly durationMs?: number | undefined }): Promise<DesktopAssistSimpleActionResult>',
+        description: 'Flash a zero-pixel local click-through outline around one running app window so the user can identify windows when titles are suppressed or ambiguous.',
+        parameters: [{ name: 'input', description: 'Target PID, CGWindowID, and optional highlight duration in milliseconds.' }],
+        returns: 'Whether the window outline preview succeeded.',
+      },
+      {
+        signature: '@Remote openPrivacySettings(input: { readonly pane: DesktopAssistPrivacyPane }): Promise<DesktopAssistSimpleActionResult>',
+        description: 'Open the exact macOS System Settings Privacy & Security pane for one assistance permission.',
+        parameters: [{ name: 'input', description: 'Closed privacy pane identifier.' }],
+        returns: 'Whether the System Settings URL launch succeeded.',
+      },
+      {
+        signature: '@Remote revealResponsibleApp(): Promise<DesktopAssistSimpleActionResult>',
+        description: 'Reveal the responsible sealed `.app` bundle in Finder as an accessible fallback to dragging the app icon.',
+        parameters: [],
+        returns: 'Whether Finder reveal succeeded.',
+      },
+      {
+        signature: '@Remote async startTask(input: DesktopAssistStartTaskInput): Promise<DesktopAssistStartTaskResult>',
+        description: 'Prepare one desktop assistance task and hand off to the signed native helper\'s confirmation dialog (`NativeConfirmView`). Enforces sealed policy ceilings and returns only after confirmation and worker handshake settle (or refuse).',
+        parameters: [{ name: 'input', description: 'Mode, task draft, verified running target app metadata, and locale.' }],
+        returns: 'Structured launch outcome or refusal code.',
+      },
+      {
+        signature: '@Remote async stopActiveTask(): Promise<DesktopAssistSimpleActionResult>',
+        description: 'Immediately revoke and tear down any active desktop assistance run owned by this Host.',
+        parameters: [],
+        returns: 'Teardown outcome.',
       },
     ],
   },
@@ -10218,6 +10303,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type DeploymentRevisionRecord = z.infer<typeof deploymentRevisionRecordSchema>;',
   },
   {
+    name: 'DesktopAssistActiveRunView',
+    declaration: 'export interface DesktopAssistActiveRunView {\n    readonly runId: string;\n    readonly mode: \'guide\' | \'edit\';\n    readonly appDisplayName: string;\n    readonly targetPid: number;\n    readonly status: \'awaiting-confirm\' | \'running\' | \'paused\';\n    readonly lastGuidance?: string | undefined;\n    readonly sessionId?: string | undefined;\n}',
+  },
+  {
+    name: 'DesktopAssistApprovedRouteView',
+    declaration: 'export interface DesktopAssistApprovedRouteView {\n    readonly providerId: string;\n    readonly modelId: string;\n    readonly endpointUrl: string;\n}',
+  },
+  {
     name: 'DesktopAssistCarrierReadiness',
     declaration: 'export interface DesktopAssistCarrierReadiness {\n    readonly platformSupported: boolean;\n    readonly policy: DesktopAssistPolicyConfig;\n    readonly sealedBundleDetected: boolean;\n    readonly canonicalAppDataDir: string | undefined;\n    readonly carrierAncestryVerified: boolean;\n    readonly shellLivenessChannelAttached: boolean;\n    readonly canLaunchGuide: boolean;\n    readonly canLaunchEdit: boolean;\n    readonly blockers: readonly string[];\n}',
   },
@@ -10242,8 +10335,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DesktopAssistLaunchRequest {\n    readonly mode: \'guide\' | \'edit\';\n    readonly taskText: string;\n    readonly targetPid: number;\n    readonly targetBundleId: string;\n    readonly targetSigningTeam: string;\n    readonly targetVersion: string;\n    readonly appDisplayName: string;\n    readonly allowedDocuments?: readonly string[];\n    readonly preferTextOnly?: boolean;\n    readonly locale?: \'en\' | \'zh\';\n    readonly signingMode?: AssistSigningVerificationMode;\n    readonly expectedTeamId?: string;\n    readonly internalQualificationTelemetry?: boolean;\n    readonly onEvent?: (event: DesktopAssistHostEvent) => void;\n}',
   },
   {
+    name: 'DesktopAssistPermissionState',
+    declaration: 'export interface DesktopAssistPermissionState {\n    readonly accessibility: boolean;\n    readonly inputMonitoring: boolean;\n    readonly screenRecording: boolean;\n}',
+  },
+  {
     name: 'DesktopAssistPolicyConfig',
     declaration: 'export interface DesktopAssistPolicyConfig {\n    readonly guideEnabled: boolean;\n    readonly editEnabled: boolean;\n    readonly imageAssistEnabled: boolean;\n    readonly editAllowlist: readonly EditAllowlistEntry[];\n    readonly confirmationTimeoutMs: number;\n    readonly launchTicketTtlMs: number;\n    readonly pausedLeaseTimeoutMs: number;\n    readonly inputQuietMs: number;\n    readonly axMessagingTimeoutMs: number;\n    readonly readbackTimeoutMs: number;\n    readonly actionBusyTimeoutMs: number;\n    readonly helperHandshakeTimeoutMs: number;\n    readonly helperHeartbeatMs: number;\n    readonly helperHeartbeatMissLimit: number;\n    readonly helperShutdownGraceMs: number;\n    readonly replacementReconcileAttemptMs: number;\n    readonly maxObservationNodes: number;\n    readonly maxObservationBytes: number;\n    readonly maxCropPixels: number;\n    readonly maxCropBytes: number;\n    readonly approvedRoutes: readonly ApprovedCatalogRoute[];\n}',
+  },
+  {
+    name: 'DesktopAssistPrivacyPane',
+    declaration: 'export type DesktopAssistPrivacyPane = \'accessibility\' | \'input-monitoring\' | \'screen-recording\';',
   },
   {
     name: 'DesktopAssistRecoveryActionOutcome',
@@ -10270,8 +10371,32 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type DesktopAssistRecoveryCheckResult = {\n    readonly status: \'checked\';\n    readonly empty: boolean;\n} | {\n    readonly status: \'cancelled\' | \'manual-inspection\' | \'unavailable\';\n};',
   },
   {
+    name: 'DesktopAssistResponsibleBuildInfo',
+    declaration: 'export interface DesktopAssistResponsibleBuildInfo {\n    readonly sealedBundleDetected: boolean;\n    readonly appBundlePath?: string | undefined;\n    readonly signingMode: \'internal-adhoc\' | \'public-developer-id\' | \'unverified\';\n    readonly cdHash?: string | undefined;\n    readonly teamId?: string | undefined;\n}',
+  },
+  {
+    name: 'DesktopAssistRunningAppCandidate',
+    declaration: 'export interface DesktopAssistRunningAppCandidate {\n    readonly pid: number;\n    readonly appName: string;\n    readonly bundleId: string;\n    readonly signingTeam: string;\n    readonly version: string;\n    readonly titlesSuppressed: boolean;\n    readonly ambiguousTitles: boolean;\n    readonly windows: readonly DesktopAssistWindowCandidate[];\n}',
+  },
+  {
+    name: 'DesktopAssistSetupSnapshot',
+    declaration: 'export interface DesktopAssistSetupSnapshot {\n    readonly platformSupported: boolean;\n    readonly platform: string;\n    readonly arch: string;\n    readonly guideEnabled: boolean;\n    readonly editEnabled: boolean;\n    readonly imageAssistEnabled: boolean;\n    readonly canLaunchGuide: boolean;\n    readonly canLaunchEdit: boolean;\n    readonly approvedRoutes: readonly DesktopAssistApprovedRouteView[];\n    readonly permissions?: DesktopAssistPermissionState | undefined;\n    readonly responsibleBuild: DesktopAssistResponsibleBuildInfo;\n    readonly runningApps: readonly DesktopAssistRunningAppCandidate[];\n    readonly activeRun?: DesktopAssistActiveRunView | undefined;\n    readonly blockers: readonly string[];\n}',
+  },
+  {
     name: 'DesktopAssistShellLivenessKind',
     declaration: 'export type DesktopAssistShellLivenessKind = \'downstream_heartbeat\' | \'shell_stall_detected\' | \'watchdog_revoked\' | \'watchdog_terminated\';',
+  },
+  {
+    name: 'DesktopAssistSimpleActionResult',
+    declaration: 'export interface DesktopAssistSimpleActionResult {\n    readonly ok: boolean;\n    readonly detail?: string | undefined;\n}',
+  },
+  {
+    name: 'DesktopAssistStartTaskInput',
+    declaration: 'export interface DesktopAssistStartTaskInput {\n    readonly mode: \'guide\' | \'edit\';\n    readonly taskText: string;\n    readonly targetPid: number;\n    readonly targetBundleId: string;\n    readonly targetSigningTeam: string;\n    readonly targetVersion: string;\n    readonly appDisplayName: string;\n    readonly startingWindowId?: number | undefined;\n    readonly preferTextOnly: boolean;\n    readonly locale: \'en\' | \'zh\';\n}',
+  },
+  {
+    name: 'DesktopAssistStartTaskResult',
+    declaration: 'export interface DesktopAssistStartTaskResult {\n    readonly ok: boolean;\n    readonly runId?: string | undefined;\n    readonly sessionId?: string | undefined;\n    readonly code?: string | undefined;\n    readonly reason?: string | undefined;\n}',
   },
   {
     name: 'DesktopAssistTelemetryEnvelope',
@@ -10280,6 +10405,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DesktopAssistTerminalResult',
     declaration: 'export interface DesktopAssistTerminalResult {\n    readonly sessionId?: string;\n    readonly outcome: string;\n    readonly verifiedEdits: number;\n    readonly summary: string;\n    readonly error?: string;\n}',
+  },
+  {
+    name: 'DesktopAssistWindowBounds',
+    declaration: 'export interface DesktopAssistWindowBounds {\n    readonly x: number;\n    readonly y: number;\n    readonly width: number;\n    readonly height: number;\n}',
+  },
+  {
+    name: 'DesktopAssistWindowCandidate',
+    declaration: 'export interface DesktopAssistWindowCandidate {\n    readonly windowId: number;\n    readonly title: string;\n    readonly order: number;\n    readonly bounds: DesktopAssistWindowBounds;\n}',
   },
   {
     name: 'DesktopBrowserActionResult',

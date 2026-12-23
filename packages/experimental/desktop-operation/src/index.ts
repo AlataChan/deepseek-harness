@@ -30,6 +30,7 @@ import {
   DesktopAssistService,
   verifyDarwinCarrierAncestry,
 } from './assist-host.ts'
+import { DesktopAssistRemote } from './assist-remote.ts'
 import { mountReadinessQualificationHook } from './assist-qualification-runtime.ts'
 import { acquireDesktopLeaseSet, DesktopLeaseBusyError } from './lease.ts'
 import { assertNeverBackend, type DesktopOperationBackend } from './platform.ts'
@@ -198,6 +199,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   )
   ctx.provide('desktopAssist', assistService)
   assistService.mountOnContext(ctx)
+  ctx.plugin(DesktopAssistRemote, { service: assistService })
 
   /* Complete no-op on ordinary production builds; on readiness diagnostic builds, isolate readiness
      authority in a private fixture-pinned service exposed ONLY via /assist-p0-qualify. */
@@ -218,8 +220,26 @@ export {
   createDarwinAxCarrierLivenessChannel,
   DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER,
   DesktopAssistService,
+  parseCodesignDisplayIdentity,
   verifyDarwinCarrierAncestry,
 } from './assist-host.ts'
+export { DesktopAssistRemote, type DesktopAssistRemoteConfig } from './assist-remote.ts'
+export { DESKTOP_ASSIST_TOOL_WIRE_NAMES } from './assist-remote-types.ts'
+export type {
+  DesktopAssistActiveRunView,
+  DesktopAssistApprovedRouteView,
+  DesktopAssistPermissionState,
+  DesktopAssistPrivacyPane,
+  DesktopAssistResponsibleBuildInfo,
+  DesktopAssistRunningAppCandidate,
+  DesktopAssistSetupSnapshot,
+  DesktopAssistSimpleActionResult,
+  DesktopAssistStartTaskInput,
+  DesktopAssistStartTaskResult,
+  DesktopAssistToolPresentationMeta,
+  DesktopAssistWindowBounds,
+  DesktopAssistWindowCandidate,
+} from './assist-remote-types.ts'
 export {
   createPinnedReadinessHostService,
   createQualificationSessionAccumulator,

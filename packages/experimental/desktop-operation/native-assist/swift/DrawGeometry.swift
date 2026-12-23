@@ -82,6 +82,41 @@ enum DrawGeometry {
     )
   }
 
+  /// Convert top-left Quartz global coordinates (`AXPosition`, `CGWindowBounds`) into AppKit bottom-left
+  /// global screen coordinates (`NSWindow.frame`) using the primary display height.
+  static func quartzToAppKitRect(_ quartzRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
+    CGRect(
+      x: quartzRect.origin.x,
+      y: primaryScreenHeight - quartzRect.origin.y - quartzRect.size.height,
+      width: quartzRect.size.width,
+      height: quartzRect.size.height
+    )
+  }
+
+  /// Compute the desired AppKit origin for the floating native control bar attached near a target window
+  /// without covering the window interior or leaving `visibleFrame`.
+  static func preferredControlBarOrigin(
+    windowAppKitRect: CGRect,
+    barSize: CGSize,
+    visibleFrame: CGRect,
+    gap: CGFloat = 10
+  ) -> CGPoint {
+    let preferredX = windowAppKitRect.maxX - barSize.width
+    let aboveY = windowAppKitRect.maxY + gap
+    let belowY = windowAppKitRect.minY - barSize.height - gap
+    let preferredY: CGFloat
+    if aboveY + barSize.height <= visibleFrame.maxY - 8 {
+      preferredY = aboveY
+    } else if belowY >= visibleFrame.minY + 8 {
+      preferredY = belowY
+    } else {
+      preferredY = visibleFrame.maxY - barSize.height - 8
+    }
+    let clampedX = min(max(preferredX, visibleFrame.minX + 8), max(visibleFrame.minX + 8, visibleFrame.maxX - barSize.width - 8))
+    let clampedY = min(max(preferredY, visibleFrame.minY + 8), max(visibleFrame.minY + 8, visibleFrame.maxY - barSize.height - 8))
+    return CGPoint(x: clampedX, y: clampedY)
+  }
+
   /// Spring-damped position step clamped inside `visibleFrame` at 60 fps.
   static func clampAndDamp(
     current: CGPoint,

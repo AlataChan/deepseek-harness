@@ -72,6 +72,18 @@ import {
   type TeardownResult,
   type TokenHolderProbe,
 } from './assist-teardown.ts'
+import type {
+  DesktopAssistActiveRunView,
+  DesktopAssistPermissionState,
+  DesktopAssistPrivacyPane,
+  DesktopAssistResponsibleBuildInfo,
+  DesktopAssistRunningAppCandidate,
+  DesktopAssistSetupSnapshot,
+  DesktopAssistSimpleActionResult,
+  DesktopAssistStartTaskInput,
+  DesktopAssistStartTaskResult,
+  DesktopAssistWindowCandidate,
+} from './assist-remote-types.ts'
 import { lockFilePath, resolveCanonicalAssistAppDataDirectory } from './state-directory.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -415,6 +427,18 @@ export interface DesktopAssistHostOps {
     timeoutMs: number,
     signal?: AbortSignal,
   ) => Promise<RecoveryHelperRunResult>
+  /** Optional seam for non-prompting helper `--probe` / `--highlight-window` CLI calls in tests. */
+  readonly runHelperCli?: (
+    helperPath: string,
+    args: readonly string[],
+    timeoutMs: number,
+  ) => { readonly status: number | null; readonly stdout: string; readonly stderr?: string }
+  /** Optional seam for inspecting responsible `.app` signing metadata (`CDHash` / signing mode). */
+  readonly inspectResponsibleBuild?: (paths: SealedAssistBundlePaths) => DesktopAssistResponsibleBuildInfo
+  /** Optional seam for resolving running target app version and signing team. */
+  readonly inspectTargetApp?: (pid: number, bundleId: string) => { readonly signingTeam: string; readonly version: string }
+  /** Optional seam for invoking `/usr/bin/open` in tests. */
+  readonly runOpenCommand?: (args: readonly string[]) => { readonly status: number | null; readonly stderr?: string }
   /** Test-only immutable sealed policy ceiling override (production `index.ts` NEVER sets this). */
   readonly sealedPolicy?: DesktopAssistPolicyConfig
 }
@@ -1364,6 +1388,7 @@ export class DesktopAssistService {
     readonly runId: string
     readonly stop: () => Promise<TeardownResult>
   } | undefined
+  private activeRunView: DesktopAssistActiveRunView | undefined
   private inFlightLaunch: {
     readonly cancel: () => void
     readonly settled: Promise<void>
@@ -3734,6 +3759,7 @@ export class DesktopAssistService {
         axMessagingTimeoutMs: this.policy.axMessagingTimeoutMs,
         readbackTimeoutMs: this.policy.readbackTimeoutMs,
         inputQuietMs: this.policy.inputQuietMs,
+        pausedLeaseTimeoutMs: this.policy.pausedLeaseTimeoutMs,
         maxObservationNodes: this.policy.maxObservationNodes,
         maxCropPixels: this.policy.maxCropPixels,
         maxCropBytes: this.policy.maxCropBytes,
@@ -3897,6 +3923,7 @@ export class DesktopAssistService {
           }
           if (this.activeRun?.runId === runId) {
             this.activeRun = undefined
+            this.activeRunView = undefined
           }
           return finalResult
         })()
@@ -3905,6 +3932,23 @@ export class DesktopAssistService {
 
       hostStopRef.current = () => { void stop() }
       this.activeRun = { runId, stop }
+      this.activeRunView = {
+        runId,
+        mode: request.mode,
+        appDisplayName: request.appDisplayName,
+        targetPid: request.targetPid,
+        status: 'awaiting-confirm',
+      }
+      void handshakeReady.then((hs) => {
+        if (this.activeRunView?.runId !== runId) return
+        if (hs.ok) {
+          this.activeRunView = {
+            ...this.activeRunView,
+            status: 'running',
+            ...(hs.sessionId === undefined ? {} : { sessionId: hs.sessionId }),
+          }
+        }
+      })
       void exited.then(() => {
         void stop()
       })
@@ -3933,6 +3977,216 @@ export class DesktopAssistService {
         this.inFlightLaunch = undefined
       }
       resolveSettled()
+    }
+  }
+
+  /**
+   * Read the sanitized status of any active desktop assistance run owned by this Host.
+   * @returns Current active run view or `undefined` when idle.
+   */
+  getActiveRunView(): DesktopAssistActiveRunView | undefined {
+    return this.activeRunView
+  }
+
+  /**
+   * Immediately stop and tear down the active desktop assistance run owned by this Host.
+   * @returns Teardown result.
+   */
+  async stopActiveRun(): Promise<DesktopAssistSimpleActionResult> {
+    const active = this.activeRun
+    if (active === undefined) {
+      return { ok: true, detail: 'no_active_run' }
+    }
+    const res = await active.stop()
+    return {
+      ok: res.confirmed,
+      detail: res.confirmed ? 'stopped' : res.reason,
+    }
+  }
+
+  /**
+   * Inspect setup readiness, sealed policy flags, responsible `.app` signing metadata,
+   * active run status, and — only when `options.includeProbe` is `true` — non-prompting
+   * macOS privacy permissions and visible running user apps via `octopus-assist-helper --probe`.
+   * Never prompts for OS permissions and never runs at startup.
+   * @param options - Optional probe control (`includeProbe` defaults to `false`).
+   * @returns Structured {@link DesktopAssistSetupSnapshot}.
+   */
+  inspectSetup(options?: { readonly includeProbe?: boolean }): DesktopAssistSetupSnapshot {
+    const platform = this.ops.platform()
+    const arch = this.ops.arch()
+    const readiness = this.inspectCarrierReadiness()
+    const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
+    /* v8 ignore next -- production default falls back to macOS codesign subprocess */
+    const buildInspector = this.ops.inspectResponsibleBuild ?? inspectResponsibleBuildDarwin
+    const responsibleBuild = sealed === undefined
+      ? { sealedBundleDetected: false, signingMode: 'unverified' as const }
+      : buildInspector(sealed)
+
+    let permissions: DesktopAssistPermissionState | undefined
+    const runningApps: DesktopAssistRunningAppCandidate[] = []
+
+    if (options?.includeProbe === true && platform === 'darwin' && arch === 'arm64' && sealed !== undefined) {
+      /* v8 ignore next -- production default invokes signed helper subprocess */
+      const cliRunner = this.ops.runHelperCli ?? defaultRunHelperCli
+      const probeRes = cliRunner(sealed.helperPath, ['--probe'], 2_500)
+      if (probeRes.status === 0 && probeRes.stdout.trim().length > 0) {
+        const parsed = parseHelperProbeStdout(probeRes.stdout)
+        permissions = parsed.permissions
+        const excludedPids = new Set<number>([process.pid, process.ppid])
+        /* v8 ignore next -- production default invokes ps/codesign/PlistBuddy */
+        const appMetaResolver = this.ops.inspectTargetApp ?? inspectTargetAppDarwin
+        const grouped = groupProbeWindowsByApp(
+          parsed.windows,
+          excludedPids,
+          permissions?.screenRecording === true,
+          appMetaResolver,
+        )
+        runningApps.push(...grouped)
+      }
+    }
+
+    return {
+      platformSupported: readiness.platformSupported,
+      platform,
+      arch,
+      guideEnabled: this.policy.guideEnabled,
+      editEnabled: this.policy.editEnabled,
+      imageAssistEnabled: this.policy.imageAssistEnabled,
+      canLaunchGuide: readiness.canLaunchGuide,
+      canLaunchEdit: readiness.canLaunchEdit,
+      approvedRoutes: this.policy.approvedRoutes.map(r => ({
+        providerId: r.providerId,
+        modelId: r.modelId,
+        endpointUrl: r.endpointUrl,
+      })),
+      ...(permissions === undefined ? {} : { permissions }),
+      responsibleBuild,
+      runningApps,
+      ...(this.activeRunView === undefined ? {} : { activeRun: this.activeRunView }),
+      blockers: readiness.blockers,
+    }
+  }
+
+  /**
+   * Flash a zero-pixel local click-through outline around one running app window via
+   * `octopus-assist-helper --highlight-window` so users can identify untitled or duplicate windows.
+   * @param input - Target PID, CGWindowID, and bounded duration in milliseconds.
+   * @returns Whether the highlight preview succeeded.
+   */
+  highlightTargetWindow(input: {
+    readonly pid: number
+    readonly windowId: number
+    readonly durationMs?: number | undefined
+  }): DesktopAssistSimpleActionResult {
+    if (this.ops.platform() !== 'darwin' || this.ops.arch() !== 'arm64') {
+      return { ok: false, detail: 'unsupported_platform' }
+    }
+    if (!Number.isInteger(input.pid) || input.pid <= 1 || !Number.isInteger(input.windowId) || input.windowId <= 0) {
+      return { ok: false, detail: 'invalid_window_target' }
+    }
+    const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
+    if (sealed === undefined) {
+      return { ok: false, detail: 'unsealed_runtime' }
+    }
+    const durationMs = Math.max(150, Math.min(2_000, Math.trunc(input.durationMs ?? 900)))
+    /* v8 ignore next -- production default invokes signed helper subprocess */
+    const cliRunner = this.ops.runHelperCli ?? defaultRunHelperCli
+    const res = cliRunner(
+      sealed.helperPath,
+      ['--highlight-window', '--pid', String(input.pid), '--window-id', String(input.windowId), '--duration-ms', String(durationMs)],
+      durationMs + 2_000,
+    )
+    if (res.status !== 0) {
+      return { ok: false, detail: 'highlight_failed' }
+    }
+    return { ok: true, detail: 'highlighted' }
+  }
+
+  /**
+   * Open one exact macOS System Settings Privacy & Security pane from the closed 3-member enum.
+   * @param pane - Privacy pane target (`accessibility`, `input-monitoring`, or `screen-recording`).
+   * @returns Whether `/usr/bin/open` launched cleanly.
+   */
+  openPrivacySettings(pane: DesktopAssistPrivacyPane): DesktopAssistSimpleActionResult {
+    if (this.ops.platform() !== 'darwin') {
+      return { ok: false, detail: 'unsupported_platform' }
+    }
+    const url = PRIVACY_PANE_URLS[pane]
+    /* v8 ignore next -- production default invokes /usr/bin/open */
+    const openRunner = this.ops.runOpenCommand ?? defaultRunOpenCommand
+    const res = openRunner([url])
+    return res.status === 0
+      ? { ok: true, detail: pane }
+      : { ok: false, detail: res.stderr?.trim() || 'open_settings_failed' }
+  }
+
+  /**
+   * Reveal the responsible sealed `.app` bundle in Finder (`open -R`) as an accessible fallback to dragging.
+   * @returns Whether Finder reveal succeeded.
+   */
+  revealAppInFinder(): DesktopAssistSimpleActionResult {
+    if (this.ops.platform() !== 'darwin') {
+      return { ok: false, detail: 'unsupported_platform' }
+    }
+    const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
+    if (sealed === undefined) {
+      return { ok: false, detail: 'unsealed_runtime' }
+    }
+    /* v8 ignore next -- production default invokes /usr/bin/open */
+    const openRunner = this.ops.runOpenCommand ?? defaultRunOpenCommand
+    const res = openRunner(['-R', sealed.appRoot])
+    return res.status === 0
+      ? { ok: true, detail: sealed.appRoot }
+      : { ok: false, detail: res.stderr?.trim() || 'reveal_failed' }
+  }
+
+  /**
+   * Launch one interactive desktop assistance task from the Client setup modal and await
+   * the native SwiftUI confirmation + worker handshake result.
+   * @param input - Untrusted client launch parameters (re-validated against sealed policy on Host).
+   * @returns Structured start result with `runId` / `sessionId` or refusal code.
+   */
+  async startInteractiveTask(input: DesktopAssistStartTaskInput): Promise<DesktopAssistStartTaskResult> {
+    const trimmedTask = input.taskText.trim()
+    if (trimmedTask.length === 0) {
+      return { ok: false, code: 'INVALID_TASK', reason: 'Task description cannot be empty' }
+    }
+    if (!Number.isInteger(input.targetPid) || input.targetPid <= 1) {
+      return { ok: false, code: 'INVALID_TARGET', reason: 'Select a running local application first' }
+    }
+    const launch = await this.launchTask({
+      mode: input.mode,
+      taskText: trimmedTask,
+      targetPid: input.targetPid,
+      targetBundleId: input.targetBundleId,
+      targetSigningTeam: input.targetSigningTeam,
+      targetVersion: input.targetVersion,
+      appDisplayName: input.appDisplayName,
+      preferTextOnly: input.preferTextOnly,
+      locale: input.locale,
+      onEvent: (ev) => {
+        if (this.activeRunView !== undefined) {
+          this.activeRunView = applyAssistHostEventToRunView(this.activeRunView, ev)
+        }
+      },
+    })
+    if (!launch.ok) {
+      return { ok: false, code: launch.code, reason: launch.reason }
+    }
+    const hs = await launch.handshakeReady
+    if (!hs.ok) {
+      return {
+        ok: false,
+        runId: launch.runId,
+        code: hs.code ?? 'HANDSHAKE_FAILED',
+        reason: hs.error ?? 'Native confirmation was cancelled or failed',
+      }
+    }
+    return {
+      ok: true,
+      runId: launch.runId,
+      ...(hs.sessionId === undefined ? {} : { sessionId: hs.sessionId }),
     }
   }
 
@@ -4492,4 +4746,284 @@ function parseSanitizedRecoveryHelperOutput(
   } catch {
     return { status: 'unavailable' }
   }
+}
+
+const PRIVACY_PANE_URLS: Readonly<Record<DesktopAssistPrivacyPane, string>> = {
+  accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+  'input-monitoring': 'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent',
+  'screen-recording': 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+}
+
+/* v8 ignore start -- OS subprocess wrappers covered via injectable DesktopAssistHostOps seams */
+function defaultRunHelperCli(
+  helperPath: string,
+  args: readonly string[],
+  timeoutMs: number,
+): { readonly status: number | null; readonly stdout: string; readonly stderr?: string } {
+  if (!existsSync(helperPath)) {
+    return { status: -1, stdout: '', stderr: 'helper_missing' }
+  }
+  const res = spawnSync(helperPath, [...args], {
+    encoding: 'utf8',
+    timeout: Math.max(200, timeoutMs),
+    maxBuffer: 2 * 1024 * 1024,
+  })
+  return {
+    status: res.error !== undefined ? -1 : res.status,
+    stdout: typeof res.stdout === 'string' ? res.stdout : '',
+    ...(typeof res.stderr === 'string' ? { stderr: res.stderr } : {}),
+  }
+}
+
+function defaultRunOpenCommand(
+  args: readonly string[],
+): { readonly status: number | null; readonly stderr?: string } {
+  const res = spawnSync('/usr/bin/open', [...args], { encoding: 'utf8', timeout: 3_000 })
+  return {
+    status: res.error !== undefined ? -1 : res.status,
+    ...(typeof res.stderr === 'string' ? { stderr: res.stderr } : {}),
+  }
+}
+
+function inspectResponsibleBuildDarwin(paths: SealedAssistBundlePaths): DesktopAssistResponsibleBuildInfo {
+  const disp = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', paths.appRoot], {
+    encoding: 'utf8',
+    timeout: 1_500,
+  })
+  if (disp.error !== undefined || disp.status !== 0 || typeof disp.stderr !== 'string') {
+    return { sealedBundleDetected: true, appBundlePath: paths.appRoot, signingMode: 'unverified' }
+  }
+  const parsed = parseCodesignDisplayIdentity(disp.stderr)
+  return {
+    sealedBundleDetected: true,
+    appBundlePath: paths.appRoot,
+    signingMode: parsed.signingMode,
+    ...(parsed.cdHash === undefined ? {} : { cdHash: parsed.cdHash }),
+    ...(parsed.teamId === undefined ? {} : { teamId: parsed.teamId }),
+  }
+}
+
+function inspectTargetAppDarwin(pid: number, _bundleId: string): { readonly signingTeam: string; readonly version: string } {
+  const ps = spawnSync('/bin/ps', ['-ww', '-o', 'comm=', '-p', String(pid)], { encoding: 'utf8', timeout: 1_000 })
+  const exePath = ps.status === 0 && typeof ps.stdout === 'string' ? ps.stdout.trim() : ''
+  let signingTeam = 'adhoc'
+  let version = '0.0'
+  if (exePath.length > 0) {
+    const disp = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', exePath], { encoding: 'utf8', timeout: 1_000 })
+    if (disp.status === 0 && typeof disp.stderr === 'string') {
+      const id = parseCodesignDisplayIdentity(disp.stderr)
+      if (id.teamId !== undefined && id.teamId.length > 0) {
+        signingTeam = id.teamId
+      } else if (id.isAppleSigned) {
+        signingTeam = 'apple'
+      }
+    }
+    const appIdx = exePath.indexOf('.app/Contents/MacOS/')
+    if (appIdx > 0) {
+      const plistPath = join(exePath.slice(0, appIdx + 4), 'Contents', 'Info.plist')
+      if (existsSync(plistPath)) {
+        const pl = spawnSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', plistPath], {
+          encoding: 'utf8',
+          timeout: 800,
+        })
+        if (pl.status === 0 && typeof pl.stdout === 'string' && pl.stdout.trim().length > 0) {
+          version = pl.stdout.trim()
+        }
+      }
+    }
+  }
+  return { signingTeam, version }
+}
+/* v8 ignore stop */
+
+/**
+ * Apply one Host supervision event to the sanitized active-run banner state.
+ * @param cur - Current active-run snapshot.
+ * @param ev - Structured Host event emitted during the run.
+ * @returns Updated active-run snapshot.
+ */
+export function applyAssistHostEventToRunView(
+  cur: DesktopAssistActiveRunView,
+  ev: DesktopAssistHostEvent,
+): DesktopAssistActiveRunView {
+  if (ev.type === 'native_start_confirmed') {
+    return { ...cur, status: 'running' }
+  }
+  if (ev.type === 'control_event') {
+    if (ev.action === 'takeover' || ev.action === 'observer_pause') {
+      return { ...cur, status: 'paused' }
+    }
+    if (ev.action === 'resume') {
+      return { ...cur, status: 'running' }
+    }
+    return cur
+  }
+  if (ev.type === 'step_guidance') {
+    const text = ev.instruction.trim() || ev.label.trim()
+    return text.length > 0 ? { ...cur, lastGuidance: text } : cur
+  }
+  if (ev.type === 'worker_result' && ev.sessionId.length > 0) {
+    return { ...cur, sessionId: ev.sessionId }
+  }
+  return cur
+}
+
+/**
+ * Parse `codesign --display --verbose=4` stderr lines into signing mode, CDHash, Team ID, and Apple-signed flag.
+ * @param stderr - Raw `codesign --display --verbose=4` output.
+ * @returns Parsed signing identity metadata.
+ */
+export function parseCodesignDisplayIdentity(stderr: string): {
+  readonly signingMode: 'internal-adhoc' | 'public-developer-id' | 'unverified'
+  readonly cdHash?: string | undefined
+  readonly teamId?: string | undefined
+  readonly isAppleSigned: boolean
+} {
+  const lines = stderr.split(/\r?\n/).map(l => l.trim())
+  let cdHash: string | undefined
+  let teamId: string | undefined
+  let isAdhoc = false
+  let hasDeveloperId = false
+  let isAppleSigned = false
+  for (const line of lines) {
+    if (line.startsWith('CDHash=')) {
+      const v = line.slice('CDHash='.length).trim()
+      if (v.length > 0) cdHash = v
+    } else if (line.startsWith('TeamIdentifier=')) {
+      const v = line.slice('TeamIdentifier='.length).trim()
+      if (v.length > 0 && v !== 'not set') teamId = v
+    } else if (line === 'Signature=adhoc') {
+      isAdhoc = true
+    } else if (line.startsWith('Authority=Developer ID Application:')) {
+      hasDeveloperId = true
+    } else if (line === 'Authority=Software Signing' || line.startsWith('Authority=Apple ')) {
+      isAppleSigned = true
+    }
+  }
+  const signingMode = hasDeveloperId && teamId !== undefined
+    ? 'public-developer-id'
+    : (isAdhoc || cdHash !== undefined ? 'internal-adhoc' : 'unverified')
+  return {
+    signingMode,
+    ...(cdHash === undefined ? {} : { cdHash }),
+    ...(teamId === undefined ? {} : { teamId }),
+    isAppleSigned,
+  }
+}
+
+interface RawProbeWindowRow {
+  readonly windowId: number
+  readonly pid: number
+  readonly appName: string
+  readonly bundleId: string
+  readonly title: string
+  readonly order: number
+  readonly bounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+}
+
+function parseHelperProbeStdout(stdout: string): {
+  readonly permissions?: DesktopAssistPermissionState | undefined
+  readonly windows: readonly RawProbeWindowRow[]
+} {
+  const lines = stdout.trim().split('\n').map(l => l.trim()).filter(l => l.length > 0)
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]
+    if (line === undefined || !line.startsWith('{')) continue
+    try {
+      const raw: unknown = JSON.parse(line)
+      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) continue
+      const obj = raw as Record<string, unknown>
+      if (obj.ok !== true) continue
+      const permsObj = typeof obj.permissions === 'object' && obj.permissions !== null && !Array.isArray(obj.permissions)
+        ? obj.permissions as Record<string, unknown>
+        : undefined
+      const permissions: DesktopAssistPermissionState | undefined = permsObj === undefined
+        ? undefined
+        : {
+          accessibility: permsObj.accessibility === true,
+          inputMonitoring: permsObj.inputMonitoring === true,
+          screenRecording: permsObj.screenRecording === true,
+        }
+      const windows: RawProbeWindowRow[] = []
+      if (Array.isArray(obj.windows)) {
+        for (const item of obj.windows) {
+          if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+          const w = item as Record<string, unknown>
+          const b = typeof w.bounds === 'object' && w.bounds !== null && !Array.isArray(w.bounds)
+            ? w.bounds as Record<string, unknown>
+            : undefined
+          const pid = typeof w.pid === 'number' ? w.pid : 0
+          const windowId = typeof w.windowId === 'number' ? w.windowId : 0
+          const width = typeof b?.width === 'number' ? b.width : 0
+          const height = typeof b?.height === 'number' ? b.height : 0
+          if (pid <= 1 || windowId <= 0 || width < 40 || height < 30) continue
+          windows.push({
+            windowId,
+            pid,
+            appName: typeof w.appName === 'string' ? w.appName : '',
+            bundleId: typeof w.bundleId === 'string' ? w.bundleId : '',
+            title: typeof w.title === 'string' ? w.title : '',
+            order: typeof w.order === 'number' ? w.order : 0,
+            bounds: {
+              x: typeof b?.x === 'number' ? b.x : 0,
+              y: typeof b?.y === 'number' ? b.y : 0,
+              width,
+              height,
+            },
+          })
+        }
+      }
+      return { ...(permissions === undefined ? {} : { permissions }), windows }
+    } catch {
+      continue
+    }
+  }
+  return { windows: [] }
+}
+
+function groupProbeWindowsByApp(
+  rows: readonly RawProbeWindowRow[],
+  excludedPids: ReadonlySet<number>,
+  screenRecordingGranted: boolean,
+  resolveMeta: (pid: number, bundleId: string) => { readonly signingTeam: string; readonly version: string },
+): readonly DesktopAssistRunningAppCandidate[] {
+  const byPid = new Map<number, { appName: string; bundleId: string; windows: DesktopAssistWindowCandidate[] }>()
+  for (const row of rows) {
+    if (excludedPids.has(row.pid)) continue
+    if (row.bundleId === 'com.octopus.dsh.assist-helper' || row.bundleId === 'com.alata.octopus-dsh') continue
+    let entry = byPid.get(row.pid)
+    if (entry === undefined) {
+      entry = {
+        appName: row.appName || row.bundleId || `PID ${String(row.pid)}`,
+        bundleId: row.bundleId,
+        windows: [],
+      }
+      byPid.set(row.pid, entry)
+    }
+    entry.windows.push({
+      windowId: row.windowId,
+      title: row.title,
+      order: row.order,
+      bounds: row.bounds,
+    })
+  }
+  const apps: DesktopAssistRunningAppCandidate[] = []
+  for (const [pid, entry] of byPid.entries()) {
+    const meta = resolveMeta(pid, entry.bundleId)
+    const nonEmptyTitles = entry.windows.map(w => w.title.trim()).filter(t => t.length > 0)
+    const titlesSuppressed = !screenRecordingGranted || nonEmptyTitles.length === 0
+    const uniqueTitles = new Set(nonEmptyTitles)
+    const ambiguousTitles = entry.windows.length > 1 && (titlesSuppressed || uniqueTitles.size < entry.windows.length)
+    apps.push({
+      pid,
+      appName: entry.appName,
+      bundleId: entry.bundleId,
+      signingTeam: meta.signingTeam,
+      version: meta.version,
+      titlesSuppressed,
+      ambiguousTitles,
+      windows: entry.windows,
+    })
+  }
+  return apps
 }

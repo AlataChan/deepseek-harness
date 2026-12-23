@@ -151,6 +151,57 @@ inspectCarrierReadiness( signingMode: AssistSigningVerificationMode = 'internal-
 async launchTask(request: DesktopAssistLaunchRequest): Promise<DesktopAssistLaunchOutcome>
 
 /**
+ * Read the sanitized status of any active desktop assistance run owned by this Host.
+ * @returns Current active run view or `undefined` when idle.
+ */
+getActiveRunView(): DesktopAssistActiveRunView | undefined
+
+/**
+ * Immediately stop and tear down the active desktop assistance run owned by this Host.
+ * @returns Teardown result.
+ */
+async stopActiveRun(): Promise<DesktopAssistSimpleActionResult>
+
+/**
+ * Inspect setup readiness, sealed policy flags, responsible `.app` signing metadata,
+ * active run status, and — only when `options.includeProbe` is `true` — non-prompting
+ * macOS privacy permissions and visible running user apps via `octopus-assist-helper --probe`.
+ * Never prompts for OS permissions and never runs at startup.
+ * @param options - Optional probe control (`includeProbe` defaults to `false`).
+ * @returns Structured {@link DesktopAssistSetupSnapshot}.
+ */
+inspectSetup(options?: { readonly includeProbe?: boolean }): DesktopAssistSetupSnapshot
+
+/**
+ * Flash a zero-pixel local click-through outline around one running app window via
+ * `octopus-assist-helper --highlight-window` so users can identify untitled or duplicate windows.
+ * @param input - Target PID, CGWindowID, and bounded duration in milliseconds.
+ * @returns Whether the highlight preview succeeded.
+ */
+highlightTargetWindow(input: { readonly pid: number readonly windowId: number readonly durationMs?: number | undefined }): DesktopAssistSimpleActionResult
+
+/**
+ * Open one exact macOS System Settings Privacy & Security pane from the closed 3-member enum.
+ * @param pane - Privacy pane target (`accessibility`, `input-monitoring`, or `screen-recording`).
+ * @returns Whether `/usr/bin/open` launched cleanly.
+ */
+openPrivacySettings(pane: DesktopAssistPrivacyPane): DesktopAssistSimpleActionResult
+
+/**
+ * Reveal the responsible sealed `.app` bundle in Finder (`open -R`) as an accessible fallback to dragging.
+ * @returns Whether Finder reveal succeeded.
+ */
+revealAppInFinder(): DesktopAssistSimpleActionResult
+
+/**
+ * Launch one interactive desktop assistance task from the Client setup modal and await
+ * the native SwiftUI confirmation + worker handshake result.
+ * @param input - Untrusted client launch parameters (re-validated against sealed policy on Host).
+ * @returns Structured start result with `runId` / `sessionId` or refusal code.
+ */
+async startInteractiveTask(input: DesktopAssistStartTaskInput): Promise<DesktopAssistStartTaskResult>
+
+/**
  * Run the sealed native attribution diagnostic fixture (`octopus-assist-diagnostic-fixture`)
  * through the Host service without weakening default-off policy or mutating OS permissions.
  * @param signingMode - signature verification mode (`internal-adhoc` or `public-developer-id`).
@@ -160,4 +211,58 @@ runInstalledDiagnostic(signingMode: AssistSigningVerificationMode = 'internal-ad
 ```
 
 Source: [`packages/experimental/desktop-operation/src/assist-host.ts`](../../packages/experimental/desktop-operation/src/assist-host.ts)
+
+<a id="ctxdesktopassistremote--desktopassistremote"></a>
+
+### `ctx.desktopAssistRemote` — `DesktopAssistRemote`
+
+Host Typert Remote namespace (`desktopAssist`) mounted alongside `ctx.desktopAssist`. Performs zero startup probes or background timers; every inspection runs strictly on demand.
+
+```ts cordis-catalog
+/**
+ * Inspect platform readiness, sealed policy posture, active run status, and
+ * (when `probeApps` is `true`) non-prompting macOS permissions and visible user windows.
+ * @param input - Whether to invoke the short-lived non-prompting helper `--probe`.
+ * @returns Structured setup snapshot.
+ */
+@Remote getSetupSnapshot(input: { readonly probeApps: boolean }): Promise<DesktopAssistSetupSnapshot>
+
+/**
+ * Flash a zero-pixel local click-through outline around one running app window
+ * so the user can identify windows when titles are suppressed or ambiguous.
+ * @param input - Target PID, CGWindowID, and optional highlight duration in milliseconds.
+ * @returns Whether the window outline preview succeeded.
+ */
+@Remote highlightWindow(input: { readonly pid: number readonly windowId: number readonly durationMs?: number | undefined }): Promise<DesktopAssistSimpleActionResult>
+
+/**
+ * Open the exact macOS System Settings Privacy & Security pane for one assistance permission.
+ * @param input - Closed privacy pane identifier.
+ * @returns Whether the System Settings URL launch succeeded.
+ */
+@Remote openPrivacySettings(input: { readonly pane: DesktopAssistPrivacyPane }): Promise<DesktopAssistSimpleActionResult>
+
+/**
+ * Reveal the responsible sealed `.app` bundle in Finder as an accessible fallback to dragging the app icon.
+ * @returns Whether Finder reveal succeeded.
+ */
+@Remote revealResponsibleApp(): Promise<DesktopAssistSimpleActionResult>
+
+/**
+ * Prepare one desktop assistance task and hand off to the signed native helper's
+ * confirmation dialog (`NativeConfirmView`). Enforces sealed policy ceilings and returns
+ * only after confirmation and worker handshake settle (or refuse).
+ * @param input - Mode, task draft, verified running target app metadata, and locale.
+ * @returns Structured launch outcome or refusal code.
+ */
+@Remote async startTask(input: DesktopAssistStartTaskInput): Promise<DesktopAssistStartTaskResult>
+
+/**
+ * Immediately revoke and tear down any active desktop assistance run owned by this Host.
+ * @returns Teardown outcome.
+ */
+@Remote async stopActiveTask(): Promise<DesktopAssistSimpleActionResult>
+```
+
+Source: [`packages/experimental/desktop-operation/src/assist-remote.ts`](../../packages/experimental/desktop-operation/src/assist-remote.ts)
 <!-- END GENERATED cordis-surface -->

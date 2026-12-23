@@ -36,6 +36,7 @@
   "bar.observerUnavailable": "Global shortcut unavailable; use Stop on this bar",
   "bar.finishEditingThenResume": "Finish editing this field, then select Resume",
   "bar.pausedRemaining": "Paused",
+  "bar.chooseWindow": "Choose window",
   "status.editDeclined": "Edit declined",
   "status.editNotSubmitted": "Edit not submitted",
   "status.resultUnknown": "Result unknown. Check the field",

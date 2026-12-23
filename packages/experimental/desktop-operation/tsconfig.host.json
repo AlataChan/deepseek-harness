@@ -14,6 +14,8 @@
     "src/assist-protocol.ts",
     "src/assist-qualification.ts",
     "src/assist-qualification-runtime.ts",
+    "src/assist-remote.ts",
+    "src/assist-remote-types.ts",
     "src/assist-service.ts",
     "src/assist-supervisor.ts",
     "src/assist-teardown.ts",
@@ -109,6 +111,9 @@
     },
     {
       "path": "../../util/values"
+    },
+    {
+      "path": "../../typert/protocol"
     }
   ]
 }

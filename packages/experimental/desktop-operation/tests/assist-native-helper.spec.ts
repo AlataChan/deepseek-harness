@@ -1076,4 +1076,42 @@ print("RELAY1_SWIFT_OK")
       await rm(swiftDir, { recursive: true, force: true })
     }
   }, 180_000)
+
+  it('forbids sharingType = .none across native-assist sources, validates --highlight-window, and gates --pilot-sealed-policy', async () => {
+    const swiftFiles = ['AssistUI.swift', 'CaptureMask.swift', 'DrawGeometry.swift', 'MacOSCompat.swift', 'SealedI18n.swift', 'main.swift']
+    for (const file of swiftFiles) {
+      const content = await readFile(join(REPO_ROOT, 'packages/experimental/desktop-operation/native-assist/swift', file), 'utf8')
+      expect(content).not.toMatch(/sharingType\s*=\s*\.none/)
+    }
+
+    const pilotConflict1 = spawnSync(
+      process.execPath,
+      [BUILD_SCRIPT, '--out', '/tmp/unused', '--allow-test-harness', '--pilot-sealed-policy'],
+      { encoding: 'utf8', timeout: 5_000 },
+    )
+    expect(pilotConflict1.status).not.toBe(0)
+    expect(pilotConflict1.stderr).toContain('Cannot combine sealed policy flags with --allow-test-harness')
+
+    const pilotConflict2 = spawnSync(
+      process.execPath,
+      [BUILD_SCRIPT, '--out', '/tmp/unused', '--readiness-diagnostic-sealed-policy', '--pilot-sealed-policy'],
+      { encoding: 'utf8', timeout: 5_000 },
+    )
+    expect(pilotConflict2.status).not.toBe(0)
+    expect(pilotConflict2.stderr).toContain('Cannot combine --readiness-diagnostic-sealed-policy with --pilot-sealed-policy')
+
+    const invalidHl = spawnSync(prodHelperBin, ['--highlight-window', '--pid', '0', '--window-id', '0'], {
+      encoding: 'utf8',
+      timeout: 5_000,
+    })
+    expect(invalidHl.status).toBe(1)
+    expect(JSON.parse(invalidHl.stdout.trim())).toEqual({ ok: false, error: 'invalid_pid_or_window_id' })
+
+    const missingWinHl = spawnSync(prodHelperBin, ['--highlight-window', '--pid', String(process.pid), '--window-id', '99999999'], {
+      encoding: 'utf8',
+      timeout: 5_000,
+    })
+    expect(missingWinHl.status).toBe(1)
+    expect(JSON.parse(missingWinHl.stdout.trim())).toMatchObject({ ok: false, error: 'window_not_found' })
+  })
 })

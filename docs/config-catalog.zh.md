@@ -1425,7 +1425,7 @@ export interface ImportLimits {
 ## `@deepseek-ai/dsh-experimental-desktop-operation`
 
 - `inject`: `agentPresets`
-- `source`: [`packages/experimental/desktop-operation/src/index.ts:63`](../packages/experimental/desktop-operation/src/index.ts)
+- `source`: [`packages/experimental/desktop-operation/src/index.ts:64`](../packages/experimental/desktop-operation/src/index.ts)
 
 ```ts config-catalog
 /** Validated plugin configuration. */

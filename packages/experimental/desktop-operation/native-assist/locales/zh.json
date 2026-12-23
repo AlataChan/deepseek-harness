@@ -36,6 +36,7 @@
   "bar.observerUnavailable": "全局快捷键不可用，请直接点击此悬浮条上的停止",
   "bar.finishEditingThenResume": "请先完成该输入框的编辑，再点击继续",
   "bar.pausedRemaining": "已暂停",
+  "bar.chooseWindow": "选择窗口",
   "status.editDeclined": "修改被拒绝",
   "status.editNotSubmitted": "修改未提交",
   "status.resultUnknown": "结果未知，请手动核对输入框",

@@ -1,0 +1,501 @@
+/**
+ * Unit tests for `DesktopAssistRemote` (`desktopAssist` Typert Remote namespace)
+ * and the on-demand setup, running-app probe grouping, window outline preview,
+ * System Settings navigation, Finder reveal, active-run status/stop, and interactive
+ * launch methods on `DesktopAssistService`.
+ */
+
+import { Context } from '@deepseek-ai/cordis'
+import { describe, expect, it, vi } from 'vitest'
+import { DEFAULT_ASSIST_POLICY_CONFIG } from '../src/assist-config.ts'
+import {
+  applyAssistHostEventToRunView,
+  DesktopAssistService,
+  parseCodesignDisplayIdentity,
+  type DesktopAssistHostOps,
+} from '../src/assist-host.ts'
+import { DesktopAssistRemote } from '../src/assist-remote.ts'
+import { posixFsTeardownOps, type TeardownPlatformOps, type TeardownResult } from '../src/assist-teardown.ts'
+
+function makeStubTeardownOps(): TeardownPlatformOps {
+  return {
+    ...posixFsTeardownOps,
+    probeProcessGroupAlive: () => false,
+    inspectProcess: () => undefined,
+    waitpidNoHang: () => 'echild',
+    signalProcess: () => 'esrch',
+    scanTokenHolders: async () => ({ complete: true, holders: [] }),
+    probeSentinelEof: async () => true,
+    probeFlockFree: async () => true,
+  }
+}
+
+function makeHostOps(overrides: Partial<DesktopAssistHostOps> = {}): DesktopAssistHostOps {
+  return {
+    execPath: () => '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+    env: () => ({ OCTOPUS_APP_DATA: '/tmp/octopus-assist-remote-test' }),
+    dshHome: () => '/tmp/dsh-assist-remote-test',
+    platform: () => 'darwin',
+    arch: () => 'arm64',
+    teardownOps: makeStubTeardownOps(),
+    verifyCarrierAncestry: () => true,
+    shellLivenessChannel: {
+      carrierKind: 'tauri-ax-probe',
+      onVerifiedShellPong: () => () => {},
+      onShellClosed: () => () => {},
+    },
+    inspectResponsibleBuild: paths => ({
+      sealedBundleDetected: true,
+      appBundlePath: paths.appRoot,
+      signingMode: 'internal-adhoc',
+      cdHash: 'abcdef0123456789',
+    }),
+    inspectTargetApp: () => ({ signingTeam: 'adhoc', version: '1.0' }),
+    runHelperCli: (_helperPath, args) => {
+      if (args[0] === '--probe') {
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            permissions: {
+              accessibility: true,
+              inputMonitoring: false,
+              screenRecording: false,
+            },
+            windows: [
+              {
+                windowId: 101,
+                pid: 4242,
+                appName: 'TextEdit',
+                bundleId: 'com.apple.TextEdit',
+                title: '',
+                order: 0,
+                bounds: { x: 100, y: 80, width: 640, height: 420 },
+              },
+              {
+                windowId: 102,
+                pid: 4242,
+                appName: 'TextEdit',
+                bundleId: 'com.apple.TextEdit',
+                title: '',
+                order: 1,
+                bounds: { x: 200, y: 120, width: 500, height: 340 },
+              },
+              {
+                windowId: 103,
+                pid: 4243,
+                appName: 'octopus-assist-helper',
+                bundleId: 'com.octopus.dsh.assist-helper',
+                title: 'Helper',
+                order: 2,
+                bounds: { x: 10, y: 10, width: 200, height: 60 },
+              },
+              {
+                windowId: 104,
+                pid: process.pid,
+                appName: 'node',
+                bundleId: 'org.nodejs.node',
+                title: 'Self',
+                order: 3,
+                bounds: { x: 0, y: 0, width: 500, height: 500 },
+              },
+              {
+                windowId: 105,
+                pid: 4244,
+                appName: 'Tiny',
+                bundleId: 'dev.tiny',
+                title: 'Tiny',
+                order: 4,
+                bounds: { x: 0, y: 0, width: 10, height: 10 },
+              },
+              'not-an-object',
+            ],
+          }),
+        }
+      }
+      if (args[0] === '--highlight-window') {
+        return { status: 0, stdout: JSON.stringify({ ok: true }) }
+      }
+      return { status: 1, stdout: '' }
+    },
+    runOpenCommand: () => ({ status: 0 }),
+    sealedPolicy: DEFAULT_ASSIST_POLICY_CONFIG,
+    ...overrides,
+  }
+}
+
+describe('parseCodesignDisplayIdentity', () => {
+  it('parses Developer ID, ad-hoc, Apple software signing, and unverified outputs', () => {
+    const devId = parseCodesignDisplayIdentity([
+      'Executable=/Applications/octopus_DSH.app/Contents/MacOS/dsh-desktop',
+      'Authority=Developer ID Application: Example Org (TEAM123456)',
+      'TeamIdentifier=TEAM123456',
+      'CDHash=112233aabbcc',
+    ].join('\n'))
+    expect(devId).toEqual({
+      signingMode: 'public-developer-id',
+      cdHash: '112233aabbcc',
+      teamId: 'TEAM123456',
+      isAppleSigned: false,
+    })
+
+    const adhoc = parseCodesignDisplayIdentity([
+      'Signature=adhoc',
+      'TeamIdentifier=not set',
+      'CDHash=deadbeef',
+    ].join('\n'))
+    expect(adhoc).toEqual({
+      signingMode: 'internal-adhoc',
+      cdHash: 'deadbeef',
+      isAppleSigned: false,
+    })
+
+    const apple = parseCodesignDisplayIdentity([
+      'Authority=Software Signing',
+      'CDHash=cafe0001',
+    ].join('\n'))
+    expect(apple.isAppleSigned).toBe(true)
+    expect(apple.signingMode).toBe('internal-adhoc')
+
+    const unverified = parseCodesignDisplayIdentity('code object is not signed at all')
+    expect(unverified).toEqual({
+      signingMode: 'unverified',
+      isAppleSigned: false,
+    })
+  })
+})
+
+describe('DesktopAssistService setup & DesktopAssistRemote', () => {
+  it('inspectSetup runs zero probes when includeProbe is false and groups running apps when true', async () => {
+    const defaultCli = makeHostOps().runHelperCli
+    const cliSpy = vi.fn((helperPath: string, args: readonly string[], timeoutMs: number) => (
+      defaultCli === undefined ? { status: 1, stdout: '' } : defaultCli(helperPath, args, timeoutMs)
+    ))
+    const svc = new DesktopAssistService({}, [], makeHostOps({ runHelperCli: cliSpy }))
+    const ctx = new Context()
+    const fiber = ctx.plugin(DesktopAssistRemote, { service: svc })
+    await fiber.await()
+    const remote = ctx.get('desktopAssistRemote')!
+
+    const idleSnap = await remote.getSetupSnapshot({ probeApps: false })
+    expect(cliSpy).not.toHaveBeenCalled()
+    expect(idleSnap.platformSupported).toBe(true)
+    expect(idleSnap.guideEnabled).toBe(false)
+    expect(idleSnap.editEnabled).toBe(false)
+    expect(idleSnap.permissions).toBeUndefined()
+    expect(idleSnap.runningApps).toEqual([])
+    expect(idleSnap.responsibleBuild.cdHash).toBe('abcdef0123456789')
+
+    const probedSnap = await remote.getSetupSnapshot({ probeApps: true })
+    expect(cliSpy).toHaveBeenCalledTimes(1)
+    expect(probedSnap.permissions).toEqual({
+      accessibility: true,
+      inputMonitoring: false,
+      screenRecording: false,
+    })
+    expect(probedSnap.runningApps).toHaveLength(1)
+    expect(probedSnap.runningApps[0]?.pid).toBe(4242)
+    expect(probedSnap.runningApps[0]?.windows).toHaveLength(2)
+    expect(probedSnap.runningApps[0]?.titlesSuppressed).toBe(true)
+    expect(probedSnap.runningApps[0]?.ambiguousTitles).toBe(true)
+
+    await fiber.dispose()
+  })
+
+  it('handles unsealed runtimes, malformed probe output, and fallback app labels gracefully', () => {
+    const unsealedSvc = new DesktopAssistService({}, [], makeHostOps({
+      execPath: () => '/usr/local/bin/node',
+    }))
+    const unsealed = unsealedSvc.inspectSetup({ includeProbe: true })
+    expect(unsealed.responsibleBuild).toEqual({
+      sealedBundleDetected: false,
+      signingMode: 'unverified',
+    })
+    expect(unsealed.runningApps).toEqual([])
+
+    const weirdStdoutSvc = new DesktopAssistService({}, [], makeHostOps({
+      runHelperCli: () => ({
+        status: 0,
+        stdout: [
+          'not-json-log-line',
+          '{invalid-json',
+          JSON.stringify(['array']),
+          JSON.stringify({ ok: false }),
+          JSON.stringify({
+            ok: true,
+            windows: [
+              {
+                windowId: 200,
+                pid: 5000,
+                appName: '',
+                bundleId: '',
+                title: 'Doc A',
+                order: 0,
+                bounds: { x: 0, y: 0, width: 300, height: 200 },
+              },
+            ],
+          }),
+        ].join('\n'),
+      }),
+    }))
+    const weirdSnap = weirdStdoutSvc.inspectSetup({ includeProbe: true })
+    expect(weirdSnap.permissions).toBeUndefined()
+    expect(weirdSnap.runningApps[0]?.appName).toBe('PID 5000')
+
+    const failedProbeSvc = new DesktopAssistService({}, [], makeHostOps({
+      runHelperCli: () => ({ status: 0, stdout: 'only-text\n' }),
+    }))
+    expect(failedProbeSvc.inspectSetup({ includeProbe: true }).runningApps).toEqual([])
+  })
+
+  it('highlights windows, opens privacy settings, and reveals sealed app in Finder', async () => {
+    const openCalls: string[][] = []
+    const svc = new DesktopAssistService({}, [], makeHostOps({
+      runOpenCommand: (args) => {
+        openCalls.push([...args])
+        return { status: 0 }
+      },
+    }))
+    const ctx = new Context()
+    const fiber = ctx.plugin(DesktopAssistRemote, { service: svc })
+    await fiber.await()
+    const remote = ctx.get('desktopAssistRemote')!
+
+    expect(await remote.highlightWindow({ pid: 4242, windowId: 101, durationMs: 5000 })).toEqual({
+      ok: true,
+      detail: 'highlighted',
+    })
+    expect(await remote.highlightWindow({ pid: 1, windowId: 101 })).toEqual({
+      ok: false,
+      detail: 'invalid_window_target',
+    })
+
+    expect(await remote.openPrivacySettings({ pane: 'accessibility' })).toEqual({
+      ok: true,
+      detail: 'accessibility',
+    })
+    expect(await remote.openPrivacySettings({ pane: 'input-monitoring' })).toEqual({
+      ok: true,
+      detail: 'input-monitoring',
+    })
+    expect(await remote.openPrivacySettings({ pane: 'screen-recording' })).toEqual({
+      ok: true,
+      detail: 'screen-recording',
+    })
+    expect(await remote.revealResponsibleApp()).toEqual({
+      ok: true,
+      detail: '/Applications/octopus_DSH.app',
+    })
+    expect(openCalls).toEqual([
+      ['x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'],
+      ['x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent'],
+      ['x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'],
+      ['-R', '/Applications/octopus_DSH.app'],
+    ])
+
+    await fiber.dispose()
+  })
+
+  it('handles highlight, settings, and reveal error/platform paths', () => {
+    const winSvc = new DesktopAssistService({}, [], makeHostOps({ platform: () => 'win32', arch: () => 'x64' }))
+    expect(winSvc.highlightTargetWindow({ pid: 4242, windowId: 101 })).toEqual({ ok: false, detail: 'unsupported_platform' })
+    expect(winSvc.openPrivacySettings('accessibility')).toEqual({ ok: false, detail: 'unsupported_platform' })
+    expect(winSvc.revealAppInFinder()).toEqual({ ok: false, detail: 'unsupported_platform' })
+
+    const unsealedSvc = new DesktopAssistService({}, [], makeHostOps({ execPath: () => '/usr/bin/node' }))
+    expect(unsealedSvc.highlightTargetWindow({ pid: 4242, windowId: 101 })).toEqual({ ok: false, detail: 'unsealed_runtime' })
+    expect(unsealedSvc.revealAppInFinder()).toEqual({ ok: false, detail: 'unsealed_runtime' })
+
+    const failSvc = new DesktopAssistService({}, [], makeHostOps({
+      runHelperCli: () => ({ status: 1, stdout: '' }),
+      runOpenCommand: () => ({ status: 1, stderr: 'open error' }),
+    }))
+    expect(failSvc.highlightTargetWindow({ pid: 4242, windowId: 101 })).toEqual({ ok: false, detail: 'highlight_failed' })
+    expect(failSvc.openPrivacySettings('accessibility')).toEqual({ ok: false, detail: 'open error' })
+    expect(failSvc.revealAppInFinder()).toEqual({ ok: false, detail: 'open error' })
+
+    const failEmptyStderr = new DesktopAssistService({}, [], makeHostOps({
+      runOpenCommand: () => ({ status: 1 }),
+    }))
+    expect(failEmptyStderr.openPrivacySettings('accessibility')).toEqual({ ok: false, detail: 'open_settings_failed' })
+    expect(failEmptyStderr.revealAppInFinder()).toEqual({ ok: false, detail: 'reveal_failed' })
+  })
+
+  it('validates startInteractiveTask inputs, relays policy refusals, and tracks active run stop', async () => {
+    const svc = new DesktopAssistService({}, [], makeHostOps())
+    const ctx = new Context()
+    const fiber = ctx.plugin(DesktopAssistRemote, { service: svc })
+    await fiber.await()
+    const remote = ctx.get('desktopAssistRemote')!
+
+    expect(svc.getActiveRunView()).toBeUndefined()
+    expect(await remote.stopActiveTask()).toEqual({ ok: true, detail: 'no_active_run' })
+
+    expect(await remote.startTask({
+      mode: 'guide',
+      taskText: '   ',
+      targetPid: 4242,
+      targetBundleId: 'com.apple.TextEdit',
+      targetSigningTeam: 'apple',
+      targetVersion: '1.0',
+      appDisplayName: 'TextEdit',
+      preferTextOnly: true,
+      locale: 'zh',
+    })).toEqual({
+      ok: false,
+      code: 'INVALID_TASK',
+      reason: 'Task description cannot be empty',
+    })
+
+    expect(await remote.startTask({
+      mode: 'guide',
+      taskText: 'Help me fill this draft',
+      targetPid: 1,
+      targetBundleId: 'com.apple.TextEdit',
+      targetSigningTeam: 'apple',
+      targetVersion: '1.0',
+      appDisplayName: 'TextEdit',
+      preferTextOnly: true,
+      locale: 'zh',
+    })).toEqual({
+      ok: false,
+      code: 'INVALID_TARGET',
+      reason: 'Select a running local application first',
+    })
+
+    const policyRefusal = await remote.startTask({
+      mode: 'guide',
+      taskText: 'Help me fill this draft',
+      targetPid: 4242,
+      targetBundleId: 'com.apple.TextEdit',
+      targetSigningTeam: 'apple',
+      targetVersion: '1.0',
+      appDisplayName: 'TextEdit',
+      preferTextOnly: true,
+      locale: 'zh',
+    })
+    expect(policyRefusal.ok).toBe(false)
+    expect(policyRefusal.code).toBe('POLICY_DISABLED')
+
+    /* Exercise startInteractiveTask active-run event updates and stopActiveTask via stubbed launchTask. */
+    const teardownOk: TeardownResult = {
+      confirmed: true,
+      removedRecord: true,
+      unpublishedQuiescent: true,
+      ambiguousHoldersDetected: false,
+      signalsSent: [],
+      reason: 'stopped',
+    }
+    const teardownFail: TeardownResult = {
+      ...teardownOk,
+      confirmed: false,
+      reason: 'still-alive',
+    }
+    const launchSpy = vi.spyOn(svc, 'launchTask').mockImplementation(async (req) => {
+      req.onEvent?.({ type: 'native_start_confirmed', monotonicNs: '1', revocationSeq: 1 })
+      req.onEvent?.({ type: 'control_event', action: 'takeover', monotonicNs: '2', revocationSeq: 2 })
+      req.onEvent?.({ type: 'control_event', action: 'resume', monotonicNs: '3', revocationSeq: 3 })
+      req.onEvent?.({ type: 'step_guidance', label: 'Dept', instruction: 'Fill department' })
+      req.onEvent?.({
+        type: 'worker_result',
+        sessionId: 'sess-123',
+        outcome: 'completed',
+        verifiedEdits: 1,
+        summary: 'done',
+      })
+      return {
+        ok: true,
+        runId: 'run-1',
+        route: {
+          providerId: 'deepseek-official',
+          modelId: 'deepseek-flash',
+          canonicalEndpointUrl: 'https://api.deepseek.com/anthropic/v1/messages',
+          adapterId: 'llm-deepseek',
+          credentialRef: 'DEEPSEEK_API_KEY',
+          isLoopbackHttp: false,
+          routeDigest: 'abc',
+        },
+        supervisorPid: 9000,
+        helperPid: 9001,
+        helperPgid: 9001,
+        handshakeReady: Promise.resolve({ ok: true, sessionId: 'sess-123', workerPid: 9002 }),
+        result: Promise.resolve(undefined),
+        stop: async () => teardownOk,
+        exited: Promise.resolve(0),
+      }
+    })
+
+    const started = await remote.startTask({
+      mode: 'guide',
+      taskText: 'Guide me through draft',
+      targetPid: 4242,
+      targetBundleId: 'com.apple.TextEdit',
+      targetSigningTeam: 'apple',
+      targetVersion: '1.0',
+      appDisplayName: 'TextEdit',
+      preferTextOnly: true,
+      locale: 'en',
+    })
+    expect(started).toEqual({ ok: true, runId: 'run-1', sessionId: 'sess-123' })
+
+    launchSpy.mockResolvedValueOnce({
+      ok: true,
+      runId: 'run-2',
+      route: {
+        providerId: 'deepseek-official',
+        modelId: 'deepseek-flash',
+        canonicalEndpointUrl: 'https://api.deepseek.com/anthropic/v1/messages',
+        adapterId: 'llm-deepseek',
+        credentialRef: 'DEEPSEEK_API_KEY',
+        isLoopbackHttp: false,
+        routeDigest: 'abc',
+      },
+      supervisorPid: 9010,
+      helperPid: 9011,
+      helperPgid: 9011,
+      handshakeReady: Promise.resolve({ ok: false }),
+      result: Promise.resolve(undefined),
+      stop: async () => teardownFail,
+      exited: Promise.resolve(1),
+    })
+    const cancelled = await remote.startTask({
+      mode: 'guide',
+      taskText: 'Guide me again',
+      targetPid: 4242,
+      targetBundleId: 'com.apple.TextEdit',
+      targetSigningTeam: 'apple',
+      targetVersion: '1.0',
+      appDisplayName: 'TextEdit',
+      preferTextOnly: true,
+      locale: 'en',
+    })
+    expect(cancelled).toEqual({
+      ok: false,
+      runId: 'run-2',
+      code: 'HANDSHAKE_FAILED',
+      reason: 'Native confirmation was cancelled or failed',
+    })
+
+    /* Cover applyAssistHostEventToRunView transitions across all event kinds. */
+    const baseView = {
+      runId: 'run-9',
+      mode: 'edit' as const,
+      appDisplayName: 'TextEdit',
+      targetPid: 4242,
+      status: 'awaiting-confirm' as const,
+    }
+    const s1 = applyAssistHostEventToRunView(baseView, { type: 'native_start_confirmed', monotonicNs: '1', revocationSeq: 1 })
+    expect(s1.status).toBe('running')
+    const s2 = applyAssistHostEventToRunView(s1, { type: 'control_event', action: 'observer_pause', monotonicNs: '2', revocationSeq: 2 })
+    expect(s2.status).toBe('paused')
+    const s3 = applyAssistHostEventToRunView(s2, { type: 'control_event', action: 'resume', monotonicNs: '3', revocationSeq: 3 })
+    expect(s3.status).toBe('running')
+    expect(applyAssistHostEventToRunView(s3, { type: 'control_event', action: 'next', monotonicNs: '4', revocationSeq: 4 })).toEqual(s3)
+    expect(applyAssistHostEventToRunView(s3, { type: 'step_guidance', label: 'Dept', instruction: '' }).lastGuidance).toBe('Dept')
+    expect(applyAssistHostEventToRunView(s3, { type: 'step_guidance', label: '', instruction: '' })).toEqual(s3)
+    expect(applyAssistHostEventToRunView(s3, { type: 'worker_result', sessionId: 'sess-9', outcome: 'done', verifiedEdits: 0, summary: 'ok' }).sessionId).toBe('sess-9')
+    expect(applyAssistHostEventToRunView(s3, { type: 'worker_result', sessionId: '', outcome: 'done', verifiedEdits: 0, summary: 'ok' })).toEqual(s3)
+
+    await fiber.dispose()
+  })
+})

@@ -28,6 +28,7 @@ PHASE_SET=0
 CUA_MODE="${DSH_DESKTOP_CUA_MODE:-bundled}"
 CUA_MODE_SET=0
 ASSIST_OPERATOR_READINESS=0
+ASSIST_PILOT_POLICY="${OCTOPUS_ASSIST_PILOT_POLICY:-0}"
 APP_BUNDLE_ARG=""
 APP_BUNDLE_SET=0
 ARTIFACT_DIR_ARG=""
@@ -92,6 +93,16 @@ if [[ "$ASSIST_OPERATOR_READINESS" == 1 ]]; then
     || [[ -n "${DSH_BUILD_ARCH:-}" && "${DSH_BUILD_ARCH}" != arm64 ]] \
     || [[ "${CI:-}" == true || "${CI:-}" == 1 || "${GITHUB_ACTIONS:-}" == true || "${GITHUB_ACTIONS:-}" == 1 ]]; then
     printf -- '--assist-operator-readiness is strictly local internal arm64 prepare-only and refuses conflicting CI or release environment settings.\n' >&2
+    exit 1
+  fi
+fi
+if [[ "$ASSIST_PILOT_POLICY" == 1 ]]; then
+  if [[ "$ASSIST_OPERATOR_READINESS" == 1 ]]; then
+    printf 'OCTOPUS_ASSIST_PILOT_POLICY=1 cannot be combined with --assist-operator-readiness.\n' >&2
+    exit 1
+  fi
+  if [[ "$BUILD_MODE" != internal || "$ARCH" != arm64 || "$CUA_MODE" == excluded-baseline ]]; then
+    printf 'OCTOPUS_ASSIST_PILOT_POLICY=1 is permitted only for local internal arm64 builds with an assistance-bearing payload.\n' >&2
     exit 1
   fi
 fi
@@ -343,6 +354,8 @@ if [[ "$ARCH" == arm64 && "$CUA_MODE" != excluded-baseline ]]; then
   ASSIST_HELPER_EXTRA_ARGS=()
   if [[ "$ASSIST_OPERATOR_READINESS" == 1 ]]; then
     ASSIST_HELPER_EXTRA_ARGS=(--readiness-diagnostic-sealed-policy --fixture-signing-team adhoc)
+  elif [[ "$ASSIST_PILOT_POLICY" == 1 ]]; then
+    ASSIST_HELPER_EXTRA_ARGS=(--pilot-sealed-policy --fixture-signing-team adhoc)
   fi
   node "$REPO_ROOT/scripts/build-assist-helper.mjs" \
     --out "$ASSIST_HELPERS_DIR" \

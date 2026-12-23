@@ -3290,3 +3290,274 @@ bool assist_validate_window_for_capture(
     return true;
   }
 }
+
+static void find_matching_highlight_control(
+  AXUIElementRef element,
+  int depth,
+  NSString *target_id,
+  NSString *target_title,
+  NSString *target_role,
+  int *match_count,
+  AXUIElementRef *out_match
+) {
+  if (element == NULL || depth > 16) return;
+  NSString *role = ax_copy_string(element, kAXRoleAttribute) ?: @"";
+  NSString *subrole = ax_copy_string(element, kAXSubroleAttribute) ?: @"";
+  NSString *identifier = ax_copy_string(element, kAXIdentifierAttribute) ?: @"";
+  if (is_secure_control(role, subrole, identifier)) return;
+
+  bool role_ok = (target_role.length == 0 || [role isEqualToString:target_role]);
+  bool id_match = (target_id.length > 0 && [identifier isEqualToString:target_id]);
+  NSString *title = ax_copy_string(element, kAXTitleAttribute) ?: @"";
+  bool title_match = (target_id.length == 0 && target_title.length > 0 && [title isEqualToString:target_title]);
+  if (role_ok && (id_match || title_match)) {
+    (*match_count)++;
+    if (*match_count == 1 && out_match != NULL) {
+      CFRetain(element);
+      *out_match = element;
+    }
+  }
+
+  CFTypeRef children_ref = NULL;
+  if (AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children_ref) == kAXErrorSuccess && children_ref != NULL) {
+    if (CFGetTypeID(children_ref) == CFArrayGetTypeID()) {
+      CFArrayRef arr = (CFArrayRef)children_ref;
+      CFIndex cnt = CFArrayGetCount(arr);
+      for (CFIndex i = 0; i < cnt; i++) {
+        AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+        find_matching_highlight_control(child, depth + 1, target_id, target_title, target_role, match_count, out_match);
+      }
+    }
+    CFRelease(children_ref);
+  }
+}
+
+bool assist_resolve_control_highlight(
+  int32_t target_pid,
+  const char *element_token,
+  const char *control_identifier,
+  const char *control_title,
+  const char *control_role,
+  int32_t window_index,
+  const char *expected_window_title,
+  const char *expected_document,
+  const char * const *allowed_documents,
+  size_t allowed_documents_count,
+  int32_t ax_timeout_ms,
+  AssistControlHighlightTarget *out_target
+) {
+  if (out_target == NULL) return false;
+  memset(out_target, 0, sizeof(*out_target));
+
+  @autoreleasepool {
+    if (!AXIsProcessTrusted() || target_pid <= 0) {
+      snprintf(out_target->detail, sizeof(out_target->detail), "missing Accessibility trust or invalid target PID");
+      return false;
+    }
+
+    AXUIElementRef app = AXUIElementCreateApplication(target_pid);
+    float timeout_sec = (float)ax_timeout_ms / 1000.0f;
+    if (timeout_sec <= 0.05f) timeout_sec = 0.5f;
+    AXUIElementSetMessagingTimeout(app, timeout_sec);
+
+    AXUIElementRef matched_win = NULL;
+    AXUIElementRef matched_ctrl = NULL;
+
+    /* Fast path: exact observed elementToken bound to target_pid from latest observation. */
+    if (element_token != NULL && element_token[0] != '\0') {
+      AssistObservedControlEntry obs;
+      memset(&obs, 0, sizeof(obs));
+      if (lookup_observed_control(
+            element_token,
+            target_pid,
+            window_index,
+            expected_window_title,
+            expected_document,
+            control_identifier,
+            &obs)) {
+        matched_win = obs.window_ref;
+        matched_ctrl = obs.control_ref;
+      }
+    }
+
+    if (matched_win == NULL || matched_ctrl == NULL) {
+      if (matched_win != NULL) { CFRelease(matched_win); matched_win = NULL; }
+      if (matched_ctrl != NULL) { CFRelease(matched_ctrl); matched_ctrl = NULL; }
+
+      CFTypeRef windows_ref = NULL;
+      AXError win_err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &windows_ref);
+      if (win_err != kAXErrorSuccess || windows_ref == NULL || CFGetTypeID(windows_ref) != CFArrayGetTypeID()) {
+        if (windows_ref != NULL) CFRelease(windows_ref);
+        CFRelease(app);
+        snprintf(out_target->detail, sizeof(out_target->detail), "unable to enumerate target AX windows");
+        return false;
+      }
+      CFArrayRef win_arr = (CFArrayRef)windows_ref;
+      CFIndex win_count = CFArrayGetCount(win_arr);
+      if (win_count <= 0) {
+        CFRelease(windows_ref);
+        CFRelease(app);
+        snprintf(out_target->detail, sizeof(out_target->detail), "target app has no open windows");
+        return false;
+      }
+
+      NSString *target_id = control_identifier ? [NSString stringWithUTF8String:control_identifier] : @"";
+      NSString *target_title = control_title ? [NSString stringWithUTF8String:control_title] : @"";
+      NSString *target_role = control_role ? [NSString stringWithUTF8String:control_role] : @"";
+      NSString *exp_title = expected_window_title ? [NSString stringWithUTF8String:expected_window_title] : @"";
+      NSString *exp_doc = expected_document ? [NSString stringWithUTF8String:expected_document] : @"";
+
+      if (window_index >= 0 && window_index < (int32_t)win_count && (exp_title.length > 0 || exp_doc.length > 0)) {
+        char res_err[256] = {0};
+        matched_win = resolve_exact_window(win_arr, window_index, expected_window_title, expected_document, res_err, sizeof(res_err));
+      }
+
+      if (matched_win != NULL) {
+        int m_count = 0;
+        find_matching_highlight_control(matched_win, 0, target_id, target_title, target_role, &m_count, &matched_ctrl);
+        if (m_count != 1) {
+          out_target->ambiguous = (m_count > 1);
+          if (matched_ctrl != NULL) { CFRelease(matched_ctrl); matched_ctrl = NULL; }
+          CFRelease(matched_win);
+          matched_win = NULL;
+          CFRelease(windows_ref);
+          CFRelease(app);
+          snprintf(out_target->detail, sizeof(out_target->detail), "%s", m_count > 1 ? "ambiguous control matches in window" : "target control not found in window");
+          return false;
+        }
+      } else {
+        int total_matches = 0;
+        for (CFIndex i = 0; i < win_count; i++) {
+          AXUIElementRef cand_win = (AXUIElementRef)CFArrayGetValueAtIndex(win_arr, i);
+          NSString *c_doc = ax_copy_string(cand_win, kAXDocumentAttribute) ?: @"";
+          if (!document_matches_scope(c_doc, allowed_documents, allowed_documents_count)) continue;
+          if (exp_title.length > 0) {
+            NSString *c_title = ax_copy_string(cand_win, kAXTitleAttribute) ?: @"";
+            if (![c_title isEqualToString:exp_title]) continue;
+          }
+          int w_matches = 0;
+          AXUIElementRef w_ctrl = NULL;
+          find_matching_highlight_control(cand_win, 0, target_id, target_title, target_role, &w_matches, &w_ctrl);
+          if (w_matches > 0) {
+            total_matches += w_matches;
+            if (total_matches == 1 && w_ctrl != NULL) {
+              matched_win = (AXUIElementRef)CFRetain(cand_win);
+              matched_ctrl = w_ctrl;
+            } else if (w_ctrl != NULL) {
+              CFRelease(w_ctrl);
+            }
+          }
+        }
+        if (total_matches != 1 || matched_win == NULL || matched_ctrl == NULL) {
+          if (matched_ctrl != NULL) CFRelease(matched_ctrl);
+          if (matched_win != NULL) CFRelease(matched_win);
+          CFRelease(windows_ref);
+          CFRelease(app);
+          out_target->ambiguous = (total_matches > 1);
+          snprintf(out_target->detail, sizeof(out_target->detail), "%s", total_matches > 1 ? "ambiguous control across multiple windows" : "target control not found");
+          return false;
+        }
+      }
+      CFRelease(windows_ref);
+    }
+
+    NSString *win_doc = ax_copy_string(matched_win, kAXDocumentAttribute) ?: @"";
+    if (!document_matches_scope(win_doc, allowed_documents, allowed_documents_count)) {
+      CFRelease(matched_ctrl);
+      CFRelease(matched_win);
+      CFRelease(app);
+      snprintf(out_target->detail, sizeof(out_target->detail), "target window document is outside allowedDocuments");
+      return false;
+    }
+
+    /* Security check: never highlight or inspect value of secure controls. */
+    NSString *ctrl_role = ax_copy_string(matched_ctrl, kAXRoleAttribute) ?: @"";
+    NSString *ctrl_subrole = ax_copy_string(matched_ctrl, kAXSubroleAttribute) ?: @"";
+    NSString *ctrl_id = ax_copy_string(matched_ctrl, kAXIdentifierAttribute) ?: @"";
+    if (is_secure_control(ctrl_role, ctrl_subrole, ctrl_id)) {
+      CFRelease(matched_ctrl);
+      CFRelease(matched_win);
+      CFRelease(app);
+      snprintf(out_target->detail, sizeof(out_target->detail), "refused secure control");
+      return false;
+    }
+
+    CGRect win_frame = CGRectZero;
+    CGRect ctrl_frame = CGRectZero;
+    bool got_win_frame = ax_copy_frame_strict(matched_win, &win_frame);
+    bool got_ctrl_frame = ax_copy_frame_strict(matched_ctrl, &ctrl_frame);
+    uint32_t cg_win_id = ax_window_cg_id(matched_win);
+
+    /* Local boolean emptiness check for Guide me milestone confirmation (ZERO raw values exported!). */
+    bool is_empty = false;
+    if (is_supported_editable_role(ctrl_role)) {
+      NSString *val = ax_copy_string(matched_ctrl, kAXValueAttribute);
+      if (val == nil || [[val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] == 0) {
+        is_empty = true;
+      }
+    }
+
+    CFRelease(matched_ctrl);
+    CFRelease(matched_win);
+    CFRelease(app);
+
+    if (!got_win_frame || !got_ctrl_frame || win_frame.size.width <= 0 || win_frame.size.height <= 0
+        || ctrl_frame.size.width <= 0 || ctrl_frame.size.height <= 0) {
+      snprintf(out_target->detail, sizeof(out_target->detail), "target window or control bounds unavailable");
+      return false;
+    }
+
+    /* Check single display and z-order occlusion (ignoring our own helper overlay/bar windows). */
+    uint32_t display_id = 0;
+    CGDirectDisplayID displays[4] = {0};
+    uint32_t display_count = 0;
+    if (CGGetDisplaysWithRect(win_frame, 4, displays, &display_count) == kCGErrorSuccess && display_count >= 1) {
+      display_id = (uint32_t)displays[0];
+    }
+
+    bool occluded = false;
+    if (cg_win_id != 0) {
+      pid_t self_pid = getpid();
+      CFArrayRef above_list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenAboveWindow | kCGWindowListExcludeDesktopElements,
+        (CGWindowID)cg_win_id
+      );
+      if (above_list != NULL) {
+        CFIndex above_count = CFArrayGetCount(above_list);
+        for (CFIndex i = 0; i < above_count; i++) {
+          NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(above_list, i);
+          NSNumber *a_pid = info[(__bridge NSString *)kCGWindowOwnerPID];
+          if (a_pid != nil && a_pid.intValue == (int)self_pid) continue;
+          NSNumber *a_alpha = info[(__bridge NSString *)kCGWindowAlpha];
+          if (a_alpha != nil && a_alpha.doubleValue <= 0.0) continue;
+          NSDictionary *a_bounds_dict = info[(__bridge NSString *)kCGWindowBounds];
+          CGRect a_bounds = CGRectZero;
+          if (a_bounds_dict != nil
+              && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)a_bounds_dict, &a_bounds)
+              && CGRectIntersectsRect(a_bounds, ctrl_frame)) {
+            occluded = true;
+            break;
+          }
+        }
+        CFRelease(above_list);
+      }
+    }
+
+    out_target->ok = true;
+    out_target->ambiguous = false;
+    out_target->occluded = occluded;
+    out_target->field_is_empty = is_empty;
+    out_target->cg_window_id = cg_win_id;
+    out_target->display_id = display_id;
+    out_target->window_x = win_frame.origin.x;
+    out_target->window_y = win_frame.origin.y;
+    out_target->window_width = win_frame.size.width;
+    out_target->window_height = win_frame.size.height;
+    out_target->target_x = ctrl_frame.origin.x;
+    out_target->target_y = ctrl_frame.origin.y;
+    out_target->target_width = ctrl_frame.size.width;
+    out_target->target_height = ctrl_frame.size.height;
+    snprintf(out_target->detail, sizeof(out_target->detail), "%s", occluded ? "target control occluded" : "control highlight resolved");
+    return true;
+  }
+}

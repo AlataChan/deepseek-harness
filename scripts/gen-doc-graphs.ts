@@ -223,6 +223,14 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Owns sealed carrier readiness checks, isolated worker-helper supervision, read-only history filtering, and post-teardown action recovery reconciliation.',
   },
   {
+    key: 'desktopAssistRemote',
+    pkg: 'experimental-desktop-operation',
+    title: 'Desktop assistance client setup and launch Remote',
+    mode: 'service',
+    consumers: ['experimental-desktop-operation'],
+    note: 'Forwards untrusted Client setup, permission inspection, window preview, active-task stop, and native Start requests to ctx.desktopAssist.',
+  },
+  {
     key: 'officeToPdf', pkg: 'office-to-pdf', title: 'Office to PDF conversion',
     mode: 'core', consumers: ['client-ui-sidebar-documentpreview'],
     note: 'Authorized Office bytes are converted on the Host using the declared native target engine, or Node WASM when no native target is declared.',

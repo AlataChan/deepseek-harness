@@ -407,6 +407,39 @@ bool assist_validate_window_for_capture(
   AssistCaptureWindowValidation *out_validation
 );
 
+typedef struct {
+  bool ok;
+  bool ambiguous;
+  bool occluded;
+  bool field_is_empty;
+  uint32_t cg_window_id;
+  uint32_t display_id;
+  double window_x;
+  double window_y;
+  double window_width;
+  double window_height;
+  double target_x;
+  double target_y;
+  double target_width;
+  double target_height;
+  char detail[256];
+} AssistControlHighlightTarget;
+
+bool assist_resolve_control_highlight(
+  int32_t target_pid,
+  const char *element_token,
+  const char *control_identifier,
+  const char *control_title,
+  const char *control_role,
+  int32_t window_index,
+  const char *expected_window_title,
+  const char *expected_document,
+  const char * const *allowed_documents,
+  size_t allowed_documents_count,
+  int32_t ax_timeout_ms,
+  AssistControlHighlightTarget *out_target
+);
+
 #ifdef __cplusplus
 }
 #endif

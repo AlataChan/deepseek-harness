@@ -417,6 +417,7 @@
       "@deepseek-ai/dsh-experimental-desktop-browser/types": ["./packages/experimental/desktop-browser/src/types.ts"],
       "@deepseek-ai/dsh-experimental-desktop-operation": ["./packages/experimental/desktop-operation/src"],
       "@deepseek-ai/dsh-experimental-desktop-operation/*": ["./packages/experimental/desktop-operation/src/*"],
+      "@deepseek-ai/dsh-experimental-desktop-operation/assist-remote-types": ["./packages/experimental/desktop-operation/src/assist-remote-types.ts"],
       "@deepseek-ai/dsh-experimental-desktop-operation/client": ["./packages/experimental/desktop-operation/src/client"],
       "@deepseek-ai/dsh-experimental-agent-reach": ["./packages/experimental/agent-reach/src"],
       "@deepseek-ai/dsh-experimental-agent-reach/*": ["./packages/experimental/agent-reach/src/*"],

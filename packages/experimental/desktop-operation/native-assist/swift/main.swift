@@ -44,6 +44,7 @@ struct LaunchConfig: Codable {
   let axMessagingTimeoutMs: Int32
   let readbackTimeoutMs: Int32
   let inputQuietMs: Int32
+  let pausedLeaseTimeoutMs: Int32?
   let maxObservationNodes: Int32
   let maxCropPixels: Int?
   let maxCropBytes: Int?
@@ -1021,6 +1022,74 @@ func runProbe(filterPid: Int32) {
   ])
 }
 
+/// Flash a click-through window outline around one verified `(pid, windowId)` for `durationMs`
+/// with zero pixel capture, used by the App Picker when window titles are suppressed or ambiguous.
+func runHighlightWindow(pid: Int32, windowId: UInt32, durationMs: Int32) -> Never {
+  guard pid > 1, windowId > 0 else {
+    emitJSON(["ok": false, "error": "invalid_pid_or_window_id"])
+    exit(1)
+  }
+  let boundedMs = max(150, min(2_000, durationMs))
+  var matchedBounds: CGRect? = nil
+  if let cjson = assist_list_windows_json(pid) {
+    let str = String(cString: cjson)
+    assist_free_buffer(cjson)
+    if let data = str.data(using: .utf8),
+       let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let wins = parsed["windows"] as? [[String: Any]]
+    {
+      for w in wins {
+        let wid = (w["windowId"] as? NSNumber)?.uint32Value ?? 0
+        if wid == windowId, let b = w["bounds"] as? [String: Any] {
+          let x = (b["x"] as? NSNumber)?.doubleValue ?? 0
+          let y = (b["y"] as? NSNumber)?.doubleValue ?? 0
+          let width = (b["width"] as? NSNumber)?.doubleValue ?? 0
+          let height = (b["height"] as? NSNumber)?.doubleValue ?? 0
+          if width > 0 && height > 0 {
+            matchedBounds = CGRect(x: x, y: y, width: width, height: height)
+            break
+          }
+        }
+      }
+    }
+  }
+  guard let boundsQ = matchedBounds else {
+    emitJSON(["ok": false, "pid": pid, "windowId": windowId, "error": "window_not_found"])
+    exit(1)
+  }
+
+  MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let controller = AssistHighlightOverlayController()
+    controller.showWindowOutline(cgWindowId: windowId, windowBoundsQuartz: boundsQ)
+    let delaySec = Double(boundedMs) / 1000.0
+    Timer.scheduledTimer(withTimeInterval: delaySec, repeats: false) { _ in
+      MainActor.assumeIsolated {
+        controller.hide()
+        app.stop(nil)
+        if let wake = NSEvent.otherEvent(
+          with: .applicationDefined,
+          location: .zero,
+          modifierFlags: [],
+          timestamp: 0,
+          windowNumber: 0,
+          context: nil,
+          subtype: 0,
+          data1: 0,
+          data2: 0
+        ) {
+          app.postEvent(wake, atStart: true)
+        }
+      }
+    }
+    app.run()
+  }
+
+  emitJSON(["ok": true, "pid": pid, "windowId": windowId, "durationMs": boundedMs])
+  exit(0)
+}
+
 func runSelfTestCaptureMask() {
   MacOSCompat.logStartupSummary()
   let maskRes = CaptureMask.runSelfTestMaskAlignment()
@@ -1459,7 +1528,8 @@ func presentNativeConfirmationModal(
 func makeNativeControlBarPanel(
   model: NativeControlBarModel,
   onPrimaryAction: @escaping () -> Void,
-  onStopAction: @escaping () -> Void
+  onStopAction: @escaping () -> Void,
+  onDisambiguateWindow: @escaping (AmbiguousWindowChoice) -> Void
 ) -> NSPanel {
   let panel = NSPanel(
     contentRect: NSRect(x: 0, y: 0, width: 380, height: 64),
@@ -1474,7 +1544,8 @@ func makeNativeControlBarPanel(
   let view = NativeControlBarView(
     model: model,
     onPrimary: onPrimaryAction,
-    onStop: onStopAction
+    onStop: onStopAction,
+    onDisambiguateWindow: onDisambiguateWindow
   )
   panel.contentView = NSHostingView(rootView: view)
   return panel
@@ -2391,7 +2462,30 @@ func runServe(configPath: String) {
     return FileManager.default.isExecutableFile(atPath: url.path) ? url.path : nil
   }()
 
-  let makeIpcLoop: (@escaping @Sendable (Bool) -> Void, @escaping @Sendable (String) -> Void, @escaping @Sendable () -> Void) -> @Sendable () -> Void = { onObserverPaused, onStatusText, onWorkerReady in
+  struct HighlightDisplayRequest: Sendable {
+    let cgWindowId: UInt32
+    let displayId: UInt32
+    let windowBoundsQuartz: CGRect
+    let targetRectQuartz: CGRect
+    let placementQuartz: DrawGeometry.HighlightPlacement
+    let labelText: String
+    let elementToken: String
+    let controlIdentifier: String
+    let controlTitle: String
+    let controlRole: String
+    let windowIndex: Int32
+    let expectedWindowTitle: String
+    let expectedDocument: String
+    let startedEmpty: Bool
+  }
+
+  let makeIpcLoop: (
+    @escaping @Sendable (Bool) -> Void,
+    @escaping @Sendable (String) -> Void,
+    @escaping @Sendable () -> Void,
+    @escaping @Sendable (HighlightDisplayRequest?) -> Void,
+    @escaping @Sendable (Bool) -> Void
+  ) -> @Sendable () -> Void = { onObserverPaused, onStatusText, onWorkerReady, onHighlightUpdate, onAmbiguousWindows in
     return {
     var localTxSeq = initialTxSeq
     var localRxSeq = initialRxSeq
@@ -2864,8 +2958,10 @@ func runServe(configPath: String) {
         }
       case "point_to_control":
         if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag {
+          onHighlightUpdate(nil)
           respObj = ["ok": false, "fallbackToText": true, "detail": "revoked or paused"]
         } else if !controlState.hasObservedAtLeastOnce {
+          onHighlightUpdate(nil)
           respObj = ["ok": false, "fallbackToText": true, "detail": "cannot point_to_control before observation"]
         } else {
           let instruction = ((reqObj["instruction"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2874,12 +2970,116 @@ func runServe(configPath: String) {
           if !displayStep.isEmpty {
             onStatusText(displayStep)
           }
+          let elemToken = ((reqObj["elementToken"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          let cid = ((reqObj["controlIdentifier"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          let ctitle = ((reqObj["controlTitle"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          let crole = ((reqObj["controlRole"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          let winIdx = Int32(reqObj["windowIndex"] as? Int ?? -1)
+          let expWinTitle = (reqObj["expectedWindowTitle"] as? String) ?? ""
+          let expDoc = (reqObj["expectedDocument"] as? String) ?? ""
+          let hasControlLocator = !elemToken.isEmpty || !cid.isEmpty || !ctitle.isEmpty
+
+          var didHighlight = false
+          var fallbackDetail = displayStep.isEmpty ? "text guidance fallback" : displayStep
+          var resolvedWindowId: UInt32 = 0
+          var resolvedAmbiguous = false
+
+          if hasControlLocator {
+            let docCStrings: [UnsafeMutablePointer<CChar>?] = cfgAllowedDocuments.map { strdup($0) }
+            defer {
+              for p in docCStrings { if let p = p { free(p) } }
+            }
+            let constDocs: [UnsafePointer<CChar>?] = docCStrings.map { $0.map { UnsafePointer($0) } }
+            var resolved = AssistControlHighlightTarget()
+            let resolvedOk = constDocs.withUnsafeBufferPointer { docsBuf in
+              assist_resolve_control_highlight(
+                cfgTargetPid,
+                elemToken.isEmpty ? nil : elemToken,
+                cid.isEmpty ? nil : cid,
+                ctitle.isEmpty ? nil : ctitle,
+                crole.isEmpty ? nil : crole,
+                winIdx,
+                expWinTitle.isEmpty ? nil : expWinTitle,
+                expDoc.isEmpty ? nil : expDoc,
+                docsBuf.baseAddress,
+                constDocs.count,
+                cfgAxTimeoutMs,
+                &resolved
+              )
+            }
+            resolvedAmbiguous = resolved.ambiguous
+            if resolvedOk && !resolved.occluded && !resolved.ambiguous {
+              let winBounds = CGRect(
+                x: resolved.window_x,
+                y: resolved.window_y,
+                width: resolved.window_width,
+                height: resolved.window_height
+              )
+              let targetRect = CGRect(
+                x: resolved.target_x,
+                y: resolved.target_y,
+                width: resolved.target_width,
+                height: resolved.target_height
+              )
+              let pillText = displayStep.isEmpty ? (label.isEmpty ? cid : label) : String(displayStep.prefix(48))
+              let estWidth = CGFloat(min(220, max(88, pillText.count * 8 + 20)))
+              let placement = DrawGeometry.placeHighlight(
+                windowBounds: winBounds,
+                targetRect: targetRect,
+                labelSize: CGSize(width: estWidth, height: 28)
+              )
+              if placement.fits && !placement.fallbackToText {
+                didHighlight = true
+                resolvedWindowId = resolved.cg_window_id
+                onAmbiguousWindows(false)
+                onHighlightUpdate(HighlightDisplayRequest(
+                  cgWindowId: resolved.cg_window_id,
+                  displayId: resolved.display_id,
+                  windowBoundsQuartz: winBounds,
+                  targetRectQuartz: targetRect,
+                  placementQuartz: placement,
+                  labelText: pillText,
+                  elementToken: elemToken,
+                  controlIdentifier: cid,
+                  controlTitle: ctitle,
+                  controlRole: crole,
+                  windowIndex: winIdx,
+                  expectedWindowTitle: expWinTitle,
+                  expectedDocument: expDoc,
+                  startedEmpty: resolved.field_is_empty
+                ))
+              } else {
+                onHighlightUpdate(nil)
+                fallbackDetail = i18n.text("fallback.tightSpace")
+              }
+            } else {
+              onHighlightUpdate(nil)
+              if resolved.ambiguous {
+                onAmbiguousWindows(true)
+                fallbackDetail = i18n.text("fallback.ambiguousTarget")
+              } else {
+                let cDetail = cStringFromTuple(resolved.detail)
+                if !cDetail.isEmpty { fallbackDetail = cDetail }
+              }
+            }
+          } else {
+            onHighlightUpdate(nil)
+          }
+
           emitJSON([
             "event": "step_guidance",
             "label": String(label.prefix(80)),
             "instruction": String(instruction.prefix(200)),
+            "fallbackToText": !didHighlight,
+            "windowId": resolvedWindowId,
           ])
-          respObj = ["ok": true, "fallbackToText": true, "detail": displayStep.isEmpty ? "text guidance fallback" : displayStep]
+          respObj = [
+            "ok": true,
+            "fallbackToText": !didHighlight,
+            "ambiguous": resolvedAmbiguous,
+            "windowId": resolvedWindowId,
+            "detail": fallbackDetail,
+          ]
         }
       case "propose_edit":
         if cfgMode != "edit" {
@@ -3081,8 +3281,11 @@ func runServe(configPath: String) {
     }
   }
 
-  /* Production interactive runs bind the floating non-activating NativeControlBarView panel on the main thread
-     so native Stop / Next / Take over / Resume clicks stay responsive independently of blocked AX/worker calls! */
+  /* Production interactive runs bind the floating non-activating NativeControlBarView panel,
+     click-through AssistHighlightOverlayController, 15 Hz CGWindowList tracker, 60 fps spring-damped
+     visibleFrame clamping, and paused-lease countdown on the main thread! */
+  let pausedLeaseTimeoutMsVal = max(10_000, cfg.pausedLeaseTimeoutMs ?? 120_000)
+  let initialTapHealthy = tapStarted
   if cfg.testConfirmAttribution == nil {
     MainActor.assumeIsolated {
       let app = NSApplication.shared
@@ -3094,6 +3297,55 @@ func runServe(configPath: String) {
         imagePolicy: effectiveImagePolicy,
         progressText: i18n.text(cfgMode == "edit" ? "confirm.modeEdit" : "confirm.modeGuide")
       )
+      barModel.observerDegraded = !initialTapHealthy
+      let highlightController = AssistHighlightOverlayController()
+      var activeGuidedStep: HighlightDisplayRequest? = nil
+      var pausedStartedNs: UInt64? = nil
+      var desiredBarOrigin: CGPoint? = nil
+      var selectedDisambiguatedWindowId: UInt32? = nil
+
+      @MainActor
+      func refreshAmbiguousWindowChoices(_ show: Bool) {
+        if !show {
+          barModel.ambiguousWindows = []
+          return
+        }
+        var choices: [AmbiguousWindowChoice] = []
+        if let cjson = assist_list_windows_json(cfgTargetPid) {
+          let str = String(cString: cjson)
+          assist_free_buffer(cjson)
+          if let data = str.data(using: .utf8),
+             let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+             let wins = parsed["windows"] as? [[String: Any]]
+          {
+            for (idx, w) in wins.prefix(4).enumerated() {
+              let wid = (w["windowId"] as? NSNumber)?.uint32Value ?? 0
+              let title = ((w["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+              let label = title.isEmpty ? "#\(idx + 1)" : String(title.prefix(18))
+              if wid > 0 {
+                choices.append(AmbiguousWindowChoice(id: wid, index: idx, displayLabel: label))
+              }
+            }
+          }
+        }
+        barModel.ambiguousWindows = choices
+      }
+
+      @MainActor
+      func applyBarPauseTransition(_ paused: Bool) {
+        if paused {
+          highlightController.hide()
+          if pausedStartedNs == nil {
+            pausedStartedNs = assist_monotonic_ns()
+          }
+          let remSec = max(0, Int(pausedLeaseTimeoutMsVal / 1_000))
+          barModel.applyPausedState(true, remainingSeconds: remSec)
+        } else {
+          pausedStartedNs = nil
+          barModel.applyPausedState(false, remainingSeconds: nil)
+        }
+      }
+
       let barPanel = makeNativeControlBarPanel(
         model: barModel,
         onPrimaryAction: {
@@ -3104,21 +3356,200 @@ func runServe(configPath: String) {
           guard verifyNativeControlAttribution(controlKind) else {
             return
           }
+          /* In Guide me mode, locally check empty -> filled milestone before advancing; if still empty,
+             ask "Done with this step?" once and advance cleanly on confirmation! */
+          if !visiblePaused && cfgMode == "guide", let step = activeGuidedStep, step.startedEmpty, !barModel.awaitingStepConfirm {
+            var recheck = AssistControlHighlightTarget()
+            let docCStrings: [UnsafeMutablePointer<CChar>?] = cfgAllowedDocuments.map { strdup($0) }
+            defer { for p in docCStrings { if let p = p { free(p) } } }
+            let constDocs: [UnsafePointer<CChar>?] = docCStrings.map { $0.map { UnsafePointer($0) } }
+            let stillResolved = constDocs.withUnsafeBufferPointer { docsBuf in
+              assist_resolve_control_highlight(
+                cfgTargetPid,
+                step.elementToken.isEmpty ? nil : step.elementToken,
+                step.controlIdentifier.isEmpty ? nil : step.controlIdentifier,
+                step.controlTitle.isEmpty ? nil : step.controlTitle,
+                step.controlRole.isEmpty ? nil : step.controlRole,
+                step.windowIndex,
+                step.expectedWindowTitle.isEmpty ? nil : step.expectedWindowTitle,
+                step.expectedDocument.isEmpty ? nil : step.expectedDocument,
+                docsBuf.baseAddress,
+                constDocs.count,
+                cfgAxTimeoutMs,
+                &recheck
+              )
+            }
+            if stillResolved && recheck.field_is_empty {
+              barModel.awaitingStepConfirm = true
+              barModel.progressText = i18n.text("bar.doneWithStep")
+              return
+            }
+          }
+          barModel.awaitingStepConfirm = false
+          if !visiblePaused && cfgMode == "guide" {
+            highlightController.hide()
+            activeGuidedStep = nil
+          }
           let outcome = controlState.handlePrimaryBarClick(mode: cfgMode, visiblePaused: visiblePaused)
-          barModel.applyPausedState(outcome.pausedAfter)
+          applyBarPauseTransition(outcome.pausedAfter)
           controlState.flushHostEvents(emitJSON)
         },
         onStopAction: {
+          highlightController.hide()
+          activeGuidedStep = nil
           _ = controlState.requestStop(clean: true, emitToHost: true)
           controlState.flushHostEvents(emitJSON)
+        },
+        onDisambiguateWindow: { choice in
+          guard verifyNativeControlAttribution(ASSIST_CONTROL_DISAMBIGUATE) else {
+            return
+          }
+          selectedDisambiguatedWindowId = choice.id
+          barModel.ambiguousWindows = []
+          emitJSON([
+            "event": "window_disambiguated",
+            "windowId": choice.id,
+            "windowIndex": choice.index,
+          ])
         }
       )
+
+      let screenObserver = NotificationCenter.default.addObserver(
+        forName: NSApplication.didChangeScreenParametersNotification,
+        object: nil,
+        queue: .main
+      ) { _ in
+        MainActor.assumeIsolated {
+          highlightController.hide()
+        }
+      }
+
+      /* 15 Hz CGWindowListCopyWindowInfo tracker: immediately hides highlights on occlusion, move/resize,
+         display/scale change, or pause, refreshes observer degradation & paused countdown, and updates
+         desired floating bar target coordinates. */
+      let trackerTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15.0, repeats: true) { _ in
+        MainActor.assumeIsolated {
+          var obsSnap = AssistObserverSnapshot()
+          assist_observer_snapshot(&obsSnap)
+          barModel.observerDegraded = !obsSnap.tap_healthy
+
+          if barModel.isPaused, let startedNs = pausedStartedNs {
+            let elapsedMs = Int64((assist_monotonic_ns() - startedNs) / 1_000_000)
+            let remMs = Int64(pausedLeaseTimeoutMsVal) - elapsedMs
+            if remMs <= 0 {
+              highlightController.hide()
+              _ = controlState.requestStop(clean: true, emitToHost: true)
+              controlState.flushHostEvents(emitJSON)
+              return
+            }
+            barModel.pausedRemainingSeconds = Int((remMs + 999) / 1_000)
+          }
+
+          if barModel.isPaused || obsSnap.stop_flag || obsSnap.ownership_lost_flag {
+            if highlightController.isVisible { highlightController.hide() }
+            return
+          }
+
+          /* Inspect live window geometry for target PID to track occlusion/drift and bar anchor. */
+          guard let cjson = assist_list_windows_json(cfgTargetPid) else { return }
+          let str = String(cString: cjson)
+          assist_free_buffer(cjson)
+          guard let data = str.data(using: .utf8),
+                let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let wins = parsed["windows"] as? [[String: Any]]
+          else { return }
+
+          let preferredWinId = highlightController.isVisible
+            ? highlightController.activeWindowId
+            : (selectedDisambiguatedWindowId ?? 0)
+          var anchorWinBounds: CGRect? = nil
+          var trackedWindowFound = false
+
+          for w in wins {
+            let wid = (w["windowId"] as? NSNumber)?.uint32Value ?? 0
+            guard let b = w["bounds"] as? [String: Any] else { continue }
+            let rectQ = CGRect(
+              x: (b["x"] as? NSNumber)?.doubleValue ?? 0,
+              y: (b["y"] as? NSNumber)?.doubleValue ?? 0,
+              width: (b["width"] as? NSNumber)?.doubleValue ?? 0,
+              height: (b["height"] as? NSNumber)?.doubleValue ?? 0
+            )
+            if anchorWinBounds == nil && rectQ.width > 40 && rectQ.height > 40 {
+              anchorWinBounds = rectQ
+            }
+            if preferredWinId != 0 && wid == preferredWinId {
+              anchorWinBounds = rectQ
+              trackedWindowFound = true
+              if highlightController.isVisible {
+                let prev = highlightController.activeWindowBoundsQuartz
+                let drifted = abs(prev.origin.x - rectQ.origin.x) > 1.0
+                  || abs(prev.origin.y - rectQ.origin.y) > 1.0
+                  || abs(prev.size.width - rectQ.size.width) > 1.0
+                  || abs(prev.size.height - rectQ.size.height) > 1.0
+                if drifted {
+                  highlightController.hide()
+                } else {
+                  /* Check foreign windows above tracked window for occlusion. */
+                  let selfPid = getpid()
+                  if let above = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow, .excludeDesktopElements], CGWindowID(wid)) as? [[String: Any]] {
+                    for info in above {
+                      let ownerPid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+                      if ownerPid == selfPid { continue }
+                      let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+                      if alpha <= 0.0 { continue }
+                      if let bd = info[kCGWindowBounds as String] as? NSDictionary {
+                        var aboveRect = CGRect.zero
+                        if CGRectMakeWithDictionaryRepresentation(bd as CFDictionary, &aboveRect), aboveRect.intersects(rectQ) {
+                          highlightController.hide()
+                          break
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if highlightController.isVisible && !trackedWindowFound {
+            highlightController.hide()
+          }
+
+          if let anchorQ = anchorWinBounds, let screen = NSScreen.screens.first {
+            let anchorAppKit = DrawGeometry.quartzToAppKitRect(anchorQ, primaryScreenHeight: screen.frame.height)
+            let hostScreen = NSScreen.screens.first(where: { $0.frame.intersects(anchorAppKit) }) ?? screen
+            desiredBarOrigin = DrawGeometry.preferredControlBarOrigin(
+              windowAppKitRect: anchorAppKit,
+              barSize: barPanel.frame.size,
+              visibleFrame: hostScreen.visibleFrame
+            )
+          }
+        }
+      }
+
+      /* 60 fps spring-damped clamping keeping NativeControlBarPanel smoothly inside visibleFrame. */
+      let dampTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { _ in
+        MainActor.assumeIsolated {
+          guard let target = desiredBarOrigin else { return }
+          let cur = barPanel.frame.origin
+          if hypot(target.x - cur.x, target.y - cur.y) < 0.5 { return }
+          let visibleFrame = barPanel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+          let next = DrawGeometry.clampAndDamp(
+            current: cur,
+            target: target,
+            barSize: barPanel.frame.size,
+            visibleFrame: visibleFrame
+          )
+          barPanel.setFrameOrigin(next)
+        }
+      }
+
       barPanel.orderFront(nil)
       let runIpcLoop = makeIpcLoop(
         { paused in
           DispatchQueue.main.async {
             MainActor.assumeIsolated {
-              barModel.applyPausedState(paused)
+              applyBarPauseTransition(paused)
             }
           }
         },
@@ -3126,6 +3557,7 @@ func runServe(configPath: String) {
           DispatchQueue.main.async {
             MainActor.assumeIsolated {
               if !barModel.isPaused {
+                barModel.awaitingStepConfirm = false
                 barModel.progressText = statusText
               }
             }
@@ -3137,12 +3569,43 @@ func runServe(configPath: String) {
               barModel.markWorkerReady()
             }
           }
+        },
+        { req in
+          DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+              if let r = req, !barModel.isPaused {
+                activeGuidedStep = r
+                highlightController.showControlHighlight(
+                  cgWindowId: r.cgWindowId,
+                  displayId: r.displayId,
+                  windowBoundsQuartz: r.windowBoundsQuartz,
+                  targetRectQuartz: r.targetRectQuartz,
+                  placementQuartz: r.placementQuartz,
+                  labelText: r.labelText
+                )
+              } else {
+                activeGuidedStep = nil
+                highlightController.hide()
+              }
+            }
+          }
+        },
+        { isAmbiguous in
+          DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+              refreshAmbiguousWindowChoices(isAmbiguous)
+            }
+          }
         }
       )
       DispatchQueue.global(qos: .userInitiated).async {
         runIpcLoop()
         DispatchQueue.main.async {
           MainActor.assumeIsolated {
+            trackerTimer.invalidate()
+            dampTimer.invalidate()
+            NotificationCenter.default.removeObserver(screenObserver)
+            highlightController.hide()
             barPanel.orderOut(nil)
             app.stop(nil)
             let wake = NSEvent.otherEvent(
@@ -3163,7 +3626,7 @@ func runServe(configPath: String) {
       app.run()
     }
   } else {
-    let runIpcLoop = makeIpcLoop({ _ in }, { _ in }, { })
+    let runIpcLoop = makeIpcLoop({ _ in }, { _ in }, { }, { _ in }, { _ in })
     runIpcLoop()
   }
 
@@ -3278,6 +3741,22 @@ if argv.contains("--verify-seal") {
   }
   emitJSON(res)
   exit((res["ok"] as? Bool) == true ? 0 : 1)
+}
+
+if argv.contains("--highlight-window") {
+  var pid: Int32 = -1
+  var windowId: UInt32 = 0
+  var durationMs: Int32 = 900
+  if let idx = argv.firstIndex(of: "--pid"), idx + 1 < argv.count {
+    pid = Int32(argv[idx + 1]) ?? -1
+  }
+  if let idx = argv.firstIndex(of: "--window-id"), idx + 1 < argv.count {
+    windowId = UInt32(argv[idx + 1]) ?? 0
+  }
+  if let idx = argv.firstIndex(of: "--duration-ms"), idx + 1 < argv.count {
+    durationMs = Int32(argv[idx + 1]) ?? 900
+  }
+  runHighlightWindow(pid: pid, windowId: windowId, durationMs: durationMs)
 }
 
 if argv.contains("--self-test-capture-mask") {

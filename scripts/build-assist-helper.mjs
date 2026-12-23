@@ -135,6 +135,49 @@ export function createReadinessManifestMetadata(fixtureSigningTeam = 'adhoc') {
 }
 
 /**
+ * Build immutable pre-release pilot sealed manifest metadata enabling Guide me and
+ * background Do it for me strictly on qualified local disposable targets (`dev.octopus.assist.two-window-fixture`
+ * plus plain-text TextEdit draft `AXTextArea` with explicit `controlIdentifier`) over canonical HTTPS DeepSeek.
+ * Never used by default production builds (which omit `sealedPolicy` and stay default-off).
+ * @param {string} [fixtureSigningTeam]
+ */
+export function createPilotManifestMetadata(fixtureSigningTeam = 'adhoc') {
+  const team = String(fixtureSigningTeam ?? '').trim()
+  if (team.length === 0) {
+    throw new Error('fixtureSigningTeam must be a non-empty string')
+  }
+  return {
+    sealedPolicy: {
+      guideEnabled: true,
+      editEnabled: true,
+      imageAssistEnabled: false,
+      editAllowlist: [
+        'fixture-dept-field',
+        'fixture-contact-field',
+        'fixture-notes-field',
+      ].map(controlIdentifier => ({
+        bundleId: 'dev.octopus.assist.two-window-fixture',
+        signingTeam: team,
+        minVersion: '1.0',
+        maxVersion: '1.0',
+        controlRole: 'AXTextField',
+        controlIdentifier,
+      })),
+      approvedRoutes: [
+        {
+          providerId: 'deepseek-official',
+          modelId: 'deepseek-flash',
+          endpointUrl: 'https://api.deepseek.com/anthropic/v1/messages',
+          adapterId: 'llm-deepseek',
+          credentialRef: 'DEEPSEEK_API_KEY',
+          allowLoopbackHttp: false,
+        },
+      ],
+    },
+  }
+}
+
+/**
  * Compile `octopus-assist-helper` and `octopus-assist-diagnostic-fixture` into `outDir`,
  * stage sealed `locales/{en,zh}.json` and `manifest.json` into `resourcesOutDir` (defaults to `outDir`).
  * Separating Mach-O binaries (`Contents/Helpers/`) from non-code JSON (`Contents/Resources/resources/assist/`)
@@ -142,11 +185,14 @@ export function createReadinessManifestMetadata(fixtureSigningTeam = 'adhoc') {
  * @param {string} outDir
  * @param {Array<{ relPath: string; absPath: string }>} [extraManifestFiles]
  * @param {string} [resourcesOutDir]
- * @param {{ allowTestHarness?: boolean; readinessDiagnosticSealedPolicy?: boolean; fixtureSigningTeam?: string }} [options]
+ * @param {{ allowTestHarness?: boolean; readinessDiagnosticSealedPolicy?: boolean; pilotSealedPolicy?: boolean; fixtureSigningTeam?: string }} [options]
  */
 export function buildAssistHelper(outDir, extraManifestFiles = [], resourcesOutDir = outDir, options = {}) {
-  if (options.allowTestHarness === true && options.readinessDiagnosticSealedPolicy === true) {
-    throw new Error('Cannot combine --readiness-diagnostic-sealed-policy with --allow-test-harness')
+  if (options.allowTestHarness === true && (options.readinessDiagnosticSealedPolicy === true || options.pilotSealedPolicy === true)) {
+    throw new Error('Cannot combine sealed policy flags with --allow-test-harness')
+  }
+  if (options.readinessDiagnosticSealedPolicy === true && options.pilotSealedPolicy === true) {
+    throw new Error('Cannot combine --readiness-diagnostic-sealed-policy with --pilot-sealed-policy')
   }
   if (process.platform !== 'darwin' || process.arch !== 'arm64') {
     throw new Error(`Octopus desktop assistance native helper targets darwin-arm64 (got ${process.platform}-${process.arch})`)
@@ -306,7 +352,13 @@ export function buildAssistHelper(outDir, extraManifestFiles = [], resourcesOutD
         ...createReadinessManifestMetadata(options.fixtureSigningTeam ?? 'adhoc'),
         files: manifestFiles,
       }
-      : { schemaVersion: 1, files: manifestFiles }
+      : options.pilotSealedPolicy === true
+        ? {
+          schemaVersion: 1,
+          ...createPilotManifestMetadata(options.fixtureSigningTeam ?? 'adhoc'),
+          files: manifestFiles,
+        }
+        : { schemaVersion: 1, files: manifestFiles }
     writeFileSync(
       manifestPath,
       `${JSON.stringify(manifestPayload, null, 2)}\n`,
@@ -320,6 +372,7 @@ export function buildAssistHelper(outDir, extraManifestFiles = [], resourcesOutD
       i18nKeyCount: i18nCheck.keyCount,
       allowTestHarness: options.allowTestHarness === true,
       readinessDiagnosticSealedPolicy: options.readinessDiagnosticSealedPolicy === true,
+      pilotSealedPolicy: options.pilotSealedPolicy === true,
       ...(fixtureAppPath === undefined ? {} : { fixtureAppPath }),
       unsignedHelperSha256: sha256File(helperOut),
       unsignedDiagnosticSha256: sha256File(diagOut),
@@ -335,6 +388,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   let resourcesOutDir = ''
   let allowTestHarness = false
   let readinessDiagnosticSealedPolicy = false
+  let pilotSealedPolicy = false
   let fixtureSigningTeam = 'adhoc'
   const extra = []
   for (let i = 0; i < argv.length; i += 1) {
@@ -346,6 +400,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       allowTestHarness = true
     } else if (argv[i] === '--readiness-diagnostic-sealed-policy') {
       readinessDiagnosticSealedPolicy = true
+    } else if (argv[i] === '--pilot-sealed-policy') {
+      pilotSealedPolicy = true
     } else if (argv[i] === '--fixture-signing-team') {
       fixtureSigningTeam = String(argv[++i] ?? '').trim()
       if (!fixtureSigningTeam) throw new Error('--fixture-signing-team requires a non-empty value')
@@ -363,12 +419,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     }
   }
   if (!outDir) {
-    process.stderr.write('Usage: node scripts/build-assist-helper.mjs --out <binDir> [--resources-out <resDir>] [--include-js rel:abs] [--allow-test-harness] [--readiness-diagnostic-sealed-policy] [--fixture-signing-team <team>]\n')
+    process.stderr.write('Usage: node scripts/build-assist-helper.mjs --out <binDir> [--resources-out <resDir>] [--include-js rel:abs] [--allow-test-harness] [--readiness-diagnostic-sealed-policy|--pilot-sealed-policy] [--fixture-signing-team <team>]\n')
     process.exit(1)
   }
   const summary = buildAssistHelper(outDir, extra, resourcesOutDir || outDir, {
     allowTestHarness,
     readinessDiagnosticSealedPolicy,
+    pilotSealedPolicy,
     fixtureSigningTeam,
   })
   process.stdout.write(`build-assist-helper OK: ${JSON.stringify(summary)}\n`)
