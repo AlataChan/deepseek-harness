@@ -198,6 +198,9 @@ function makeFakeEdge(
       }
       if (cmd === '/bin/ps') {
         if (args.includes('comm=')) {
+          if (args[0] !== '-ww') {
+            return { status: 1, stdout: '', stderr: 'expected -ww for untruncated BSD ps comm= output' }
+          }
           return { status: 0, stdout: `${options.fixtureExePath ?? ''}\n`, stderr: '' }
         }
         return { status: 0, stdout: 'Mon Dec 22 12:00:00 2026\n', stderr: '' }
@@ -1483,6 +1486,7 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
     const f1 = join(tmpEdgeDir, 'a.txt')
     writeFileSync(f1, 'ok')
     expect(defaultEdge.existsSync(f1)).toBe(true)
+    expect(defaultEdge.realpathSync?.(f1)).toBeTruthy()
     expect(defaultEdge.readFileUtf8(f1)).toBe('ok')
     expect(Buffer.from(defaultEdge.readFileBytes(f1)).toString('utf8')).toBe('ok')
     expect(defaultEdge.readdirSync(tmpEdgeDir)).toContain('a.txt')

@@ -19,7 +19,7 @@
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, realpathSync, statSync } from 'node:fs'
 import { mkdir, open, readdir, readFile, unlink } from 'node:fs/promises'
 import { connect, createServer, type Socket } from 'node:net'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -454,6 +454,36 @@ function normalizeLsofDevice(raw: string): string | undefined {
   return undefined
 }
 
+/**
+ * Canonicalize a filesystem path for cross-probe equality checks on macOS by resolving the
+ * deepest existing prefix through `realpathSync` so symlink aliases such as `/var` and
+ * `/private/var` compare equal even when trailing child segments do not exist on disk.
+ * @param inputPath - lexical or OS-probed filesystem path.
+ * @param realpathFn - injectable `realpathSync` function for deterministic testing.
+ * @returns canonicalized absolute path string.
+ */
+export function canonicalizeComparableDarwinPath(
+  inputPath: string,
+  realpathFn: (path: string) => string = realpathSync,
+): string {
+  let current = resolve(inputPath)
+  const trailing: string[] = []
+  for (;;) {
+    try {
+      const resolvedBase = realpathFn(current)
+      return trailing.length === 0 ? resolvedBase : join(resolvedBase, ...trailing.reverse())
+    } catch (_missingOrInaccessible: unknown) {
+      /* Walk upward until an existing directory prefix resolves, or fall back at filesystem root. */
+      const parent = dirname(current)
+      if (parent === current) {
+        return resolve(inputPath)
+      }
+      trailing.push(basename(current))
+      current = parent
+    }
+  }
+}
+
 function inspectProcessDarwin(
   pid: number,
   options?: {
@@ -468,7 +498,7 @@ function inspectProcessDarwin(
   const fallbackMs = options?.lsofTimeoutMs ?? DEFAULT_SUBPROCESS_TIMEOUT_MS
   const psTimeout = computeBoundedTimeoutMs(options?.deadlineMs, fallbackMs)
   if (psTimeout === undefined) return undefined
-  const ps = spawnSync('/bin/ps', ['-o', 'pid=,pgid=,lstart=,comm=', '-p', String(pid)], {
+  const ps = spawnSync('/bin/ps', ['-ww', '-o', 'pid=,pgid=,lstart=,comm=', '-p', String(pid)], {
     encoding: 'utf8',
     timeout: psTimeout,
   })
@@ -487,7 +517,7 @@ function inspectProcessDarwin(
   }
   const csTimeout = computeBoundedTimeoutMs(options?.deadlineMs, fallbackMs)
   if (csTimeout === undefined) return undefined
-  const cs = spawnSync('/usr/bin/codesign', ['--verify', '--strict', executablePath], {
+  const cs = spawnSync('/usr/bin/codesign', ['--verify', '--strict', '--ignore-resources', executablePath], {
     encoding: 'utf8',
     timeout: csTimeout,
   })
@@ -716,28 +746,33 @@ function lsofStderrHasFatalError(stderr: string): boolean {
 }
 
 function isVerifiedAssistBinaryDarwin(executablePath: string, sealedAppRoot?: string, timeoutMs = 1_000): boolean {
-  const normalized = resolve(executablePath)
+  const resolvedExe = resolve(executablePath)
+  const comparable = canonicalizeComparableDarwinPath(executablePath)
   const expectedHelper = sealedAppRoot === undefined
     ? undefined
-    : resolve(join(sealedAppRoot, 'Contents/Helpers/octopus-assist-helper'))
+    : canonicalizeComparableDarwinPath(join(sealedAppRoot, 'Contents/Helpers/octopus-assist-helper'))
   const expectedNode = sealedAppRoot === undefined
     ? undefined
-    : resolve(join(sealedAppRoot, 'Contents/Resources/resources/node'))
+    : canonicalizeComparableDarwinPath(join(sealedAppRoot, 'Contents/Resources/resources/node'))
 
   const matchesHelper = expectedHelper !== undefined
-    ? normalized === expectedHelper
-    : normalized.endsWith('/Contents/Helpers/octopus-assist-helper')
+    ? comparable === expectedHelper
+    : comparable.endsWith('/Contents/Helpers/octopus-assist-helper')
   const matchesNode = expectedNode !== undefined
-    ? normalized === expectedNode
-    : normalized.endsWith('/Contents/Resources/resources/node')
+    ? comparable === expectedNode
+    : comparable.endsWith('/Contents/Resources/resources/node')
 
   if (!matchesHelper && !matchesNode) return false
 
   const bounded = Math.max(50, timeoutMs)
-  const cs = spawnSync('/usr/bin/codesign', ['--verify', '--strict', normalized], { encoding: 'utf8', timeout: bounded })
+  const cs = spawnSync(
+    '/usr/bin/codesign',
+    ['--verify', '--strict', '--ignore-resources', resolvedExe],
+    { encoding: 'utf8', timeout: bounded },
+  )
   if (cs.error !== undefined || cs.status !== 0) return false
   if (matchesHelper) {
-    const disp = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', normalized], { encoding: 'utf8', timeout: bounded })
+    const disp = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', resolvedExe], { encoding: 'utf8', timeout: bounded })
     return disp.error === undefined && disp.status === 0 && /^Identifier=com\.octopus\.dsh\.assist-helper$/m.test(disp.stderr)
   }
   return true
@@ -1022,7 +1057,7 @@ export function findVerifiedDarwinTauriAncestor(
   for (let depth = 0; depth < 8 && pid > 1; depth += 1) {
     const info = inspectProcessDarwin(pid, { deadlineMs })
     if (info === undefined) return undefined
-    if (resolve(info.executablePath) === resolve(paths.tauriExecutablePath)) {
+    if (canonicalizeComparableDarwinPath(info.executablePath) === canonicalizeComparableDarwinPath(paths.tauriExecutablePath)) {
       if (!info.codeSignValid) return undefined
       if (signingMode === 'public-developer-id') {
         const teamId = expectedTeamId?.trim() ?? ''

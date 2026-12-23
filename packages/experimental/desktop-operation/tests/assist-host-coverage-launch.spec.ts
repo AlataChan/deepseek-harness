@@ -226,7 +226,7 @@ vi.mock('node:child_process', async (importOriginal) => {
           signal: null,
         }
       }
-      if (command === '/bin/ps' && argList[0] === '-o' && argList[1] === 'pid=,pgid=,lstart=,comm=') {
+      if (command === '/bin/ps' && argList[0] === '-ww' && argList[1] === '-o' && argList[2] === 'pid=,pgid=,lstart=,comm=') {
         // Controlled in-memory empty ancestor response when testing default createDarwinAxCarrierLivenessChannel fallback
         return {
           pid: 0,

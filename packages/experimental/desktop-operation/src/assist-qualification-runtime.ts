@@ -14,16 +14,16 @@
 
 import { spawn, spawnSync, type SpawnOptions, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 import type { Context } from '@deepseek-ai/cordis'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { ASSIST_READINESS_DIAGNOSTIC_PROFILE, loadSealedDiagnosticProfile } from './assist-config.ts'
-import { deriveSealedAppBundlePaths, type SealedAssistBundlePaths } from './assist-host.ts'
+import { canonicalizeComparableDarwinPath, deriveSealedAppBundlePaths, type SealedAssistBundlePaths } from './assist-host.ts'
 import {
   createPinnedReadinessHostService,
   createQualificationSessionAccumulator,
@@ -85,6 +85,7 @@ export interface QualificationOsEdge {
   readonly nowMonotonicNs: () => bigint | number
   readonly tmpdir: () => string
   readonly existsSync: (path: string) => boolean
+  readonly realpathSync?: (path: string) => string
   readonly readFileUtf8: (path: string) => string
   readonly readFileBytes: (path: string) => Uint8Array
   readonly readdirSync: (path: string) => readonly string[]
@@ -114,6 +115,7 @@ export function createDefaultQualificationOsEdge(): QualificationOsEdge {
     nowMonotonicNs: () => process.hrtime.bigint(),
     tmpdir: () => tmpdir(),
     existsSync: path => existsSync(path),
+    realpathSync: path => realpathSync(path),
     readFileUtf8: path => readFileSync(path, 'utf8'),
     readFileBytes: path => readFileSync(path),
     readdirSync: path => readdirSync(path),
@@ -751,7 +753,7 @@ export function createDarwinQualificationRuntimeOps(
             encoding: 'utf8',
             timeout: 3_000,
           })
-          const psComm = os.spawnSync('/bin/ps', ['-o', 'comm=', '-p', String(ownedPid)], {
+          const psComm = os.spawnSync('/bin/ps', ['-ww', '-o', 'comm=', '-p', String(ownedPid)], {
             encoding: 'utf8',
             timeout: 3_000,
           })
@@ -783,7 +785,8 @@ export function createDarwinQualificationRuntimeOps(
           const livePs = queryLiveStartAndExe()
           const recheck = verifySealedFixtureApp(sealed, os)
           const liveExeMatches = livePs.executablePath.length > 0
-            && resolve(livePs.executablePath) === resolve(artifact.exePath)
+            && canonicalizeComparableDarwinPath(livePs.executablePath, os.realpathSync)
+              === canonicalizeComparableDarwinPath(artifact.exePath, os.realpathSync)
           const state = readLiveState()
           const documents = state !== undefined && state.pid === ownedPid ? state.documents : []
           return {

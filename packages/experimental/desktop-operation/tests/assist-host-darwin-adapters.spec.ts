@@ -16,12 +16,14 @@
  * zero real `ps`, `lsof`, `stat`, `codesign`, AX, helper, or OS signals ever execute.
  */
 import type { ChildProcess, SpawnOptions, SpawnSyncOptions, SpawnSyncReturns } from 'node:child_process'
+import { realpathSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import {
+  canonicalizeComparableDarwinPath,
   createDarwinAxCarrierLivenessChannel,
   createDarwinTeardownPlatformOps,
   deriveSealedAppBundlePaths,
@@ -1181,8 +1183,8 @@ describe('Darwin Tauri carrier ancestry and AX liveness channel', () => {
     ])
     let ppidReplyOverride: FakeSyncReply | undefined
     osMock.syncHandler = (cmd, args) => {
-      if (cmd === '/bin/ps' && args[1] === 'pid=,pgid=,lstart=,comm=') {
-        const pid = Number(args[3])
+      if (cmd === '/bin/ps' && args[0] === '-ww' && args[1] === '-o' && args[2] === 'pid=,pgid=,lstart=,comm=') {
+        const pid = Number(args[4])
         const row = table.get(pid)
         if (row === undefined) return { status: 1, stdout: '', stderr: '' }
         return okSync(`${String(pid)} ${String(pid)} ${SAMPLE_START} ${row.exe}\n`)
@@ -1194,7 +1196,8 @@ describe('Darwin Tauri carrier ancestry and AX liveness channel', () => {
         return okSync(row === undefined ? '' : `${String(row.ppid)}\n`)
       }
       if (cmd === '/usr/bin/codesign' && args[0] === '--verify') {
-        const exe = args[2]
+        expect(args).toContain('--ignore-resources')
+        const exe = args.at(-1)
         const found = [...table.values()].find(r => r.exe === exe)
         return { status: found?.csOk ? 0 : 1, stdout: '', stderr: '' }
       }
@@ -1214,6 +1217,38 @@ describe('Darwin Tauri carrier ancestry and AX liveness channel', () => {
     const adhoc = findVerifiedDarwinTauriAncestor(sealed, 'internal-adhoc')
     expect(adhoc?.pid).toBe(SYNTH_TAURI_PID)
     expect(verifyDarwinCarrierAncestry(sealed, 'internal-adhoc')).toBe(true)
+
+    /* 2b. BSD ps -ww preserves >80-column paths and canonicalizeComparableDarwinPath reconciles /var vs /private/var symlinks. */
+    expect(canonicalizeComparableDarwinPath(dir)).toBe(realpathSync(dir))
+    expect(
+      canonicalizeComparableDarwinPath('/var/folders/example/octopus_DSH.app/Contents/MacOS/dsh-desktop', (p) => {
+        if (p === '/var/folders') return '/private/var/folders'
+        throw new Error('ENOENT')
+      }),
+    ).toBe('/private/var/folders/example/octopus_DSH.app/Contents/MacOS/dsh-desktop')
+    expect(
+      canonicalizeComparableDarwinPath('/var/unresolvable/path', () => {
+        throw new Error('EACCES')
+      }),
+    ).toBe('/var/unresolvable/path')
+    if (sealed.tauriExecutablePath.startsWith('/var/')) {
+      const privateExe = `/private${sealed.tauriExecutablePath}`
+      table.set(SYNTH_TAURI_PID, {
+        ppid: 1,
+        exe: privateExe,
+        csOk: true,
+        displayStderr: validPublicStderr,
+        displayStatus: 0,
+      })
+      expect(verifyDarwinCarrierAncestry(sealed, 'internal-adhoc')).toBe(true)
+      table.set(SYNTH_TAURI_PID, {
+        ppid: 1,
+        exe: sealed.tauriExecutablePath,
+        csOk: true,
+        displayStderr: validPublicStderr,
+        displayStatus: 0,
+      })
+    }
 
     osMock.syncCalls.length = 0
     expect(verifyDarwinCarrierAncestry(sealed, 'public-developer-id', 'TEAM999999')).toBe(true)
@@ -1343,7 +1378,7 @@ describe('Darwin Tauri carrier ancestry and AX liveness channel', () => {
       osMock.syncCalls.length = 0
       osMock.syncHandler = (cmd, args, opts) => {
         const res = baseHandler(cmd, args, opts)
-        if (cmd === '/bin/ps' && args[1] === 'pid=,pgid=,lstart=,comm=') fakeNow += 2_500
+        if (cmd === '/bin/ps' && args[0] === '-ww' && args[2] === 'pid=,pgid=,lstart=,comm=') fakeNow += 2_500
         return res
       }
       expect(findVerifiedDarwinTauriAncestor(sealed, 'internal-adhoc')).toBeUndefined()
@@ -1452,10 +1487,11 @@ describe('Darwin Tauri carrier ancestry and AX liveness channel', () => {
       try {
         osMock.syncHandler = (cmd, args, opts) => {
           const slow = sc === 'budget'
-          const pid = Number(args[3])
+          const pidIdx = args.indexOf('-p')
+          const pid = pidIdx >= 0 ? Number(args[pidIdx + 1]) : Number.NaN
           const first = pid === SYNTH_PARENT_PID
           const timeout = Number(opts?.timeout)
-          const verb = cmd === '/bin/ps' ? (args[1] === 'ppid=' ? 'parent' : 'identity') : (args[0] ?? '')
+          const verb = cmd === '/bin/ps' ? (args.includes('ppid=') ? 'parent' : 'identity') : (args[0] ?? '')
           calls.push([verb, elapsed, timeout])
           if (verb === 'parent') {
             elapsed += slow ? 320 : 0
@@ -1499,7 +1535,7 @@ describe('Darwin Tauri carrier ancestry and AX liveness channel', () => {
     let initialProbeReply: FakeSyncReply = okSync(JSON.stringify({ ok: true, pid: SYNTH_TAURI_PID }) + '\n')
 
     osMock.syncHandler = (cmd, args) => {
-      if (cmd === '/bin/ps' && args[1] === 'pid=,pgid=,lstart=,comm=') {
+      if (cmd === '/bin/ps' && args[0] === '-ww' && args[1] === '-o' && args[2] === 'pid=,pgid=,lstart=,comm=') {
         if (ancestorStart === undefined) return { status: 1, stdout: '', stderr: '' }
         return okSync(`${String(SYNTH_TAURI_PID)} ${String(SYNTH_TAURI_PID)} ${ancestorStart} ${sealed.tauriExecutablePath}\n`)
       }
