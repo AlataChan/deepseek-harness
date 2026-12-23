@@ -951,7 +951,7 @@ export interface Config {
 
 - `inject`: `storageDomain` · `storage`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/experimental/assistant-registry/src/index.ts:322`](../packages/experimental/assistant-registry/src/index.ts)
+- `source`: [`packages/experimental/assistant-registry/src/index.ts:371`](../packages/experimental/assistant-registry/src/index.ts)
 
 ```ts config-catalog
 /** Deployment configuration for assistant registry. */
@@ -992,6 +992,15 @@ export interface Config {
   readonly predictionContextMaxBytes?: number
   /** Visible reply characters before an early suggestion can start (defaults to 30). */
   readonly predictionEarlyMinChars?: number
+  /** Suspend scheduled employee dispatches cleanly without deleting schedules or pending work (defaults to false). */
+  readonly suspendScheduleDispatch?: Volatile<boolean> | boolean
+  /** Explicit local desktop IM channel-to-employee bindings when a local bridge routes to a specific employee. */
+  readonly localImProfileBindings?: {
+    /** Assistant profile ID routed for the local single-user Feishu bridge. */
+    readonly feishu?: string | undefined
+    /** Assistant profile ID routed for the local single-user DingTalk bridge. */
+    readonly dingtalk?: string | undefined
+  }
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-assistant-registry -->

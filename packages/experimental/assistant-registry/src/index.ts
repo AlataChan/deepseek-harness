@@ -95,6 +95,14 @@ import {
   type ComposerPredictionRequest,
   type ComposerPredictionResult,
   type ComposerPredictionContext,
+  type EmployeeScheduleBinding,
+  type EmployeeScheduleOccurrenceClaim,
+  type EmployeeScheduleOccurrenceState,
+  type PreviewEmployeeScheduleRequest,
+  type EmployeeSchedulePreview,
+  type CreateEmployeeScheduleRequest,
+  type EmployeeScheduleItemView,
+  type EmployeeWorkbenchSnapshot,
 } from './types.ts'
 import { readPersistedSession } from './persisted.ts'
 import {
@@ -135,6 +143,8 @@ import {
   teamDefinitionSchema,
   teamSeatSchema,
   capabilityPolicySchema,
+  employeeScheduleBindingSchema,
+  employeeScheduleOccurrenceClaimSchema,
 } from './schema.ts'
 import {
   CatalogAlreadyOwnedError,
@@ -198,6 +208,17 @@ import {
   type EnqueueSlotInputParams,
   type CancelSlotResult,
 } from './dispatch-ownership.ts'
+import {
+  EmployeeWorkbenchCoordinator,
+  resolveEmployeeScheduleTiming,
+  scheduleOccurrenceKey,
+  type EmployeeScheduleDispatchContext,
+  type EmployeeScheduleDispatchResult,
+  type EmployeeWorkbenchHost,
+  type ScheduleDispatchCrashHook,
+  type StructuralScheduleEntry,
+  type StructuralScheduleService,
+} from './workbench.ts'
 
 export type * from './types.ts'
 export type { TeamView as AgentTeamView } from '@deepseek-ai/dsh-experimental-agent-team'
@@ -215,6 +236,7 @@ export {
   MEMORY_TEXT_MAX_LENGTH,
   MEMORY_SNAPSHOT_MAX_ENTRIES,
   MEMORY_SNAPSHOT_MAX_BYTES,
+  EMPLOYEE_SCHEDULE_DISPATCHER_ID,
 } from './types.ts'
 export { installRouteOverride, modelSwitchNotice, routeLabel, sameRoute }
 export { installRoleInjection, formatAssistantRoleText, ASSISTANT_ROLE_SECTION_ORDER }
@@ -239,6 +261,8 @@ export {
   teamDefinitionSchema,
   teamSeatSchema,
   capabilityPolicySchema,
+  employeeScheduleBindingSchema,
+  employeeScheduleOccurrenceClaimSchema,
 }
 export {
   CatalogAlreadyOwnedError,
@@ -301,6 +325,17 @@ export {
   type AcquireOwnershipParams,
   type EnqueueSlotInputParams,
   type CancelSlotResult,
+}
+export {
+  EmployeeWorkbenchCoordinator,
+  resolveEmployeeScheduleTiming,
+  scheduleOccurrenceKey,
+  type EmployeeScheduleDispatchContext,
+  type EmployeeScheduleDispatchResult,
+  type EmployeeWorkbenchHost,
+  type ScheduleDispatchCrashHook,
+  type StructuralScheduleEntry,
+  type StructuralScheduleService,
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -370,6 +405,15 @@ export interface Config {
   readonly predictionContextMaxBytes?: number
   /** Visible reply characters before an early suggestion can start (defaults to 30). */
   readonly predictionEarlyMinChars?: number
+  /** Suspend scheduled employee dispatches cleanly without deleting schedules or pending work (defaults to false). */
+  readonly suspendScheduleDispatch?: Volatile<boolean> | boolean
+  /** Explicit local desktop IM channel-to-employee bindings when a local bridge routes to a specific employee. */
+  readonly localImProfileBindings?: {
+    /** Assistant profile ID routed for the local single-user Feishu bridge. */
+    readonly feishu?: string | undefined
+    /** Assistant profile ID routed for the local single-user DingTalk bridge. */
+    readonly dingtalk?: string | undefined
+  }
 }
 
 /**
@@ -398,6 +442,11 @@ export class AssistantService extends TypertRemoteService {
     reviewTimeoutMs: z.natural().default(3000),
     predictionContextMaxBytes: z.natural().default(8192),
     predictionEarlyMinChars: z.natural().min(1).default(30),
+    suspendScheduleDispatch: z.boolean().default(false).volatile(),
+    localImProfileBindings: z.object({
+      feishu: z.string(),
+      dingtalk: z.string(),
+    }).required(false),
   })
 
   /**
@@ -410,6 +459,49 @@ export class AssistantService extends TypertRemoteService {
       return val.get()
     }
     return val === true
+  }
+
+  /**
+   * Whether scheduled employee dispatches are currently suspended via runtime toggle or config.
+   * @returns true when scheduled employee dispatches are suspended.
+   */
+  isScheduleDispatchSuspended(): boolean {
+    if (this.scheduleDispatchSuspendedOverride !== undefined) {
+      return this.scheduleDispatchSuspendedOverride
+    }
+    const val = this.config.suspendScheduleDispatch
+    if (val && typeof val === 'object' && 'get' in val && typeof (val as { get: () => unknown }).get === 'function') {
+      return val.get()
+    }
+    return val === true
+  }
+
+  /**
+   * Toggle scheduled employee dispatch suspension without deleting schedules or pending confirmations.
+   * @param suspended - true to suppress scheduled dispatches; false to resume normal dispatch.
+   * @returns resolved promise after toggling suspension state.
+   */
+  @Remote('setScheduleDispatchSuspended')
+  setScheduleDispatchSuspended(suspended: boolean): Promise<void> {
+    this.scheduleDispatchSuspendedOverride = suspended
+    return Promise.resolve()
+  }
+
+  /**
+   * Resolve configured explicit local IM profile bindings.
+   * @returns explicit Feishu/DingTalk profile bindings when configured.
+   */
+  getLocalImProfileBindings(): Partial<Record<'feishu' | 'dingtalk', AssistantProfileId>> {
+    const bindings = this.config.localImProfileBindings
+    if (!bindings) return {}
+    const out: Partial<Record<'feishu' | 'dingtalk', AssistantProfileId>> = {}
+    if (typeof bindings.feishu === 'string' && bindings.feishu.trim()) {
+      out.feishu = AssistantProfileId(bindings.feishu.trim())
+    }
+    if (typeof bindings.dingtalk === 'string' && bindings.dingtalk.trim()) {
+      out.dingtalk = AssistantProfileId(bindings.dingtalk.trim())
+    }
+    return out
   }
 
   private get agents(): AgentRegistry | undefined {
@@ -460,6 +552,11 @@ export class AssistantService extends TypertRemoteService {
   private readonly publishingInheritedSelection = new Set<string>()
 
   private readonly memories = new Map<MemoryEntryId, MemoryEntry>()
+  private readonly scheduleBindings = new Map<string, EmployeeScheduleBinding>()
+  private readonly scheduleOccurrences = new Map<string, EmployeeScheduleOccurrenceClaim>()
+  private scheduleDispatchSuspendedOverride?: boolean | undefined
+  /** Optional hook overriding workspace authorization for scheduled employee runs (used in tests). */
+  public isWorkspacePathAuthorized?: ((workspacePath: string, profileId: AssistantProfileId) => boolean) | undefined
 
   private readonly capturedRoutes = new Map<string, CapturedRoute>()
   private readonly stepMessages = new Map<string, readonly UserMessage[]>()
@@ -485,6 +582,9 @@ export class AssistantService extends TypertRemoteService {
 
   /** Manager providing bounded memory review and contextual composer predictions. */
   public readonly reviewPredictions: ReviewPredictionManager
+
+  /** Coordinator providing cold-safe employee workbench, durable schedule dispatch, and access views. */
+  public readonly workbench: EmployeeWorkbenchCoordinator
 
   /** Active persistent catalog instance if opened or attached. */
   public catalog?: AssistantCatalog | undefined
@@ -570,6 +670,28 @@ export class AssistantService extends TypertRemoteService {
         predictionContextMaxBytes: config.predictionContextMaxBytes,
       },
     )
+    this.workbench = new EmployeeWorkbenchCoordinator({
+      ctx,
+      ensureCatalogReady: async () => { await this.ensureCatalogOpen() },
+      getProfileSync: id => this.getProfileSync(id),
+      listConversations: (profileId, includeArchived) => this.listConversations(profileId, includeArchived),
+      getConversationBySessionSync: sessionId => this.getConversationBySessionSync(sessionId),
+      getTeamIdBySessionSync: sessionId => this.getTeamIdBySessionSync(sessionId),
+      getSeatBySessionSync: sessionId => this.getSeatBySessionSync(sessionId),
+      createConversation: (profileId, options) => this.createConversation(profileId, options),
+      deploymentCapabilityCeiling: () => this.deploymentCapabilityCeiling(),
+      isScheduleDispatchSuspended: () => this.isScheduleDispatchSuspended(),
+      getLocalImProfileBindings: () => this.getLocalImProfileBindings(),
+      getScheduleBindingSync: scheduleId => this.getScheduleBindingSync(scheduleId),
+      listScheduleBindingsSync: profileId => this.listScheduleBindingsSync(profileId),
+      putScheduleBinding: binding => this.putScheduleBinding(binding),
+      deleteScheduleBinding: scheduleId => this.deleteScheduleBinding(scheduleId),
+      getScheduleOccurrenceClaimSync: key => this.getScheduleOccurrenceClaimSync(key),
+      listScheduleOccurrenceClaimsSync: filter => this.listScheduleOccurrenceClaimsSync(filter),
+      claimScheduleOccurrence: claim => this.claimScheduleOccurrence(claim),
+      settleScheduleOccurrence: (key, patch) => this.settleScheduleOccurrence(key, patch),
+      isWorkspacePathAuthorized: (workspacePath, profileId) => this.isWorkspacePathAuthorized?.(workspacePath, profileId) ?? true,
+    })
     installRouteOverride(ctx, this)
     this.roleInstaller = installRoleInjection(ctx, this)
     this.memoryInstaller = installMemoryInjection(ctx, this, {
@@ -969,6 +1091,15 @@ export class AssistantService extends TypertRemoteService {
     for (const mem of memories) {
       this.memories.set(mem.id, mem)
     }
+    const scheduleBindings = this.catalog.listScheduleBindings()
+    for (const binding of scheduleBindings) {
+      this.scheduleBindings.set(binding.scheduleId, binding)
+    }
+    const scheduleOccurrences = this.catalog.listScheduleOccurrenceClaims()
+    for (const claim of scheduleOccurrences) {
+      this.scheduleOccurrences.set(claim.key, claim)
+    }
+    this.workbench.markCatalogReloaded()
   }
 
   /**
@@ -6408,6 +6539,226 @@ export class AssistantService extends TypertRemoteService {
     } finally {
       observation[Symbol.dispose]()
     }
+  }
+
+  /**
+   * Read one employee schedule binding synchronously from catalog or memory.
+   * @param scheduleId - durable schedule identifier.
+   * @returns binding record if present.
+   */
+  getScheduleBindingSync(scheduleId: string): EmployeeScheduleBinding | undefined {
+    return this.catalog?.getScheduleBinding(scheduleId) ?? this.scheduleBindings.get(scheduleId)
+  }
+
+  /**
+   * List employee schedule bindings synchronously.
+   * @param profileId - optional owning profile filter.
+   * @returns durable schedule bindings.
+   */
+  listScheduleBindingsSync(profileId?: AssistantProfileId): readonly EmployeeScheduleBinding[] {
+    if (this.catalog) return this.catalog.listScheduleBindings(profileId)
+    const values = [...this.scheduleBindings.values()]
+    return profileId === undefined ? values : values.filter(binding => binding.profileId === profileId)
+  }
+
+  /**
+   * Persist one employee schedule binding.
+   * @param binding - binding record to store.
+   * @returns saved binding record.
+   */
+  async putScheduleBinding(binding: EmployeeScheduleBinding): Promise<EmployeeScheduleBinding> {
+    const cat = await this.ensureCatalogOpen()
+    if (cat) {
+      const saved = await cat.putScheduleBinding(binding)
+      this.scheduleBindings.set(saved.scheduleId, saved)
+      return saved
+    }
+    this.scheduleBindings.set(binding.scheduleId, binding)
+    return binding
+  }
+
+  /**
+   * Delete one employee schedule binding.
+   * @param scheduleId - durable schedule identifier.
+   */
+  async deleteScheduleBinding(scheduleId: string): Promise<void> {
+    const cat = await this.ensureCatalogOpen()
+    if (cat) {
+      await cat.deleteScheduleBinding(scheduleId)
+    }
+    this.scheduleBindings.delete(scheduleId)
+  }
+
+  /**
+   * Read one scheduled occurrence claim synchronously.
+   * @param key - composite `(scheduleId, occurrenceAt)` key.
+   * @returns occurrence claim record if present.
+   */
+  getScheduleOccurrenceClaimSync(key: string): EmployeeScheduleOccurrenceClaim | undefined {
+    return this.catalog?.getScheduleOccurrenceClaim(key) ?? this.scheduleOccurrences.get(key)
+  }
+
+  /**
+   * List scheduled occurrence claims synchronously.
+   * @param filter - optional schedule, profile, or state filter.
+   * @returns matching occurrence claims.
+   */
+  listScheduleOccurrenceClaimsSync(filter?: {
+    readonly scheduleId?: string | undefined
+    readonly profileId?: AssistantProfileId | undefined
+    readonly state?: EmployeeScheduleOccurrenceState | undefined
+  }): readonly EmployeeScheduleOccurrenceClaim[] {
+    if (this.catalog) return this.catalog.listScheduleOccurrenceClaims(filter)
+    return [...this.scheduleOccurrences.values()].filter((claim) => {
+      if (filter?.scheduleId !== undefined && claim.scheduleId !== filter.scheduleId) return false
+      if (filter?.profileId !== undefined && claim.profileId !== filter.profileId) return false
+      if (filter?.state !== undefined && claim.state !== filter.state) return false
+      return true
+    })
+  }
+
+  /**
+   * Atomically claim one scheduled occurrence before executing side effects.
+   * @param claim - occurrence claim record.
+   * @returns whether the claim succeeded or the existing claim that won.
+   */
+  async claimScheduleOccurrence(claim: EmployeeScheduleOccurrenceClaim): Promise<
+    | { readonly claimed: true; readonly record: EmployeeScheduleOccurrenceClaim }
+    | { readonly claimed: false; readonly existing: EmployeeScheduleOccurrenceClaim }
+  > {
+    const cat = await this.ensureCatalogOpen()
+    if (cat) {
+      const result = await cat.claimScheduleOccurrence(claim)
+      if (result.claimed) this.scheduleOccurrences.set(claim.key, result.record)
+      else this.scheduleOccurrences.set(claim.key, result.existing)
+      return result
+    }
+    const existing = this.scheduleOccurrences.get(claim.key)
+    if (existing !== undefined) return { claimed: false, existing }
+    this.scheduleOccurrences.set(claim.key, claim)
+    return { claimed: true, record: claim }
+  }
+
+  /**
+   * Settle one previously claimed scheduled occurrence.
+   * @param key - composite `(scheduleId, occurrenceAt)` key.
+   * @param patch - terminal state and metadata.
+   * @returns updated claim record.
+   */
+  async settleScheduleOccurrence(
+    key: string,
+    patch: {
+      readonly state: Exclude<EmployeeScheduleOccurrenceState, 'claimed'>
+      readonly reason?: string | undefined
+      readonly targetSessionId?: SessionId | undefined
+      readonly receiptReported?: boolean | undefined
+      readonly settledAt?: number | undefined
+    },
+  ): Promise<EmployeeScheduleOccurrenceClaim> {
+    const cat = await this.ensureCatalogOpen()
+    if (cat) {
+      const updated = await cat.settleScheduleOccurrence(key, patch)
+      this.scheduleOccurrences.set(key, updated)
+      return updated
+    }
+    const existing = this.scheduleOccurrences.get(key)
+    if (!existing) throw new Error(`Schedule occurrence claim '${key}' not found`)
+    const updated: EmployeeScheduleOccurrenceClaim = {
+      ...existing,
+      state: patch.state,
+      ...(patch.reason !== undefined ? { reason: patch.reason } : {}),
+      ...(patch.targetSessionId !== undefined ? { targetSessionId: patch.targetSessionId } : {}),
+      ...(patch.receiptReported !== undefined ? { receiptReported: patch.receiptReported } : {}),
+      settledAt: patch.settledAt ?? Date.now(),
+    }
+    this.scheduleOccurrences.set(key, updated)
+    return updated
+  }
+
+  /**
+   * Read the cold-safe workbench snapshot (confirmations, active tasks, results, schedules, access)
+   * for one AI employee without starting or resuming any dormant session.
+   * @param profileId - target employee profile identifier.
+   * @returns employee workbench snapshot.
+   */
+  @Remote('getEmployeeWorkbench')
+  async getEmployeeWorkbench(profileId: AssistantProfileId): Promise<EmployeeWorkbenchSnapshot> {
+    return await this.workbench.getEmployeeWorkbench(profileId)
+  }
+
+  /**
+   * Preview one proposed employee schedule before saving.
+   * @param request - proposed schedule configuration.
+   * @returns normalized preview with time zone, next run, execution location, and destination.
+   */
+  @Remote('previewEmployeeSchedule')
+  async previewEmployeeSchedule(request: PreviewEmployeeScheduleRequest): Promise<EmployeeSchedulePreview> {
+    return await this.workbench.previewEmployeeSchedule(request)
+  }
+
+  /**
+   * Create one durable employee-bound schedule backed by ScheduleService.
+   * @param request - schedule creation options.
+   * @returns created schedule view.
+   */
+  @Remote('createEmployeeSchedule')
+  async createEmployeeSchedule(request: CreateEmployeeScheduleRequest): Promise<EmployeeScheduleItemView> {
+    return await this.workbench.createEmployeeSchedule(request)
+  }
+
+  /**
+   * Pause or resume one employee-bound schedule.
+   * @param profileId - owning employee profile identifier.
+   * @param scheduleId - durable schedule identifier.
+   * @param active - true to resume, false to pause.
+   * @param expectedUpdatedAt - optional optimistic revision token.
+   * @returns updated schedule view.
+   */
+  @Remote('setEmployeeScheduleActive')
+  async setEmployeeScheduleActive(
+    profileId: AssistantProfileId,
+    scheduleId: string,
+    active: boolean,
+    expectedUpdatedAt?: string | null,
+  ): Promise<EmployeeScheduleItemView> {
+    return await this.workbench.setEmployeeScheduleActive(profileId, scheduleId, active, expectedUpdatedAt)
+  }
+
+  /**
+   * Delete one employee-bound schedule and its durable binding.
+   * @param profileId - owning employee profile identifier.
+   * @param scheduleId - durable schedule identifier.
+   * @param expectedUpdatedAt - optional optimistic revision token.
+   */
+  @Remote('deleteEmployeeSchedule')
+  async deleteEmployeeSchedule(
+    profileId: AssistantProfileId,
+    scheduleId: string,
+    expectedUpdatedAt?: string | null,
+  ): Promise<void> {
+    await this.workbench.deleteEmployeeSchedule(profileId, scheduleId, expectedUpdatedAt)
+  }
+
+  /**
+   * Execute one due scheduled occurrence through the durable claim-before-dispatch ledger.
+   * @param context - occurrence context from ScheduleService.
+   * @param signal - optional cancellation signal.
+   * @param crashHook - optional crash checkpoint for recovery tests.
+   * @returns delivery receipt or honest non-delivery outcome.
+   */
+  async dispatchScheduledOccurrence(
+    context: EmployeeScheduleDispatchContext,
+    signal?: AbortSignal,
+    crashHook?: ScheduleDispatchCrashHook,
+  ): Promise<EmployeeScheduleDispatchResult> {
+    return await this.workbench.dispatchScheduledOccurrence(context, signal, crashHook)
+  }
+
+  /**
+   * Reconcile interrupted in-flight scheduled occurrence claims after startup or reload.
+   */
+  async reconcileScheduleOccurrences(): Promise<void> {
+    await this.workbench.reconcileScheduleOccurrences()
   }
 
   /**

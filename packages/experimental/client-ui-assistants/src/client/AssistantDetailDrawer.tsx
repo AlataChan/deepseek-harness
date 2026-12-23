@@ -1,14 +1,20 @@
 import { type ReactNode, useEffect } from 'react'
 import { isBehindModal } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
   AssistantConversation,
   AssistantProfile,
   AssistantProfileId,
+  CreateEmployeeScheduleRequest,
+  EmployeeScheduleItemView,
+  EmployeeSchedulePreview,
+  EmployeeWorkbenchSnapshot,
   ListMemoryOptions,
   MemoryEntry,
   MemoryEntryId,
   MemoryScope,
+  PreviewEmployeeScheduleRequest,
   UpdateAssistantProfileOptions,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { AssistantModelOption, ModelCatalogStatus } from './models.ts'
@@ -47,6 +53,22 @@ export interface AssistantDetailDrawerProps {
   onUnarchiveMemory?: ((id: MemoryEntryId, expectedRevision: number) => Promise<void>) | undefined
   /** Optional cross-plugin action slot content rendered for this employee profile. */
   renderActions?: (() => ReactNode) | undefined
+  loadWorkbench?: ((profileId: AssistantProfileId) => Promise<EmployeeWorkbenchSnapshot>) | undefined
+  onPreviewSchedule?: ((request: PreviewEmployeeScheduleRequest) => Promise<EmployeeSchedulePreview>) | undefined
+  onCreateSchedule?: ((request: CreateEmployeeScheduleRequest) => Promise<EmployeeScheduleItemView>) | undefined
+  onSetScheduleActive?:
+    | ((
+      profileId: AssistantProfileId,
+      scheduleId: string,
+      active: boolean,
+      expectedUpdatedAt?: string | null,
+    ) => Promise<EmployeeScheduleItemView>)
+    | undefined
+  onDeleteSchedule?:
+    | ((profileId: AssistantProfileId, scheduleId: string, expectedUpdatedAt?: string | null) => Promise<void>)
+    | undefined
+  onOpenSession?: ((sessionId: SessionId) => void) | undefined
+  initialTab?: 'settings' | 'workbench' | undefined
   t: (key: AssistantLocaleKey) => string
 }
 
@@ -127,6 +149,18 @@ export function AssistantDetailDrawer(props: AssistantDetailDrawerProps) {
           onArchiveMemory={props.onArchiveMemory}
           onUnarchiveMemory={props.onUnarchiveMemory}
           renderActions={props.renderActions}
+          loadWorkbench={props.loadWorkbench}
+          onPreviewSchedule={props.onPreviewSchedule}
+          onCreateSchedule={props.onCreateSchedule}
+          onSetScheduleActive={props.onSetScheduleActive}
+          onDeleteSchedule={props.onDeleteSchedule}
+          onOpenSession={props.onOpenSession
+            ? (targetSessionId) => {
+              onClose()
+              props.onOpenSession?.(targetSessionId)
+            }
+            : undefined}
+          initialTab={props.initialTab}
           t={t}
         />
       </div>

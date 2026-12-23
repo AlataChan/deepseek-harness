@@ -1,15 +1,21 @@
 import { AvatarPicker, EntityAvatar, DEFAULT_AVATAR } from './EntityAvatar.tsx'
 import { Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
   AssistantModelSelection,
   AssistantProfile,
   AssistantProfileId,
+  CreateEmployeeScheduleRequest,
+  EmployeeScheduleItemView,
+  EmployeeSchedulePreview,
+  EmployeeWorkbenchSnapshot,
   InstitutionSquadInspection,
   ListMemoryOptions,
   MemoryEntry,
   MemoryEntryId,
   MemoryScope,
+  PreviewEmployeeScheduleRequest,
   TeamDefinition,
   TeamDefinitionId,
   TeamSeat,
@@ -78,6 +84,21 @@ export interface AssistantDirectoryInjected {
   onArchiveMemory?: ((id: MemoryEntryId, expectedRevision: number) => Promise<void>) | undefined
   onUnarchiveMemory?: ((id: MemoryEntryId, expectedRevision: number) => Promise<void>) | undefined
   onPromoteMemory?: ((id: MemoryEntryId, targetProfileId: AssistantProfileId) => Promise<void>) | undefined
+  loadWorkbench?: ((profileId: AssistantProfileId) => Promise<EmployeeWorkbenchSnapshot>) | undefined
+  onPreviewSchedule?: ((request: PreviewEmployeeScheduleRequest) => Promise<EmployeeSchedulePreview>) | undefined
+  onCreateSchedule?: ((request: CreateEmployeeScheduleRequest) => Promise<EmployeeScheduleItemView>) | undefined
+  onSetScheduleActive?:
+    | ((
+      profileId: AssistantProfileId,
+      scheduleId: string,
+      active: boolean,
+      expectedUpdatedAt?: string | null,
+    ) => Promise<EmployeeScheduleItemView>)
+    | undefined
+  onDeleteSchedule?:
+    | ((profileId: AssistantProfileId, scheduleId: string, expectedUpdatedAt?: string | null) => Promise<void>)
+    | undefined
+  onOpenSession?: ((sessionId: SessionId) => void) | undefined
 }
 
 const noTeamRequest = { subscribe: (_listener: () => void) => () => {}, getSnapshot: () => undefined }
@@ -133,6 +154,12 @@ export function AssistantDirectory({
   onArchiveMemory,
   onUnarchiveMemory,
   onPromoteMemory,
+  loadWorkbench,
+  onPreviewSchedule,
+  onCreateSchedule,
+  onSetScheduleActive,
+  onDeleteSchedule,
+  onOpenSession,
 }: AssistantDirectoryProps) {
   const requestedTeam = useSyncExternalStore((teamRequest ?? noTeamRequest).subscribe, (teamRequest ?? noTeamRequest).getSnapshot)
   useEffect(() => {
@@ -876,6 +903,12 @@ export function AssistantDirectory({
           onRemoveMemory={onRemoveMemory}
           onArchiveMemory={onArchiveMemory}
           onUnarchiveMemory={onUnarchiveMemory}
+          loadWorkbench={loadWorkbench}
+          onPreviewSchedule={onPreviewSchedule}
+          onCreateSchedule={onCreateSchedule}
+          onSetScheduleActive={onSetScheduleActive}
+          onDeleteSchedule={onDeleteSchedule}
+          onOpenSession={onOpenSession}
           renderActions={renderSlot
             ? () => renderSlot('assistants.detail.actions', {
               profileId: detailProfile.id,

@@ -37,6 +37,9 @@ import {
   type SaveMemoryOptions,
   type ListMemoryOptions,
   MEMORY_TEXT_MAX_LENGTH,
+  type EmployeeScheduleBinding,
+  type EmployeeScheduleOccurrenceClaim,
+  type EmployeeScheduleOccurrenceState,
 } from './types.ts'
 import { assistantsDomainSpec } from './schema.ts'
 import { CatalogWriteLease } from './lease.ts'
@@ -66,6 +69,8 @@ export class AssistantCatalog {
   private readonly seatsTable: KvTable<TeamSeatId, TeamSeat>
   private readonly adoptionsTable: KvTable<string, InstitutionAdoptionRecord>
   private readonly memoryTable: KvTable<MemoryEntryId, MemoryEntry>
+  private readonly scheduleBindingsTable: KvTable<string, EmployeeScheduleBinding>
+  private readonly scheduleOccurrencesTable: KvTable<string, EmployeeScheduleOccurrenceClaim>
 
   private writeLock: Promise<void> = Promise.resolve()
   private readonly inflightOperations = new Map<
@@ -97,6 +102,8 @@ export class AssistantCatalog {
     this.seatsTable = domain.table('seats')
     this.adoptionsTable = domain.table('adoptions')
     this.memoryTable = domain.table('memory')
+    this.scheduleBindingsTable = domain.table('schedule_bindings')
+    this.scheduleOccurrencesTable = domain.table('schedule_occurrences')
   }
 
   /**
@@ -1629,5 +1636,134 @@ export class AssistantCatalog {
     }
     const q = query.trim().toLowerCase()
     return active.filter(e => e.text.toLowerCase().includes(q))
+  }
+
+  // --- Employee Schedule Bindings & Occurrence Deduplication Ledger (P1b) ---
+
+  /**
+   * Look up the durable employee schedule binding for one ScheduleId.
+   * @param scheduleId - durable schedule identifier.
+   * @returns binding record if present.
+   */
+  getScheduleBinding(scheduleId: string): EmployeeScheduleBinding | undefined {
+    return this.scheduleBindingsTable.get(scheduleId)
+  }
+
+  /**
+   * List durable employee schedule bindings, optionally filtered to one employee profile.
+   * @param profileId - optional owning profile filter.
+   * @returns matching employee schedule bindings.
+   */
+  listScheduleBindings(profileId?: AssistantProfileId): readonly EmployeeScheduleBinding[] {
+    const all = [...this.scheduleBindingsTable.entries()].map(([, binding]) => binding)
+    return profileId === undefined ? all : all.filter(binding => binding.profileId === profileId)
+  }
+
+  /**
+   * Persist or update one durable ScheduleId ↔ AssistantProfileId binding.
+   * @param binding - binding record to store.
+   * @returns stored binding record.
+   */
+  async putScheduleBinding(binding: EmployeeScheduleBinding): Promise<EmployeeScheduleBinding> {
+    return this.serializeWrite(async () => {
+      await this.scheduleBindingsTable.put(binding.scheduleId, binding)
+      return binding
+    })
+  }
+
+  /**
+   * Delete one durable ScheduleId ↔ AssistantProfileId binding.
+   * @param scheduleId - schedule identifier to unbind.
+   */
+  async deleteScheduleBinding(scheduleId: string): Promise<void> {
+    await this.serializeWrite(async () => {
+      await this.scheduleBindingsTable.delete(scheduleId)
+    })
+  }
+
+  /**
+   * Look up one committed `(scheduleId, occurrenceAt)` claim record.
+   * @param key - composite deduplication key `${scheduleId}::${occurrenceAt}`.
+   * @returns claim record if present.
+   */
+  getScheduleOccurrenceClaim(key: string): EmployeeScheduleOccurrenceClaim | undefined {
+    return this.scheduleOccurrencesTable.get(key)
+  }
+
+  /**
+   * List recorded schedule occurrence claims with optional filters.
+   * @param filter - optional schedule, profile, or state filter.
+   * @returns matching claim records sorted newest-claimed first.
+   */
+  listScheduleOccurrenceClaims(filter?: {
+    readonly scheduleId?: string | undefined
+    readonly profileId?: AssistantProfileId | undefined
+    readonly state?: EmployeeScheduleOccurrenceState | undefined
+  }): readonly EmployeeScheduleOccurrenceClaim[] {
+    return [...this.scheduleOccurrencesTable.entries()]
+      .map(([, claim]) => claim)
+      .filter((claim) => {
+        if (filter?.scheduleId !== undefined && claim.scheduleId !== filter.scheduleId) return false
+        if (filter?.profileId !== undefined && claim.profileId !== filter.profileId) return false
+        if (filter?.state !== undefined && claim.state !== filter.state) return false
+        return true
+      })
+      .sort((a, b) => b.claimedAt - a.claimedAt)
+  }
+
+  /**
+   * Atomically claim `(scheduleId, occurrenceAt)` before dispatching any prompt.
+   * Returns `{ claimed: false, existing }` if a claim for the same key already exists.
+   * @param claim - new claim record in `'claimed'` state.
+   * @returns claim admission result.
+   */
+  async claimScheduleOccurrence(
+    claim: EmployeeScheduleOccurrenceClaim,
+  ): Promise<
+    | { readonly claimed: true; readonly record: EmployeeScheduleOccurrenceClaim }
+    | { readonly claimed: false; readonly existing: EmployeeScheduleOccurrenceClaim }
+  > {
+    return this.serializeWrite(async () => {
+      const existing = this.scheduleOccurrencesTable.get(claim.key)
+      if (existing !== undefined) {
+        return { claimed: false, existing }
+      }
+      await this.scheduleOccurrencesTable.put(claim.key, claim)
+      return { claimed: true, record: claim }
+    })
+  }
+
+  /**
+   * Settle an existing `(scheduleId, occurrenceAt)` claim to a terminal state.
+   * @param key - composite deduplication key `${scheduleId}::${occurrenceAt}`.
+   * @param patch - settlement state and metadata.
+   * @returns updated claim record.
+   */
+  async settleScheduleOccurrence(
+    key: string,
+    patch: {
+      readonly state: Exclude<EmployeeScheduleOccurrenceState, 'claimed'>
+      readonly reason?: string | undefined
+      readonly targetSessionId?: SessionId | undefined
+      readonly receiptReported?: boolean | undefined
+      readonly settledAt?: number | undefined
+    },
+  ): Promise<EmployeeScheduleOccurrenceClaim> {
+    return this.serializeWrite(async () => {
+      const existing = this.scheduleOccurrencesTable.get(key)
+      if (!existing) {
+        throw new Error(`Schedule occurrence claim '${key}' not found`)
+      }
+      const updated: EmployeeScheduleOccurrenceClaim = {
+        ...existing,
+        state: patch.state,
+        ...(patch.reason !== undefined ? { reason: patch.reason } : {}),
+        ...(patch.targetSessionId !== undefined ? { targetSessionId: patch.targetSessionId } : {}),
+        ...(patch.receiptReported !== undefined ? { receiptReported: patch.receiptReported } : {}),
+        settledAt: patch.settledAt ?? Date.now(),
+      }
+      await this.scheduleOccurrencesTable.put(key, updated)
+      return updated
+    })
   }
 }

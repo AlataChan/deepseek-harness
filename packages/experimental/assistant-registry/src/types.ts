@@ -866,3 +866,195 @@ export interface ComposerPredictionResult {
   readonly text: string
   readonly usage?: AuxiliaryUsageRecord | undefined
 }
+
+/** External occurrence dispatcher namespace registered by assistant-registry on ScheduleService. */
+export const EMPLOYEE_SCHEDULE_DISPATCHER_ID = 'assistants.employee' as const
+
+/** Destination strategy for an employee-bound local scheduled task. */
+export type EmployeeScheduleDestinationKind = 'new_once' | 'new' | 'session'
+
+/** Durable mapping between one Host schedule task and its owning AI employee profile. */
+export interface EmployeeScheduleBinding {
+  readonly scheduleId: string
+  readonly profileId: AssistantProfileId
+  readonly destinationKind: EmployeeScheduleDestinationKind
+  readonly workspacePath?: string | undefined
+  readonly targetSessionId?: SessionId | undefined
+  /** Optional external delivery channel that cannot be proved from local session logs alone on crash recovery. */
+  readonly externalDeliveryChannel?: 'feishu' | 'dingtalk' | undefined
+  readonly revision: number
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+/** Durable settlement state of one `(scheduleId, occurrenceAt)` dispatch claim. */
+export type EmployeeScheduleOccurrenceState = 'claimed' | 'delivered' | 'suppressed' | 'uncertain' | 'failed'
+
+/** Committed-before-dispatch deduplication record for one scheduled occurrence. */
+export interface EmployeeScheduleOccurrenceClaim {
+  /** Composite deduplication key `${scheduleId}::${occurrenceAt}`. */
+  readonly key: string
+  readonly scheduleId: string
+  readonly occurrenceAt: string
+  readonly profileId: AssistantProfileId
+  readonly state: EmployeeScheduleOccurrenceState
+  readonly messageId: string
+  readonly targetSessionId?: SessionId | undefined
+  readonly externalDeliveryChannel?: 'feishu' | 'dingtalk' | undefined
+  readonly reason?: string | undefined
+  readonly receiptReported?: boolean | undefined
+  readonly claimedAt: number
+  readonly settledAt?: number | undefined
+}
+
+/** Browser-safe timing input used when previewing or creating an employee schedule. */
+export type EmployeeScheduleTimingInput =
+  | { readonly kind: 'after'; readonly afterSeconds: number }
+  | { readonly kind: 'at'; readonly at: string }
+  | { readonly kind: 'every'; readonly everySeconds: number }
+  | { readonly kind: 'daily'; readonly time: string; readonly timeZone: string }
+  | {
+    readonly kind: 'weekly'
+    readonly time: string
+    readonly timeZone: string
+    readonly weekdays: readonly number[]
+  }
+  | { readonly kind: 'cron'; readonly expression: string; readonly timeZone: string }
+
+/** Request payload to preview an employee schedule before enabling it. */
+export interface PreviewEmployeeScheduleRequest {
+  readonly profileId: AssistantProfileId
+  readonly title: string
+  readonly prompt: string
+  readonly timing: EmployeeScheduleTimingInput
+  readonly destinationKind?: EmployeeScheduleDestinationKind | undefined
+  readonly workspacePath?: string | undefined
+  readonly targetSessionId?: SessionId | undefined
+  readonly externalDeliveryChannel?: 'feishu' | 'dingtalk' | undefined
+}
+
+/** Computed schedule preview shown before enabling recurring employee work. */
+export interface EmployeeSchedulePreview {
+  readonly profileId: AssistantProfileId
+  readonly employeeName: string
+  readonly title: string
+  readonly timeZone: string
+  readonly nextRunAt: string
+  readonly executionLocation: {
+    readonly kind: 'local_desktop'
+    readonly workspacePath?: string | undefined
+  }
+  readonly destination: {
+    readonly kind: EmployeeScheduleDestinationKind
+    readonly employeeId: AssistantProfileId
+    readonly employeeName: string
+    readonly targetSessionId?: SessionId | undefined
+  }
+}
+
+/** Request payload to create and bind a local schedule for an AI employee. */
+export interface CreateEmployeeScheduleRequest extends PreviewEmployeeScheduleRequest {
+  /** Whether the schedule starts enabled (`true` by default). */
+  readonly enabled?: boolean | undefined
+}
+
+/** Read-only summary of one employee-bound scheduled task shown in the workbench. */
+export interface EmployeeScheduleItemView {
+  readonly scheduleId: string
+  readonly profileId: AssistantProfileId
+  readonly title: string
+  readonly prompt: string
+  readonly kind: string
+  readonly status: 'active' | 'paused' | 'ended'
+  readonly timeZone: string
+  readonly nextRunAt: string
+  readonly workspacePath?: string | undefined
+  readonly destinationKind: EmployeeScheduleDestinationKind
+  readonly targetSessionId?: SessionId | undefined
+  readonly lastOutcome?: EmployeeScheduleOccurrenceState | undefined
+  readonly lastReason?: string | undefined
+  readonly lastSettledAt?: string | undefined
+  readonly updatedAt?: string | undefined
+}
+
+/** Pending user confirmation surfaced at the top of an employee's workbench. */
+export type EmployeePendingConfirmationItem =
+  | {
+    readonly kind: 'clarification'
+    readonly id: string
+    readonly sessionId: SessionId
+    readonly question: string
+    readonly choicesCount: number
+    readonly createdAtUtc: string
+    readonly expiresAtUtc: string
+    readonly suspended: boolean
+  }
+  | {
+    readonly kind: 'tool_approval'
+    readonly id: string
+    readonly sessionId: SessionId
+    readonly toolName: string
+    readonly callId?: string | undefined
+    readonly reason?: string | undefined
+    readonly askedAt: number
+  }
+
+/** Live running task owned by a bound employee session. */
+export interface EmployeeActiveTaskItem {
+  readonly sessionId: SessionId
+  readonly conversationId: AssistantConversationId
+  readonly title: string
+  readonly cwd?: string | undefined
+  readonly updatedAt: number
+}
+
+/** Recent conversation or scheduled delivery outcome owned by an employee. */
+export interface EmployeeRecentResultItem {
+  readonly sessionId: SessionId
+  readonly conversationId?: AssistantConversationId | undefined
+  readonly title: string
+  readonly cwd?: string | undefined
+  readonly updatedAt: number
+  readonly source: 'conversation' | 'schedule'
+  readonly outcome?: EmployeeScheduleOccurrenceState | undefined
+}
+
+/** Verifiable channel access status separating connected, routed, authorized, and deferred states. */
+export interface EmployeeChannelAccessView {
+  readonly channel: 'feishu' | 'dingtalk' | 'wechat'
+  readonly status: 'authorized' | 'routed' | 'connected_not_routed' | 'disconnected' | 'deferred'
+  readonly connected: boolean
+  readonly routed: boolean
+  readonly authorized: boolean
+  readonly routeOrigin?: 'cloud_employee' | 'local_profile_binding' | undefined
+  readonly localSingleUserConnected?: boolean | undefined
+}
+
+/** Verifiable pre-launch capability constraints, post-launch session tools/skills, and channel access. */
+export interface EmployeeAccessSummary {
+  readonly profileId: AssistantProfileId
+  readonly effectiveAllowedTools: readonly string[] | null
+  readonly effectiveDisallowedTools: readonly string[]
+  readonly effectiveAllowedPaths: readonly string[] | null
+  readonly allowTerminal: boolean
+  readonly allowSubagents: boolean
+  readonly workspaceSessionBound: boolean
+  readonly boundSessionId?: SessionId | undefined
+  readonly boundWorkspacePath?: string | undefined
+  readonly sessionTools: readonly string[]
+  readonly sessionSkills: readonly { readonly name: string; readonly description: string }[]
+  readonly skillsState: 'pre_launch_unverified' | 'ready' | 'unavailable'
+  readonly channels: readonly EmployeeChannelAccessView[]
+}
+
+/** Read-only cold-safe workbench projection for one AI employee. */
+export interface EmployeeWorkbenchSnapshot {
+  readonly profileId: AssistantProfileId
+  readonly fetchedAt: number
+  readonly dispatchSuspended: boolean
+  readonly pendingConfirmations: readonly EmployeePendingConfirmationItem[]
+  readonly activeTasks: readonly EmployeeActiveTaskItem[]
+  readonly recentResults: readonly EmployeeRecentResultItem[]
+  readonly schedules: readonly EmployeeScheduleItemView[]
+  readonly access: EmployeeAccessSummary
+}

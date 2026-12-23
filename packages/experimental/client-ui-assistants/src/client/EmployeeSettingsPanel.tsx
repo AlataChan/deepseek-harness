@@ -3,18 +3,25 @@
  */
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import type { ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
   AssistantConversation,
   AssistantProfile,
   AssistantProfileId,
+  CreateEmployeeScheduleRequest,
+  EmployeeScheduleItemView,
+  EmployeeSchedulePreview,
+  EmployeeWorkbenchSnapshot,
   ListMemoryOptions,
   MemoryEntry,
   MemoryEntryId,
   MemoryScope,
+  PreviewEmployeeScheduleRequest,
   REVISION_CONFLICT_CODE,
   UpdateAssistantProfileOptions,
 } from '@deepseek-ai/dsh-experimental-assistant-registry/types'
 import { AvatarPicker, DEFAULT_AVATAR, EntityAvatar } from './EntityAvatar.tsx'
+import { EmployeeWorkbenchPanel } from './EmployeeWorkbenchPanel.tsx'
 import { MemoryPanel } from './MemoryPanel.tsx'
 import { ModelSelect } from './ModelSelect.tsx'
 import type { AssistantLocaleKey } from './locales.ts'
@@ -71,6 +78,29 @@ export interface EmployeeSettingsPanelProps {
   onUnarchiveMemory?: ((id: MemoryEntryId, expectedRevision: number) => Promise<void>) | undefined
   /** Optional cross-plugin action slot rendered for this employee in the directory. */
   renderActions?: (() => ReactNode) | undefined
+  /** Cold-safe loader returning this employee's workbench snapshot. */
+  loadWorkbench?: ((profileId: AssistantProfileId) => Promise<EmployeeWorkbenchSnapshot>) | undefined
+  /** Preview a proposed employee schedule before saving. */
+  onPreviewSchedule?: ((request: PreviewEmployeeScheduleRequest) => Promise<EmployeeSchedulePreview>) | undefined
+  /** Create a durable employee-bound schedule. */
+  onCreateSchedule?: ((request: CreateEmployeeScheduleRequest) => Promise<EmployeeScheduleItemView>) | undefined
+  /** Pause or resume an employee-bound schedule. */
+  onSetScheduleActive?:
+    | ((
+      profileId: AssistantProfileId,
+      scheduleId: string,
+      active: boolean,
+      expectedUpdatedAt?: string | null,
+    ) => Promise<EmployeeScheduleItemView>)
+    | undefined
+  /** Delete an employee-bound schedule. */
+  onDeleteSchedule?:
+    | ((profileId: AssistantProfileId, scheduleId: string, expectedUpdatedAt?: string | null) => Promise<void>)
+    | undefined
+  /** Open a bound session directly from the workbench. */
+  onOpenSession?: ((sessionId: SessionId) => void) | undefined
+  /** Initial active tab (defaults to `settings`). */
+  initialTab?: 'settings' | 'workbench' | undefined
   /** Assistants namespace translator. */
   t: (key: AssistantLocaleKey) => string
 }
@@ -131,8 +161,16 @@ export function EmployeeSettingsPanel({
   onArchiveMemory,
   onUnarchiveMemory,
   renderActions,
+  loadWorkbench,
+  onPreviewSchedule,
+  onCreateSchedule,
+  onSetScheduleActive,
+  onDeleteSchedule,
+  onOpenSession,
+  initialTab = 'settings',
   t,
 }: EmployeeSettingsPanelProps) {
+  const [activeTab, setActiveTab] = useState<'settings' | 'workbench'>(initialTab)
   const [syncedProfile, setSyncedProfile] = useState<AssistantProfile>(profile)
   const effectiveProfile = syncedProfile.id === profile.id && syncedProfile.revision >= profile.revision
     ? syncedProfile
@@ -567,316 +605,357 @@ export function EmployeeSettingsPanel({
         )}
       </section>
 
-      {conflictState?.kind === 'deleted' && (
-        <div className={css.conflictBox} role="alert" data-testid="profile-conflict-deleted">
-          <p className={css.conflictMessage}>{t('profileDeletedConflictAlert')}</p>
+      {loadWorkbench && (
+        <div className={css.tabBar} role="tablist" aria-label={t('drawerTitle')}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'settings'}
+            data-testid="employee-tab-settings"
+            className={activeTab === 'settings' ? css.tabButtonActive : css.tabButton}
+            onClick={() => { setActiveTab('settings') }}
+          >
+            {t('tabEmployeeSettings')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'workbench'}
+            data-testid="employee-tab-workbench"
+            className={activeTab === 'workbench' ? css.tabButtonActive : css.tabButton}
+            onClick={() => { setActiveTab('workbench') }}
+          >
+            {t('tabEmployeeWorkbench')}
+          </button>
         </div>
       )}
 
-      {conflictState?.kind === 'stale' && (
-        <div className={css.conflictBox} role="alert" data-testid="profile-conflict-stale">
-          <p className={css.conflictMessage}>
-            {t('profileConflictAlert').replace('{revision}', String(conflictState.latest.revision))}
-          </p>
-          <div className={css.conflictLatest}>
-            <span className={css.conflictLatestTitle}>{t('profileConflictLatestValues')}</span>
-            <p className={css.conflictLatestLine}>{t('name')}: {conflictState.latest.name}</p>
-            <p className={css.conflictLatestLine}>{t('responsibility')}: {conflictState.latest.responsibility}</p>
-            {conflictState.latest.instructions && (
-              <p className={css.conflictLatestLine}>{t('instructions')}: {conflictState.latest.instructions}</p>
-            )}
-            <p className={css.conflictLatestLine}>
-              {t('defaultModel')}: {formatModelLabel(conflictState.latest.defaultModel, availableModels, modelsStatus, t)}
-            </p>
-          </div>
-          <div className={css.conflictActions}>
-            <button
-              type="button"
-              className={css.secondaryButton}
-              data-testid="conflict-use-latest"
-              disabled={reconciling}
-              onClick={applyLatestConflictSnapshot}
-            >
-              {t('profileConflictUseLatest')}
-            </button>
-            <button
-              type="button"
-              className={css.primaryButton}
-              data-testid="conflict-overwrite"
-              disabled={reconciling}
-              onClick={() => { void overwriteWithDraft() }}
-            >
-              {t('profileConflictOverwrite')}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {modelError && <div className={css.alert} role="alert">{t(modelError)}</div>}
-      {memoryLoadFailed && <div className={css.alert} role="alert">{t('memoriesLoadFailed')}</div>}
-
-      {showModelStatusBar && (
-        <div className={css.statusRow}>
-          <span className={css.statusText}>
-            {modelsStatus === 'loading' ? t('selectorLoading') : t('modelsLoadFailed')}
-          </span>
-          {modelsStatus === 'error' && onRetryModels && (
-            <button
-              type="button"
-              className={css.secondaryButton}
-              data-testid="retry-models-button"
-              onClick={onRetryModels}
-            >
-              {t('selectorRetry')}
-            </button>
+      {loadWorkbench && activeTab === 'workbench' ? (
+        <EmployeeWorkbenchPanel
+          key={effectiveProfile.id}
+          profileId={effectiveProfile.id}
+          loadWorkbench={loadWorkbench}
+          onPreviewSchedule={onPreviewSchedule}
+          onCreateSchedule={onCreateSchedule}
+          onSetScheduleActive={onSetScheduleActive}
+          onDeleteSchedule={onDeleteSchedule}
+          onOpenSession={onOpenSession}
+          t={t}
+        />
+      ) : (
+        <>
+          {conflictState?.kind === 'deleted' && (
+            <div className={css.conflictBox} role="alert" data-testid="profile-conflict-deleted">
+              <p className={css.conflictMessage}>{t('profileDeletedConflictAlert')}</p>
+            </div>
           )}
-        </div>
-      )}
 
-      <div className={css.settingsGroups}>
-        <section className={css.groupRow} data-testid="settings-group-role">
-          <div className={css.groupRowHeader}>
-            <div className={css.groupRowMeta}>
-              <span className={css.groupTitle}>{t('sectionRoleAndInstructions')}</span>
-              <span className={css.groupSummary}>
-                {`${effectiveProfile.name} · ${t('memoryRevisionLabel')} ${effectiveProfile.revision}`}
-              </span>
-            </div>
-            {onUpdateProfile && (
-              <button
-                type="button"
-                className={css.secondaryButton}
-                data-testid="edit-role-section-button"
-                onClick={() => {
-                  if (roleEditorOpen) {
-                    setRoleEditorOpen(false)
-                    setRoleError(null)
-                  } else {
-                    openRoleEditor()
-                  }
-                }}
-              >
-                {t(roleEditorOpen ? 'collapseSection' : 'editSection')}
-              </button>
-            )}
-          </div>
-
-          {!roleEditorOpen ? (
-            <div className={css.groupBody}>
-              <p className={css.text}>{effectiveProfile.instructions || t('instructionsUnset')}</p>
-            </div>
-          ) : (
-            <form
-              className={css.editorForm}
-              onSubmit={(event) => {
-                event.preventDefault()
-                void saveRoleEdits()
-              }}
-            >
-              {roleError && <div className={css.alert} role="alert">{t(roleError)}</div>}
-              <label className={css.field}>
-                <span className={css.label}>{t('name')}</span>
-                <input
-                  className={css.input}
-                  data-testid="settings-edit-name"
-                  type="text"
-                  value={draftName}
-                  onChange={(event) => { setDraftName(event.target.value) }}
-                  disabled={roleSaving}
-                />
-              </label>
-              <label className={css.field}>
-                <span className={css.label}>{t('responsibility')}</span>
-                <input
-                  className={css.input}
-                  data-testid="settings-edit-responsibility"
-                  type="text"
-                  value={draftResponsibility}
-                  onChange={(event) => { setDraftResponsibility(event.target.value) }}
-                  disabled={roleSaving}
-                />
-              </label>
-              <label className={css.field}>
-                <span className={css.label}>{t('instructions')}</span>
-                <textarea
-                  className={css.textarea}
-                  data-testid="settings-edit-instructions"
-                  rows={4}
-                  value={draftInstructions}
-                  onChange={(event) => { setDraftInstructions(event.target.value) }}
-                  disabled={roleSaving}
-                />
-              </label>
-              <div className={css.editorActions}>
+          {conflictState?.kind === 'stale' && (
+            <div className={css.conflictBox} role="alert" data-testid="profile-conflict-stale">
+              <p className={css.conflictMessage}>
+                {t('profileConflictAlert').replace('{revision}', String(conflictState.latest.revision))}
+              </p>
+              <div className={css.conflictLatest}>
+                <span className={css.conflictLatestTitle}>{t('profileConflictLatestValues')}</span>
+                <p className={css.conflictLatestLine}>{t('name')}: {conflictState.latest.name}</p>
+                <p className={css.conflictLatestLine}>{t('responsibility')}: {conflictState.latest.responsibility}</p>
+                {conflictState.latest.instructions && (
+                  <p className={css.conflictLatestLine}>{t('instructions')}: {conflictState.latest.instructions}</p>
+                )}
+                <p className={css.conflictLatestLine}>
+                  {t('defaultModel')}: {formatModelLabel(conflictState.latest.defaultModel, availableModels, modelsStatus, t)}
+                </p>
+              </div>
+              <div className={css.conflictActions}>
                 <button
                   type="button"
                   className={css.secondaryButton}
-                  data-testid="settings-cancel-role"
-                  disabled={roleSaving}
-                  onClick={() => {
-                    setRoleEditorOpen(false)
-                    setRoleError(null)
-                  }}
+                  data-testid="conflict-use-latest"
+                  disabled={reconciling}
+                  onClick={applyLatestConflictSnapshot}
                 >
-                  {t('cancel')}
+                  {t('profileConflictUseLatest')}
                 </button>
                 <button
-                  type="submit"
+                  type="button"
                   className={css.primaryButton}
-                  data-testid="settings-save-role"
-                  disabled={roleSaving || conflictState?.kind === 'deleted'}
+                  data-testid="conflict-overwrite"
+                  disabled={reconciling}
+                  onClick={() => { void overwriteWithDraft() }}
                 >
-                  {t('save')}
+                  {t('profileConflictOverwrite')}
                 </button>
               </div>
-            </form>
-          )}
-        </section>
-
-        {(effectiveProfile.defaultModel !== undefined || onUpdateProfile !== undefined) && (
-          <section className={css.groupRow} data-testid="settings-group-model">
-            <div className={css.groupRowHeader}>
-              <div className={css.groupRowMeta}>
-                <span className={css.groupTitle}>{t('sectionDefaultModel')}</span>
-                <span className={css.groupSummary}>{defaultModelSummary}</span>
-              </div>
             </div>
-            <div className={css.groupBody}>
-              {onUpdateProfile ? (
-                <ModelSelect
-                  className={css.select}
-                  testId="profile-model-select"
-                  options={availableModels}
-                  catalogStatus={modelsStatus}
-                  value={profileModelKey}
-                  onChange={(value) => { void handleProfileModelChange(value) }}
-                  t={t}
-                  unsetLabel={t('defaultModelUnset')}
-                />
-              ) : (
-                effectiveProfile.defaultModel && (
-                  <p className={css.text}>{defaultModelSummary}</p>
-                )
+          )}
+
+          {modelError && <div className={css.alert} role="alert">{t(modelError)}</div>}
+          {memoryLoadFailed && <div className={css.alert} role="alert">{t('memoriesLoadFailed')}</div>}
+
+          {showModelStatusBar && (
+            <div className={css.statusRow}>
+              <span className={css.statusText}>
+                {modelsStatus === 'loading' ? t('selectorLoading') : t('modelsLoadFailed')}
+              </span>
+              {modelsStatus === 'error' && onRetryModels && (
+                <button
+                  type="button"
+                  className={css.secondaryButton}
+                  data-testid="retry-models-button"
+                  onClick={onRetryModels}
+                >
+                  {t('selectorRetry')}
+                </button>
               )}
             </div>
-          </section>
-        )}
-
-        {conversation && onSetModelOverride && (
-          <section className={css.conversationGroup} data-testid="conversation-only-section">
-            <div className={css.groupHeader}>
-              <span className={css.groupTitle}>{t('sectionConversationOnly')}</span>
-              <span className={css.groupHint}>{t('conversationOnlyHint')}</span>
-            </div>
-            <div className={css.section}>
-              <span className={css.label}>{t('conversationModel')}</span>
-              <ModelSelect
-                className={css.select}
-                testId="conversation-model-select"
-                options={availableModels}
-                catalogStatus={modelsStatus}
-                value={selectedModelKey}
-                onChange={(value) => { void handleConversationModelChange(value) }}
-                t={t}
-                unsetLabel={t('inheritProfileModel')}
-                keepUnset
-              />
-            </div>
-          </section>
-        )}
-
-        {loadMemories && (
-          <section className={css.groupRow} data-testid="settings-group-memory">
-            <div className={css.groupRowHeader}>
-              <div className={css.groupRowMeta}>
-                <span className={css.groupTitle}>{t('sectionEmployeeMemory')}</span>
-                <span className={css.groupSummary}>
-                  {t('memoryCountSummary').replace('{count}', String(activeMemoriesCount))}
-                </span>
-              </div>
-              <button
-                type="button"
-                className={css.secondaryButton}
-                data-testid="toggle-memory-section-button"
-                onClick={() => { setMemoryOpen(prev => !prev) }}
-              >
-                {t(memoryOpen ? 'collapseSection' : 'editSection')}
-              </button>
-            </div>
-            {memoryOpen && (
-              <div className={css.groupBody}>
-                <MemoryPanel
-                  scope={{ kind: 'profile', profileId: effectiveProfile.id }}
-                  memories={memories}
-                  onSaveMemory={
-                    onSaveMemory
-                      ? async (text) => {
-                        await onSaveMemory({ kind: 'profile', profileId: effectiveProfile.id }, text)
-                        await refreshMemories()
-                      }
-                      : undefined
-                  }
-                  onUpdateMemory={
-                    onUpdateMemory
-                      ? async (id, text, rev) => {
-                        await onUpdateMemory(id, text, rev)
-                        await refreshMemories()
-                      }
-                      : undefined
-                  }
-                  onRemoveMemory={
-                    onRemoveMemory
-                      ? async (id, rev) => {
-                        await onRemoveMemory(id, rev)
-                        await refreshMemories()
-                      }
-                      : undefined
-                  }
-                  onArchiveMemory={
-                    onArchiveMemory
-                      ? async (id, rev) => {
-                        await onArchiveMemory(id, rev)
-                        await refreshMemories()
-                      }
-                      : undefined
-                  }
-                  onUnarchiveMemory={
-                    onUnarchiveMemory
-                      ? async (id, rev) => {
-                        await onUnarchiveMemory(id, rev)
-                        await refreshMemories()
-                      }
-                      : undefined
-                  }
-                  t={t}
-                />
-              </div>
-            )}
-          </section>
-        )}
-
-        <section className={css.groupRow} data-testid="settings-group-work-location">
-          <div className={css.groupRowHeader}>
-            <div className={css.groupRowMeta}>
-              <span className={css.groupTitle}>{t('sectionWorkLocation')}</span>
-              <span className={css.groupSummary}>{t('workLocationSummary')}</span>
-            </div>
-            <button
-              type="button"
-              className={css.secondaryButton}
-              data-testid="toggle-work-location-button"
-              onClick={() => { setWorkLocationOpen(prev => !prev) }}
-            >
-              {t(workLocationOpen ? 'collapseSection' : 'details')}
-            </button>
-          </div>
-          {workLocationOpen && (
-            <div className={css.groupBody}>
-              <p className={css.text}>{t('workLocationDetail')}</p>
-            </div>
           )}
-        </section>
-      </div>
+
+          <div className={css.settingsGroups}>
+            <section className={css.groupRow} data-testid="settings-group-role">
+              <div className={css.groupRowHeader}>
+                <div className={css.groupRowMeta}>
+                  <span className={css.groupTitle}>{t('sectionRoleAndInstructions')}</span>
+                  <span className={css.groupSummary}>
+                    {`${effectiveProfile.name} · ${t('memoryRevisionLabel')} ${effectiveProfile.revision}`}
+                  </span>
+                </div>
+                {onUpdateProfile && (
+                  <button
+                    type="button"
+                    className={css.secondaryButton}
+                    data-testid="edit-role-section-button"
+                    onClick={() => {
+                      if (roleEditorOpen) {
+                        setRoleEditorOpen(false)
+                        setRoleError(null)
+                      } else {
+                        openRoleEditor()
+                      }
+                    }}
+                  >
+                    {t(roleEditorOpen ? 'collapseSection' : 'editSection')}
+                  </button>
+                )}
+              </div>
+
+              {!roleEditorOpen ? (
+                <div className={css.groupBody}>
+                  <p className={css.text}>{effectiveProfile.instructions || t('instructionsUnset')}</p>
+                </div>
+              ) : (
+                <form
+                  className={css.editorForm}
+                  onSubmit={(event) => {
+                    event.preventDefault()
+                    void saveRoleEdits()
+                  }}
+                >
+                  {roleError && <div className={css.alert} role="alert">{t(roleError)}</div>}
+                  <label className={css.field}>
+                    <span className={css.label}>{t('name')}</span>
+                    <input
+                      className={css.input}
+                      data-testid="settings-edit-name"
+                      type="text"
+                      value={draftName}
+                      onChange={(event) => { setDraftName(event.target.value) }}
+                      disabled={roleSaving}
+                    />
+                  </label>
+                  <label className={css.field}>
+                    <span className={css.label}>{t('responsibility')}</span>
+                    <input
+                      className={css.input}
+                      data-testid="settings-edit-responsibility"
+                      type="text"
+                      value={draftResponsibility}
+                      onChange={(event) => { setDraftResponsibility(event.target.value) }}
+                      disabled={roleSaving}
+                    />
+                  </label>
+                  <label className={css.field}>
+                    <span className={css.label}>{t('instructions')}</span>
+                    <textarea
+                      className={css.textarea}
+                      data-testid="settings-edit-instructions"
+                      rows={4}
+                      value={draftInstructions}
+                      onChange={(event) => { setDraftInstructions(event.target.value) }}
+                      disabled={roleSaving}
+                    />
+                  </label>
+                  <div className={css.editorActions}>
+                    <button
+                      type="button"
+                      className={css.secondaryButton}
+                      data-testid="settings-cancel-role"
+                      disabled={roleSaving}
+                      onClick={() => {
+                        setRoleEditorOpen(false)
+                        setRoleError(null)
+                      }}
+                    >
+                      {t('cancel')}
+                    </button>
+                    <button
+                      type="submit"
+                      className={css.primaryButton}
+                      data-testid="settings-save-role"
+                      disabled={roleSaving || conflictState?.kind === 'deleted'}
+                    >
+                      {t('save')}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </section>
+
+            {(effectiveProfile.defaultModel !== undefined || onUpdateProfile !== undefined) && (
+              <section className={css.groupRow} data-testid="settings-group-model">
+                <div className={css.groupRowHeader}>
+                  <div className={css.groupRowMeta}>
+                    <span className={css.groupTitle}>{t('sectionDefaultModel')}</span>
+                    <span className={css.groupSummary}>{defaultModelSummary}</span>
+                  </div>
+                </div>
+                <div className={css.groupBody}>
+                  {onUpdateProfile ? (
+                    <ModelSelect
+                      className={css.select}
+                      testId="profile-model-select"
+                      options={availableModels}
+                      catalogStatus={modelsStatus}
+                      value={profileModelKey}
+                      onChange={(value) => { void handleProfileModelChange(value) }}
+                      t={t}
+                      unsetLabel={t('defaultModelUnset')}
+                    />
+                  ) : (
+                    effectiveProfile.defaultModel && (
+                      <p className={css.text}>{defaultModelSummary}</p>
+                    )
+                  )}
+                </div>
+              </section>
+            )}
+
+            {conversation && onSetModelOverride && (
+              <section className={css.conversationGroup} data-testid="conversation-only-section">
+                <div className={css.groupHeader}>
+                  <span className={css.groupTitle}>{t('sectionConversationOnly')}</span>
+                  <span className={css.groupHint}>{t('conversationOnlyHint')}</span>
+                </div>
+                <div className={css.section}>
+                  <span className={css.label}>{t('conversationModel')}</span>
+                  <ModelSelect
+                    className={css.select}
+                    testId="conversation-model-select"
+                    options={availableModels}
+                    catalogStatus={modelsStatus}
+                    value={selectedModelKey}
+                    onChange={(value) => { void handleConversationModelChange(value) }}
+                    t={t}
+                    unsetLabel={t('inheritProfileModel')}
+                    keepUnset
+                  />
+                </div>
+              </section>
+            )}
+
+            {loadMemories && (
+              <section className={css.groupRow} data-testid="settings-group-memory">
+                <div className={css.groupRowHeader}>
+                  <div className={css.groupRowMeta}>
+                    <span className={css.groupTitle}>{t('sectionEmployeeMemory')}</span>
+                    <span className={css.groupSummary}>
+                      {t('memoryCountSummary').replace('{count}', String(activeMemoriesCount))}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className={css.secondaryButton}
+                    data-testid="toggle-memory-section-button"
+                    onClick={() => { setMemoryOpen(prev => !prev) }}
+                  >
+                    {t(memoryOpen ? 'collapseSection' : 'editSection')}
+                  </button>
+                </div>
+                {memoryOpen && (
+                  <div className={css.groupBody}>
+                    <MemoryPanel
+                      scope={{ kind: 'profile', profileId: effectiveProfile.id }}
+                      memories={memories}
+                      onSaveMemory={
+                        onSaveMemory
+                          ? async (text) => {
+                            await onSaveMemory({ kind: 'profile', profileId: effectiveProfile.id }, text)
+                            await refreshMemories()
+                          }
+                          : undefined
+                      }
+                      onUpdateMemory={
+                        onUpdateMemory
+                          ? async (id, text, rev) => {
+                            await onUpdateMemory(id, text, rev)
+                            await refreshMemories()
+                          }
+                          : undefined
+                      }
+                      onRemoveMemory={
+                        onRemoveMemory
+                          ? async (id, rev) => {
+                            await onRemoveMemory(id, rev)
+                            await refreshMemories()
+                          }
+                          : undefined
+                      }
+                      onArchiveMemory={
+                        onArchiveMemory
+                          ? async (id, rev) => {
+                            await onArchiveMemory(id, rev)
+                            await refreshMemories()
+                          }
+                          : undefined
+                      }
+                      onUnarchiveMemory={
+                        onUnarchiveMemory
+                          ? async (id, rev) => {
+                            await onUnarchiveMemory(id, rev)
+                            await refreshMemories()
+                          }
+                          : undefined
+                      }
+                      t={t}
+                    />
+                  </div>
+                )}
+              </section>
+            )}
+
+            <section className={css.groupRow} data-testid="settings-group-work-location">
+              <div className={css.groupRowHeader}>
+                <div className={css.groupRowMeta}>
+                  <span className={css.groupTitle}>{t('sectionWorkLocation')}</span>
+                  <span className={css.groupSummary}>{t('workLocationSummary')}</span>
+                </div>
+                <button
+                  type="button"
+                  className={css.secondaryButton}
+                  data-testid="toggle-work-location-button"
+                  onClick={() => { setWorkLocationOpen(prev => !prev) }}
+                >
+                  {t(workLocationOpen ? 'collapseSection' : 'details')}
+                </button>
+              </div>
+              {workLocationOpen && (
+                <div className={css.groupBody}>
+                  <p className={css.text}>{t('workLocationDetail')}</p>
+                </div>
+              )}
+            </section>
+          </div>
+        </>
+      )}
     </div>
   )
 }

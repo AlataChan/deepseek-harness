@@ -36,6 +36,11 @@ import type {
   ComposerPredictionRequest,
   ComposerPredictionContext,
   ComposerPredictionResult,
+  CreateEmployeeScheduleRequest,
+  EmployeeScheduleItemView,
+  EmployeeSchedulePreview,
+  EmployeeWorkbenchSnapshot,
+  PreviewEmployeeScheduleRequest,
 } from '@deepseek-ai/dsh-experimental-assistant-registry/types'
 import { AssistantsPanelIcon } from './AssistantsPanelIcon.tsx'
 import { AssistantConversationLauncher } from './conversation-launch.ts'
@@ -155,6 +160,20 @@ export interface AssistantClientOps extends OptionalDiscussionOps {
   promoteMemory?: ((id: MemoryEntryId, targetProfileId: AssistantProfileId) => Promise<void>) | undefined
   predictComposer?: ((request: ComposerPredictionRequest, signal?: AbortSignal) => Promise<ComposerPredictionResult | null>) | undefined
   getComposerContext?: ((sessionId: SessionId) => Promise<ComposerPredictionContext | null>) | undefined
+  getEmployeeWorkbench?: ((profileId: AssistantProfileId) => Promise<EmployeeWorkbenchSnapshot>) | undefined
+  previewEmployeeSchedule?: ((request: PreviewEmployeeScheduleRequest) => Promise<EmployeeSchedulePreview>) | undefined
+  createEmployeeSchedule?: ((request: CreateEmployeeScheduleRequest) => Promise<EmployeeScheduleItemView>) | undefined
+  setEmployeeScheduleActive?:
+    | ((
+      profileId: AssistantProfileId,
+      scheduleId: string,
+      active: boolean,
+      expectedUpdatedAt?: string | null,
+    ) => Promise<EmployeeScheduleItemView>)
+    | undefined
+  deleteEmployeeSchedule?:
+    | ((profileId: AssistantProfileId, scheduleId: string, expectedUpdatedAt?: string | null) => Promise<void>)
+    | undefined
 }
 
 type DiscussionRemoteMethods = {
@@ -230,6 +249,20 @@ interface AssistantRemoteMethods extends DiscussionRemoteMethods {
   predictComposer: (request: ComposerPredictionRequest, signal?: AbortSignal) => Promise<RemoteResult<ComposerPredictionResult | null>>
   streamComposerPrediction: (request: ComposerPredictionRequest, signal?: AbortSignal) => AsyncIterable<ComposerPredictionResult | null>
   getComposerContext: (sessionId: SessionId) => Promise<RemoteResult<ComposerPredictionContext | null>>
+  getEmployeeWorkbench?: (profileId: AssistantProfileId) => Promise<RemoteResult<EmployeeWorkbenchSnapshot>>
+  previewEmployeeSchedule?: (request: PreviewEmployeeScheduleRequest) => Promise<RemoteResult<EmployeeSchedulePreview>>
+  createEmployeeSchedule?: (request: CreateEmployeeScheduleRequest) => Promise<RemoteResult<EmployeeScheduleItemView>>
+  setEmployeeScheduleActive?: (
+    profileId: AssistantProfileId,
+    scheduleId: string,
+    active: boolean,
+    expectedUpdatedAt?: string | null,
+  ) => Promise<RemoteResult<EmployeeScheduleItemView>>
+  deleteEmployeeSchedule?: (
+    profileId: AssistantProfileId,
+    scheduleId: string,
+    expectedUpdatedAt?: string | null,
+  ) => Promise<RemoteResult<void>>
 }
 
 function unwrapRemote<T>(result: RemoteResult<T>): T {
@@ -279,6 +312,11 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
   const inspectRemote = remote?.institution_squads_inspect
   const adoptRemote = remote?.institution_adoption_adopt
   const repairRemote = remote?.institution_adoption_repair
+  const getWorkbenchRemote = remote?.getEmployeeWorkbench
+  const previewScheduleRemote = remote?.previewEmployeeSchedule
+  const createScheduleRemote = remote?.createEmployeeSchedule
+  const setScheduleActiveRemote = remote?.setEmployeeScheduleActive
+  const deleteScheduleRemote = remote?.deleteEmployeeSchedule
   const activeOps: AssistantClientOps = {
     listDiscussions:
       ops?.listDiscussions ??
@@ -438,6 +476,34 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
         for await (const result of remote.streamComposerPrediction(req, signal)) return result
         return null
       } : undefined),
+    getEmployeeWorkbench:
+      ops?.getEmployeeWorkbench ??
+      (getWorkbenchRemote
+        ? async (profileId: AssistantProfileId) => unwrapRemote(await getWorkbenchRemote(profileId))
+        : undefined),
+    previewEmployeeSchedule:
+      ops?.previewEmployeeSchedule ??
+      (previewScheduleRemote
+        ? async (request: PreviewEmployeeScheduleRequest) => unwrapRemote(await previewScheduleRemote(request))
+        : undefined),
+    createEmployeeSchedule:
+      ops?.createEmployeeSchedule ??
+      (createScheduleRemote
+        ? async (request: CreateEmployeeScheduleRequest) => unwrapRemote(await createScheduleRemote(request))
+        : undefined),
+    setEmployeeScheduleActive:
+      ops?.setEmployeeScheduleActive ??
+      (setScheduleActiveRemote
+        ? async (profileId, scheduleId, active, expectedUpdatedAt) =>
+          unwrapRemote(await setScheduleActiveRemote(profileId, scheduleId, active, expectedUpdatedAt))
+        : undefined),
+    deleteEmployeeSchedule:
+      ops?.deleteEmployeeSchedule ??
+      (deleteScheduleRemote
+        ? async (profileId, scheduleId, expectedUpdatedAt) => {
+          unwrapRemote(await deleteScheduleRemote(profileId, scheduleId, expectedUpdatedAt))
+        }
+        : undefined),
   }
 
   const discussionOps: TeamDiscussionOps | undefined =
@@ -871,6 +937,12 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
           onArchiveMemory: archiveMemory,
           onUnarchiveMemory: unarchiveMemory,
           onPromoteMemory: promoteMemory,
+          loadWorkbench: activeOps.getEmployeeWorkbench,
+          onPreviewSchedule: activeOps.previewEmployeeSchedule,
+          onCreateSchedule: activeOps.createEmployeeSchedule,
+          onSetScheduleActive: activeOps.setEmployeeScheduleActive,
+          onDeleteSchedule: activeOps.deleteEmployeeSchedule,
+          onOpenSession: uiWorkspace ? (targetSessionId) => { uiWorkspace.openSession(targetSessionId) } : undefined,
         }),
       },
       AssistantDirectory,
@@ -907,6 +979,12 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
           onRemoveMemory: removeMemory,
           onArchiveMemory: archiveMemory,
           onUnarchiveMemory: unarchiveMemory,
+          loadWorkbench: activeOps.getEmployeeWorkbench,
+          onPreviewSchedule: activeOps.previewEmployeeSchedule,
+          onCreateSchedule: activeOps.createEmployeeSchedule,
+          onSetScheduleActive: activeOps.setEmployeeScheduleActive,
+          onDeleteSchedule: activeOps.deleteEmployeeSchedule,
+          onOpenSession: uiWorkspace ? (targetSessionId) => { uiWorkspace.openSession(targetSessionId) } : undefined,
         }),
       },
       AssistantConversationHeader,

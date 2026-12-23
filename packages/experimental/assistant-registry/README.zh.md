@@ -38,6 +38,8 @@ kind: "package-bundle"
 
 空闲且尚未提交轮次的私密会话可通过 `clearConversationBinding` 解除智能体绑定；已有历史的会话需要新建普通对话。永久删除智能体与团队时校验确认窗口所用修订号，拒绝执行中的任务，并阻止恢复和标识复用。仍被保留团队引用的智能体不可删除。删除会擦除可复用配置与专属记忆，保留最少身份记录、已占用席位名称与会话日志。提示词组装和直接 Agent 执行均拒绝已删除身份，重启后仍有效。
 
+AI 员工工作台读取（`getEmployeeWorkbench`）只投影持久化待答复确认、运行中 Agent 的实时工具审批、有界会话活动、员工绑定的定时工作以及可核验的启动前或已绑定会话访问范围，不唤醒冷态 Agent，也不恢复休眠会话。持久化 `ScheduleId ↔ AssistantProfileId` 绑定（`schedule_bindings`）与派发前提交的 `(scheduleId, occurrenceAt)` 去重台账（`schedule_occurrences`）作为增量表保存在 `assistantsDomainSpec` `version: 1` 中，使 P1 之前的旧目录可直接以空表打开，P0 回退版本也可忽略新增表并完整保留档案与会话记录。设置 `suspendScheduleDispatch: true`（动态生效配置或 `setScheduleDispatchSuspended(true)`）可干净地暂停新的定时派发，同时不删除定时任务、不重复发送，也不丢失待确认问题与审批；中断的派发在启动时根据本地会话持久化证据核对恢复，无法证明送达或涉及外部渠道的运行会标记为 `uncertain` 且不盲目重放。
+
 <a id="model-experience"></a>
 ## Model Experience
 

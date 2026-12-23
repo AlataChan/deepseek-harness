@@ -784,6 +784,28 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'true if enabled.',
       },
       {
+        signature: 'isScheduleDispatchSuspended(): boolean',
+        description: 'Whether scheduled employee dispatches are currently suspended via runtime toggle or config.',
+        parameters: [],
+        returns: 'true when scheduled employee dispatches are suspended.',
+      },
+      {
+        signature: '@Remote(\'setScheduleDispatchSuspended\') async setScheduleDispatchSuspended(suspended: boolean): Promise<void>',
+        description: 'Toggle scheduled employee dispatch suspension without deleting schedules or pending confirmations.',
+        parameters: [{ name: 'suspended', description: 'true to suppress scheduled dispatches; false to resume normal dispatch.' }],
+      },
+      {
+        signature: 'getLocalImProfileBindings(): Partial<Record<\'feishu\' | \'dingtalk\', AssistantProfileId>>',
+        description: 'Resolve configured explicit local IM profile bindings.',
+        parameters: [],
+        returns: 'explicit Feishu/DingTalk profile bindings when configured.',
+      },
+      {
+        signature: 'public isWorkspacePathAuthorized?: ((workspacePath: string, profileId: AssistantProfileId) => boolean) | undefined',
+        description: 'Optional hook overriding workspace authorization for scheduled employee runs (used in tests).',
+        parameters: [],
+      },
+      {
         signature: 'public readonly creationToolsDisposer: () => void',
         description: 'Disposer for registered assistant and team creation tools.',
         parameters: [],
@@ -816,6 +838,11 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       {
         signature: 'public readonly reviewPredictions: ReviewPredictionManager',
         description: 'Manager providing bounded memory review and contextual composer predictions.',
+        parameters: [],
+      },
+      {
+        signature: 'public readonly workbench: EmployeeWorkbenchCoordinator',
+        description: 'Coordinator providing cold-safe employee workbench, durable schedule dispatch, and access views.',
         parameters: [],
       },
       {
@@ -1736,6 +1763,93 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Deliver one prediction without holding the desktop unary request queue.',
         parameters: [{ name: 'request', description: 'prediction identity and current draft.' }, { name: 'signal', description: 'stream lifetime; closing the stream releases this subscriber.' }],
         returns: 'one completed prediction or null, then closes.',
+      },
+      {
+        signature: 'getScheduleBindingSync(scheduleId: string): EmployeeScheduleBinding | undefined',
+        description: 'Read one employee schedule binding synchronously from catalog or memory.',
+        parameters: [{ name: 'scheduleId', description: 'durable schedule identifier.' }],
+        returns: 'binding record if present.',
+      },
+      {
+        signature: 'listScheduleBindingsSync(profileId?: AssistantProfileId): readonly EmployeeScheduleBinding[]',
+        description: 'List employee schedule bindings synchronously.',
+        parameters: [{ name: 'profileId', description: 'optional owning profile filter.' }],
+        returns: 'durable schedule bindings.',
+      },
+      {
+        signature: 'async putScheduleBinding(binding: EmployeeScheduleBinding): Promise<EmployeeScheduleBinding>',
+        description: 'Persist one employee schedule binding.',
+        parameters: [{ name: 'binding', description: 'binding record to store.' }],
+        returns: 'saved binding record.',
+      },
+      {
+        signature: 'async deleteScheduleBinding(scheduleId: string): Promise<void>',
+        description: 'Delete one employee schedule binding.',
+        parameters: [{ name: 'scheduleId', description: 'durable schedule identifier.' }],
+      },
+      {
+        signature: 'getScheduleOccurrenceClaimSync(key: string): EmployeeScheduleOccurrenceClaim | undefined',
+        description: 'Read one scheduled occurrence claim synchronously.',
+        parameters: [{ name: 'key', description: 'composite `(scheduleId, occurrenceAt)` key.' }],
+        returns: 'occurrence claim record if present.',
+      },
+      {
+        signature: 'listScheduleOccurrenceClaimsSync(filter?: { readonly scheduleId?: string | undefined readonly profileId?: AssistantProfileId | undefined readonly state?: EmployeeScheduleOccurrenceState | undefined }): readonly EmployeeScheduleOccurrenceClaim[]',
+        description: 'List scheduled occurrence claims synchronously.',
+        parameters: [{ name: 'filter', description: 'optional schedule, profile, or state filter.' }],
+        returns: 'matching occurrence claims.',
+      },
+      {
+        signature: 'async claimScheduleOccurrence(claim: EmployeeScheduleOccurrenceClaim): Promise< | { readonly claimed: true; readonly record: EmployeeScheduleOccurrenceClaim } | { readonly claimed: false; readonly existing: EmployeeScheduleOccurrenceClaim } >',
+        description: 'Atomically claim one scheduled occurrence before executing side effects.',
+        parameters: [{ name: 'claim', description: 'occurrence claim record.' }],
+        returns: 'whether the claim succeeded or the existing claim that won.',
+      },
+      {
+        signature: 'async settleScheduleOccurrence( key: string, patch: { readonly state: Exclude<EmployeeScheduleOccurrenceState, \'claimed\'> readonly reason?: string | undefined readonly targetSessionId?: SessionId | undefined readonly receiptReported?: boolean | undefined readonly settledAt?: number | undefined }, ): Promise<EmployeeScheduleOccurrenceClaim>',
+        description: 'Settle one previously claimed scheduled occurrence.',
+        parameters: [{ name: 'key', description: 'composite `(scheduleId, occurrenceAt)` key.' }, { name: 'patch', description: 'terminal state and metadata.' }],
+        returns: 'updated claim record.',
+      },
+      {
+        signature: '@Remote(\'getEmployeeWorkbench\') async getEmployeeWorkbench(profileId: AssistantProfileId): Promise<EmployeeWorkbenchSnapshot>',
+        description: 'Read the cold-safe workbench snapshot (confirmations, active tasks, results, schedules, access) for one AI employee without starting or resuming any dormant session.',
+        parameters: [{ name: 'profileId', description: 'target employee profile identifier.' }],
+        returns: 'employee workbench snapshot.',
+      },
+      {
+        signature: '@Remote(\'previewEmployeeSchedule\') async previewEmployeeSchedule(request: PreviewEmployeeScheduleRequest): Promise<EmployeeSchedulePreview>',
+        description: 'Preview one proposed employee schedule before saving.',
+        parameters: [{ name: 'request', description: 'proposed schedule configuration.' }],
+        returns: 'normalized preview with time zone, next run, execution location, and destination.',
+      },
+      {
+        signature: '@Remote(\'createEmployeeSchedule\') async createEmployeeSchedule(request: CreateEmployeeScheduleRequest): Promise<EmployeeScheduleItemView>',
+        description: 'Create one durable employee-bound schedule backed by ScheduleService.',
+        parameters: [{ name: 'request', description: 'schedule creation options.' }],
+        returns: 'created schedule view.',
+      },
+      {
+        signature: '@Remote(\'setEmployeeScheduleActive\') async setEmployeeScheduleActive( profileId: AssistantProfileId, scheduleId: string, active: boolean, expectedUpdatedAt?: string | null, ): Promise<EmployeeScheduleItemView>',
+        description: 'Pause or resume one employee-bound schedule.',
+        parameters: [{ name: 'profileId', description: 'owning employee profile identifier.' }, { name: 'scheduleId', description: 'durable schedule identifier.' }, { name: 'active', description: 'true to resume, false to pause.' }, { name: 'expectedUpdatedAt', description: 'optional optimistic revision token.' }],
+        returns: 'updated schedule view.',
+      },
+      {
+        signature: '@Remote(\'deleteEmployeeSchedule\') async deleteEmployeeSchedule( profileId: AssistantProfileId, scheduleId: string, expectedUpdatedAt?: string | null, ): Promise<void>',
+        description: 'Delete one employee-bound schedule and its durable binding.',
+        parameters: [{ name: 'profileId', description: 'owning employee profile identifier.' }, { name: 'scheduleId', description: 'durable schedule identifier.' }, { name: 'expectedUpdatedAt', description: 'optional optimistic revision token.' }],
+      },
+      {
+        signature: 'async dispatchScheduledOccurrence( context: EmployeeScheduleDispatchContext, signal?: AbortSignal, crashHook?: ScheduleDispatchCrashHook, ): Promise<EmployeeScheduleDispatchResult>',
+        description: 'Execute one due scheduled occurrence through the durable claim-before-dispatch ledger.',
+        parameters: [{ name: 'context', description: 'occurrence context from ScheduleService.' }, { name: 'signal', description: 'optional cancellation signal.' }, { name: 'crashHook', description: 'optional crash checkpoint for recovery tests.' }],
+        returns: 'delivery receipt or honest non-delivery outcome.',
+      },
+      {
+        signature: 'async reconcileScheduleOccurrences(): Promise<void>',
+        description: 'Reconcile interrupted in-flight scheduled occurrence claims after startup or reload.',
+        parameters: [],
       },
       {
         signature: 'async dispose(): Promise<void>',
@@ -10207,6 +10321,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CreatedWorktree {\n    path: string;\n    branch: string;\n    baseCommit: string;\n    repositoryRoot: string;\n}',
   },
   {
+    name: 'CreateEmployeeScheduleRequest',
+    declaration: 'export interface CreateEmployeeScheduleRequest extends PreviewEmployeeScheduleRequest {\n    readonly enabled?: boolean | undefined;\n}',
+  },
+  {
     name: 'CreateGoalRequest',
     declaration: 'export interface CreateGoalRequest {\n    readonly objective: string;\n    readonly maxGoalRounds?: number;\n}',
   },
@@ -10685,6 +10803,74 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'EffectiveCapabilities',
     declaration: 'export interface EffectiveCapabilities {\n    readonly allowedTools: ReadonlySet<string> | undefined;\n    readonly disallowedTools: ReadonlySet<string>;\n    readonly allowedPaths: readonly string[] | undefined;\n    readonly allowTerminal: boolean;\n    readonly allowSubagents: boolean;\n    isToolPermitted(toolName: string): boolean;\n    isPathPermitted(targetPath: string, baseDir?: string): boolean;\n}',
+  },
+  {
+    name: 'EmployeeAccessSummary',
+    declaration: 'export interface EmployeeAccessSummary {\n    readonly profileId: AssistantProfileId;\n    readonly effectiveAllowedTools: readonly string[] | null;\n    readonly effectiveDisallowedTools: readonly string[];\n    readonly effectiveAllowedPaths: readonly string[] | null;\n    readonly allowTerminal: boolean;\n    readonly allowSubagents: boolean;\n    readonly workspaceSessionBound: boolean;\n    readonly boundSessionId?: SessionId | undefined;\n    readonly boundWorkspacePath?: string | undefined;\n    readonly sessionTools: readonly string[];\n    readonly sessionSkills: readonly {\n        readonly name: string;\n        readonly description: string;\n    }[];\n    readonly skillsState: \'pre_launch_unverified\' | \'ready\' | \'unavailable\';\n    readonly channels: readonly EmployeeChannelAccessView[];\n}',
+  },
+  {
+    name: 'EmployeeActiveTaskItem',
+    declaration: 'export interface EmployeeActiveTaskItem {\n    readonly sessionId: SessionId;\n    readonly conversationId: AssistantConversationId;\n    readonly title: string;\n    readonly cwd?: string | undefined;\n    readonly updatedAt: number;\n}',
+  },
+  {
+    name: 'EmployeeChannelAccessView',
+    declaration: 'export interface EmployeeChannelAccessView {\n    readonly channel: \'feishu\' | \'dingtalk\' | \'wechat\';\n    readonly status: \'authorized\' | \'routed\' | \'connected_not_routed\' | \'disconnected\' | \'deferred\';\n    readonly connected: boolean;\n    readonly routed: boolean;\n    readonly authorized: boolean;\n    readonly routeOrigin?: \'cloud_employee\' | \'local_profile_binding\' | undefined;\n    readonly localSingleUserConnected?: boolean | undefined;\n}',
+  },
+  {
+    name: 'EmployeePendingConfirmationItem',
+    declaration: 'export type EmployeePendingConfirmationItem = {\n    readonly kind: \'clarification\';\n    readonly id: string;\n    readonly sessionId: SessionId;\n    readonly question: string;\n    readonly choicesCount: number;\n    readonly createdAtUtc: string;\n    readonly expiresAtUtc: string;\n    readonly suspended: boolean;\n} | {\n    readonly kind: \'tool_approval\';\n    readonly id: string;\n    readonly sessionId: SessionId;\n    readonly toolName: string;\n    readonly callId?: string | undefined;\n    readonly reason?: string | undefined;\n    readonly askedAt: number;\n};',
+  },
+  {
+    name: 'EmployeeRecentResultItem',
+    declaration: 'export interface EmployeeRecentResultItem {\n    readonly sessionId: SessionId;\n    readonly conversationId?: AssistantConversationId | undefined;\n    readonly title: string;\n    readonly cwd?: string | undefined;\n    readonly updatedAt: number;\n    readonly source: \'conversation\' | \'schedule\';\n    readonly outcome?: EmployeeScheduleOccurrenceState | undefined;\n}',
+  },
+  {
+    name: 'EmployeeScheduleBinding',
+    declaration: 'export interface EmployeeScheduleBinding {\n    readonly scheduleId: string;\n    readonly profileId: AssistantProfileId;\n    readonly destinationKind: EmployeeScheduleDestinationKind;\n    readonly workspacePath?: string | undefined;\n    readonly targetSessionId?: SessionId | undefined;\n    readonly externalDeliveryChannel?: \'feishu\' | \'dingtalk\' | undefined;\n    readonly revision: number;\n    readonly createdAt: number;\n    readonly updatedAt: number;\n}',
+  },
+  {
+    name: 'EmployeeScheduleDestinationKind',
+    declaration: 'export type EmployeeScheduleDestinationKind = \'new_once\' | \'new\' | \'session\';',
+  },
+  {
+    name: 'EmployeeScheduleDispatchContext',
+    declaration: 'export interface EmployeeScheduleDispatchContext {\n    readonly scheduleId: string;\n    readonly dispatcherId: string;\n    readonly record: {\n        readonly id: string;\n        readonly kind: string;\n        readonly title: string;\n        readonly prompt: string;\n        readonly scheduledAt: string;\n    };\n    readonly occurrenceAt: string;\n    readonly manual: boolean;\n}',
+  },
+  {
+    name: 'EmployeeScheduleDispatchResult',
+    declaration: 'export type EmployeeScheduleDispatchResult = {\n    readonly outcome: \'delivered\';\n    readonly messageId: MessageId;\n    readonly targetSessionId: SessionId;\n    readonly nextStatus?: \'paused\' | \'ended\' | undefined;\n} | {\n    readonly outcome: \'suppressed\' | \'uncertain\' | \'failed\';\n    readonly reason: string;\n    readonly targetSessionId?: SessionId | undefined;\n    readonly nextStatus?: \'paused\' | \'ended\' | undefined;\n};',
+  },
+  {
+    name: 'EmployeeScheduleItemView',
+    declaration: 'export interface EmployeeScheduleItemView {\n    readonly scheduleId: string;\n    readonly profileId: AssistantProfileId;\n    readonly title: string;\n    readonly prompt: string;\n    readonly kind: string;\n    readonly status: \'active\' | \'paused\' | \'ended\';\n    readonly timeZone: string;\n    readonly nextRunAt: string;\n    readonly workspacePath?: string | undefined;\n    readonly destinationKind: EmployeeScheduleDestinationKind;\n    readonly targetSessionId?: SessionId | undefined;\n    readonly lastOutcome?: EmployeeScheduleOccurrenceState | undefined;\n    readonly lastReason?: string | undefined;\n    readonly lastSettledAt?: string | undefined;\n    readonly updatedAt?: string | undefined;\n}',
+  },
+  {
+    name: 'EmployeeScheduleOccurrenceClaim',
+    declaration: 'export interface EmployeeScheduleOccurrenceClaim {\n    readonly key: string;\n    readonly scheduleId: string;\n    readonly occurrenceAt: string;\n    readonly profileId: AssistantProfileId;\n    readonly state: EmployeeScheduleOccurrenceState;\n    readonly messageId: string;\n    readonly targetSessionId?: SessionId | undefined;\n    readonly externalDeliveryChannel?: \'feishu\' | \'dingtalk\' | undefined;\n    readonly reason?: string | undefined;\n    readonly receiptReported?: boolean | undefined;\n    readonly claimedAt: number;\n    readonly settledAt?: number | undefined;\n}',
+  },
+  {
+    name: 'EmployeeScheduleOccurrenceState',
+    declaration: 'export type EmployeeScheduleOccurrenceState = \'claimed\' | \'delivered\' | \'suppressed\' | \'uncertain\' | \'failed\';',
+  },
+  {
+    name: 'EmployeeSchedulePreview',
+    declaration: 'export interface EmployeeSchedulePreview {\n    readonly profileId: AssistantProfileId;\n    readonly employeeName: string;\n    readonly title: string;\n    readonly timeZone: string;\n    readonly nextRunAt: string;\n    readonly executionLocation: {\n        readonly kind: \'local_desktop\';\n        readonly workspacePath?: string | undefined;\n    };\n    readonly destination: {\n        readonly kind: EmployeeScheduleDestinationKind;\n        readonly employeeId: AssistantProfileId;\n        readonly employeeName: string;\n        readonly targetSessionId?: SessionId | undefined;\n    };\n}',
+  },
+  {
+    name: 'EmployeeScheduleTimingInput',
+    declaration: 'export type EmployeeScheduleTimingInput = {\n    readonly kind: \'after\';\n    readonly afterSeconds: number;\n} | {\n    readonly kind: \'at\';\n    readonly at: string;\n} | {\n    readonly kind: \'every\';\n    readonly everySeconds: number;\n} | {\n    readonly kind: \'daily\';\n    readonly time: string;\n    readonly timeZone: string;\n} | {\n    readonly kind: \'weekly\';\n    readonly time: string;\n    readonly timeZone: string;\n    readonly weekdays: readonly number[];\n} | {\n    readonly kind: \'cron\';\n    readonly expression: string;\n    readonly timeZone: string;\n};',
+  },
+  {
+    name: 'EmployeeWorkbenchCoordinator',
+    declaration: 'export class EmployeeWorkbenchCoordinator {\n    constructor(private readonly host: EmployeeWorkbenchHost);\n    markCatalogReloaded(): void;\n    async reconcileScheduleOccurrences(): Promise<void>;\n    async previewEmployeeSchedule(request: PreviewEmployeeScheduleRequest, nowMs: number = Date.now()): Promise<EmployeeSchedulePreview>;\n    async createEmployeeSchedule(request: CreateEmployeeScheduleRequest): Promise<EmployeeScheduleItemView>;\n    async setEmployeeScheduleActive(profileId: AssistantProfileId, scheduleId: string, active: boolean, expectedUpdatedAt?: string | null): Promise<EmployeeScheduleItemView>;\n    async deleteEmployeeSchedule(profileId: AssistantProfileId, scheduleId: string, expectedUpdatedAt?: string | null): Promise<void>;\n    async dispatchScheduledOccurrence(context: EmployeeScheduleDispatchContext, signal?: AbortSignal, crashHook?: ScheduleDispatchCrashHook): Promise<EmployeeScheduleDispatchResult>;\n    async getEmployeeWorkbench(profileId: AssistantProfileId): Promise<EmployeeWorkbenchSnapshot>;\n}',
+  },
+  {
+    name: 'EmployeeWorkbenchHost',
+    declaration: 'export interface EmployeeWorkbenchHost {\n    readonly ctx: Context;\n    ensureCatalogReady(): Promise<void>;\n    getProfileSync(id: AssistantProfileId): AssistantProfile | undefined;\n    listConversations(profileId?: AssistantProfileId, includeArchived?: boolean): Promise<readonly AssistantConversation[]>;\n    getConversationBySessionSync(sessionId: SessionId | string): AssistantConversation | undefined;\n    getTeamIdBySessionSync(sessionId: SessionId | string): string | undefined;\n    getSeatBySessionSync(sessionId: SessionId | string): {\n        readonly id: string;\n        readonly profileId: AssistantProfileId;\n    } | undefined;\n    createConversation(profileId: AssistantProfileId, options?: {\n        readonly rootSessionId?: SessionId;\n        readonly title?: string;\n        readonly cwd?: string;\n    }): Promise<AssistantConversation>;\n    deploymentCapabilityCeiling(): CapabilityPolicy;\n    isScheduleDispatchSuspended(): boolean;\n    getLocalImProfileBindings(): Partial<Record<\'feishu\' | \'dingtalk\', AssistantProfileId>>;\n    getScheduleBindingSync(scheduleId: string): EmployeeScheduleBinding | undefined;\n    listScheduleBindingsSync(profileId?: AssistantProfileId): readonly EmployeeScheduleBinding[];\n    putScheduleBinding(binding: EmployeeScheduleBinding): Promise<EmployeeScheduleBinding>;\n    deleteScheduleBinding(scheduleId: string): Promise<void>;\n    getScheduleOccurrenceClaimSync(key: string): EmployeeScheduleOccurrenceClaim | undefined;\n    listScheduleOccurre /* …truncated — full shape in source */',
+  },
+  {
+    name: 'EmployeeWorkbenchSnapshot',
+    declaration: 'export interface EmployeeWorkbenchSnapshot {\n    readonly profileId: AssistantProfileId;\n    readonly fetchedAt: number;\n    readonly dispatchSuspended: boolean;\n    readonly pendingConfirmations: readonly EmployeePendingConfirmationItem[];\n    readonly activeTasks: readonly EmployeeActiveTaskItem[];\n    readonly recentResults: readonly EmployeeRecentResultItem[];\n    readonly schedules: readonly EmployeeScheduleItemView[];\n    readonly access: EmployeeAccessSummary;\n}',
   },
   {
     name: 'EncodedFileAttachment',
@@ -12347,6 +12533,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type PreToolDecision = {\n    kind: \'allow\';\n} | {\n    kind: \'deny\';\n    reason: string;\n    info?: ToolErrorInfo;\n} | {\n    kind: \'cancel\';\n} | {\n    kind: \'ask\';\n    reason?: string;\n    displayReason?: {\n        readonly en: string;\n        readonly [locale: string]: string;\n    };\n};',
   },
   {
+    name: 'PreviewEmployeeScheduleRequest',
+    declaration: 'export interface PreviewEmployeeScheduleRequest {\n    readonly profileId: AssistantProfileId;\n    readonly title: string;\n    readonly prompt: string;\n    readonly timing: EmployeeScheduleTimingInput;\n    readonly destinationKind?: EmployeeScheduleDestinationKind | undefined;\n    readonly workspacePath?: string | undefined;\n    readonly targetSessionId?: SessionId | undefined;\n    readonly externalDeliveryChannel?: \'feishu\' | \'dingtalk\' | undefined;\n}',
+  },
+  {
     name: 'PrivateDmBindingAuthority',
     declaration: 'export class PrivateDmBindingAuthority {\n    constructor(private readonly bindings: KvTable<string, PrivateDmBindingRecord>, private readonly expectedNamespace?: PrivateDmBindingNamespace, private readonly isObservedGroupChat: (chatId: string) => boolean = () => false, private readonly now: () => string = () => new Date().toISOString());\n    importLegacyBindings(legacyTables: KvTable<string, PrivateDmBindingRecord> | readonly KvTable<string, PrivateDmBindingRecord>[]): Promise<number>;\n    reconcileBindingSources(sources: readonly PrivateDmBindingSource[]): Promise<void>;\n    reconcileAdditionalSource(source: PrivateDmBindingSource): Promise<void>;\n    administrativeUpsertBinding(params: {\n        readonly person: VerifiedPerson;\n        readonly dmChatId: string;\n        readonly allowedTargets: readonly string[];\n    }): Promise<PrivateDmBindingRecord>;\n    activateSelfServiceBinding(params: {\n        readonly person: VerifiedPerson;\n        readonly dmChatId: string;\n        readonly allowedTargets: readonly string[];\n        readonly claimId?: string | undefined;\n    }): Promise<SelfServiceBindingActivationResult>;\n    deleteClaimedBinding(params: {\n        readonly person: VerifiedPerson;\n        readonly dmChatId: string;\n        readonly enrollmentClaimId: string;\n    }): Promise<boolean>;\n    revokeBinding(person: VerifiedPerson): Promise<PrivateDmBindingRecord | undefined>;\n    getBinding(person: VerifiedPerson): PrivateDmBindingRecord | undefined;\n    getBindingByPe /* …truncated — full shape in source */',
   },
@@ -13165,6 +13355,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ScheduleDispatchAttemptRecord',
     declaration: 'export interface ScheduleDispatchAttemptRecord {\n    readonly scheduledAt: string;\n    readonly settledAt: string;\n    readonly outcome: ScheduleDispatchAttemptOutcome;\n    readonly reason?: string | undefined;\n    readonly targetSessionId?: SessionId | undefined;\n}',
+  },
+  {
+    name: 'ScheduleDispatchCrashHook',
+    declaration: 'export type ScheduleDispatchCrashHook = (stage: \'after-occurrence-claim\' | \'after-message-persisted-before-settle\') => Promise<void> | void;',
   },
   {
     name: 'ScheduledOccurrenceRecord',

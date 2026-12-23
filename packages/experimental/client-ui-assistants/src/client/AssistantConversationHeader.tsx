@@ -7,10 +7,15 @@ import type {
   AssistantModelSelection,
   AssistantProfile,
   AssistantProfileId,
+  CreateEmployeeScheduleRequest,
+  EmployeeScheduleItemView,
+  EmployeeSchedulePreview,
+  EmployeeWorkbenchSnapshot,
   ListMemoryOptions,
   MemoryEntry,
   MemoryEntryId,
   MemoryScope,
+  PreviewEmployeeScheduleRequest,
   UpdateAssistantProfileOptions,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -40,6 +45,21 @@ export interface AssistantConversationHeaderInjected {
   onRemoveMemory?: ((id: MemoryEntryId, expectedRevision: number) => Promise<void>) | undefined
   onArchiveMemory?: ((id: MemoryEntryId, expectedRevision: number) => Promise<void>) | undefined
   onUnarchiveMemory?: ((id: MemoryEntryId, expectedRevision: number) => Promise<void>) | undefined
+  loadWorkbench?: ((profileId: AssistantProfileId) => Promise<EmployeeWorkbenchSnapshot>) | undefined
+  onPreviewSchedule?: ((request: PreviewEmployeeScheduleRequest) => Promise<EmployeeSchedulePreview>) | undefined
+  onCreateSchedule?: ((request: CreateEmployeeScheduleRequest) => Promise<EmployeeScheduleItemView>) | undefined
+  onSetScheduleActive?:
+    | ((
+      profileId: AssistantProfileId,
+      scheduleId: string,
+      active: boolean,
+      expectedUpdatedAt?: string | null,
+    ) => Promise<EmployeeScheduleItemView>)
+    | undefined
+  onDeleteSchedule?:
+    | ((profileId: AssistantProfileId, scheduleId: string, expectedUpdatedAt?: string | null) => Promise<void>)
+    | undefined
+  onOpenSession?: ((sessionId: SessionId) => void) | undefined
 }
 
 /** Component props for AssistantConversationHeader. */
@@ -74,6 +94,12 @@ export function AssistantConversationHeader({
   onRemoveMemory,
   onArchiveMemory,
   onUnarchiveMemory,
+  loadWorkbench,
+  onPreviewSchedule,
+  onCreateSchedule,
+  onSetScheduleActive,
+  onDeleteSchedule,
+  onOpenSession,
 }: AssistantConversationHeaderProps) {
   const changes = bindingChanges ?? noBindingChanges
   const bindingRevision = useSyncExternalStore(changes.subscribe, changes.getSnapshot)
@@ -250,6 +276,12 @@ export function AssistantConversationHeader({
         onRemoveMemory={onRemoveMemory}
         onArchiveMemory={onArchiveMemory}
         onUnarchiveMemory={onUnarchiveMemory}
+        loadWorkbench={loadWorkbench}
+        onPreviewSchedule={onPreviewSchedule}
+        onCreateSchedule={onCreateSchedule}
+        onSetScheduleActive={onSetScheduleActive}
+        onDeleteSchedule={onDeleteSchedule}
+        onOpenSession={onOpenSession}
         t={t}
       />
     </div>

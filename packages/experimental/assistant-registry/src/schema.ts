@@ -26,6 +26,8 @@ import {
   type InstitutionAdoptionRecord,
   type MemoryEntry,
   type MemoryScope,
+  type EmployeeScheduleBinding,
+  type EmployeeScheduleOccurrenceClaim,
 } from './types.ts'
 
 /** Zod schema for capability policy. */
@@ -292,9 +294,62 @@ export const memoryEntrySchema: z.ZodType<MemoryEntry> = z.object({
   ...val.grants !== undefined ? { grants: val.grants } : {},
 }))
 
+/** Zod schema for durable ScheduleId ↔ AssistantProfileId bindings. */
+export const employeeScheduleBindingSchema: z.ZodType<EmployeeScheduleBinding> = z.object({
+  scheduleId: z.string().min(1),
+  profileId: z.string().min(1).transform(AssistantProfileId),
+  destinationKind: z.enum(['new_once', 'new', 'session']),
+  workspacePath: z.string().min(1).optional(),
+  targetSessionId: z.string().min(1).transform(SessionId).optional(),
+  externalDeliveryChannel: z.enum(['feishu', 'dingtalk']).optional(),
+  revision: z.number().int().min(1),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+}).strict().transform((val): EmployeeScheduleBinding => ({
+  scheduleId: val.scheduleId,
+  profileId: val.profileId,
+  destinationKind: val.destinationKind,
+  ...(val.workspacePath !== undefined ? { workspacePath: val.workspacePath } : {}),
+  ...(val.targetSessionId !== undefined ? { targetSessionId: val.targetSessionId } : {}),
+  ...(val.externalDeliveryChannel !== undefined ? { externalDeliveryChannel: val.externalDeliveryChannel } : {}),
+  revision: val.revision,
+  createdAt: val.createdAt,
+  updatedAt: val.updatedAt,
+}))
+
+/** Zod schema for committed-before-dispatch `(scheduleId, occurrenceAt)` deduplication ledger entries. */
+export const employeeScheduleOccurrenceClaimSchema: z.ZodType<EmployeeScheduleOccurrenceClaim> = z.object({
+  key: z.string().min(1),
+  scheduleId: z.string().min(1),
+  occurrenceAt: z.string().min(1),
+  profileId: z.string().min(1).transform(AssistantProfileId),
+  state: z.enum(['claimed', 'delivered', 'suppressed', 'uncertain', 'failed']),
+  messageId: z.string().min(1),
+  targetSessionId: z.string().min(1).transform(SessionId).optional(),
+  externalDeliveryChannel: z.enum(['feishu', 'dingtalk']).optional(),
+  reason: z.string().optional(),
+  receiptReported: z.boolean().optional(),
+  claimedAt: z.number(),
+  settledAt: z.number().optional(),
+}).strict().transform((val): EmployeeScheduleOccurrenceClaim => ({
+  key: val.key,
+  scheduleId: val.scheduleId,
+  occurrenceAt: val.occurrenceAt,
+  profileId: val.profileId,
+  state: val.state,
+  messageId: val.messageId,
+  ...(val.targetSessionId !== undefined ? { targetSessionId: val.targetSessionId } : {}),
+  ...(val.externalDeliveryChannel !== undefined ? { externalDeliveryChannel: val.externalDeliveryChannel } : {}),
+  ...(val.reason !== undefined ? { reason: val.reason } : {}),
+  ...(val.receiptReported !== undefined ? { receiptReported: val.receiptReported } : {}),
+  claimedAt: val.claimedAt,
+  ...(val.settledAt !== undefined ? { settledAt: val.settledAt } : {}),
+}))
+
 /**
  * Storage domain spec for the assistants catalog (`~/.dsh/storages/assistants.json`).
- * Defines tables for profiles, operations, conversation bindings, teams, seats, adoptions, and memory under a single-document layout.
+ * Retains `version: 1` so pre-P1 catalogs open with empty `schedule_bindings` and `schedule_occurrences`
+ * tables automatically and P0 rollback readers ignore the additive tables without version mismatch.
  */
 export const assistantsDomainSpec = defineDomain({
   name: 'assistants',
@@ -308,5 +363,7 @@ export const assistantsDomainSpec = defineDomain({
     seats: domainTable<TeamSeatId, TeamSeat>(teamSeatSchema),
     adoptions: domainTable<string, InstitutionAdoptionRecord>(institutionAdoptionSchema),
     memory: domainTable<MemoryEntryId, MemoryEntry>(memoryEntrySchema),
+    schedule_bindings: domainTable<string, EmployeeScheduleBinding>(employeeScheduleBindingSchema),
+    schedule_occurrences: domainTable<string, EmployeeScheduleOccurrenceClaim>(employeeScheduleOccurrenceClaimSchema),
   },
 })

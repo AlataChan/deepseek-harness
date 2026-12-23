@@ -400,6 +400,24 @@ Service managing persistent assistant profiles, conversation bindings, scoped mo
 isComposerPredictionsEnabled(): boolean
 
 /**
+ * Whether scheduled employee dispatches are currently suspended via runtime toggle or config.
+ * @returns true when scheduled employee dispatches are suspended.
+ */
+isScheduleDispatchSuspended(): boolean
+
+/**
+ * Toggle scheduled employee dispatch suspension without deleting schedules or pending confirmations.
+ * @param suspended - true to suppress scheduled dispatches; false to resume normal dispatch.
+ */
+@Remote('setScheduleDispatchSuspended') async setScheduleDispatchSuspended(suspended: boolean): Promise<void>
+
+/**
+ * Resolve configured explicit local IM profile bindings.
+ * @returns explicit Feishu/DingTalk profile bindings when configured.
+ */
+getLocalImProfileBindings(): Partial<Record<'feishu' | 'dingtalk', AssistantProfileId>>
+
+/**
  * Initializes and opens the persistent catalog if available in the current context.
  * @param options - optional catalog open options.
  * @returns opened catalog or undefined if storageDomain is absent.
@@ -1608,6 +1626,116 @@ async observeSessionScoped(sessionId: SessionId, auth: ScopedQueryAuthorization)
  * @returns one completed prediction or null, then closes.
  */
 @Remote({ mode: 'stream' }) async *streamComposerPrediction(request: ComposerPredictionRequest, signal: AbortSignal): AsyncIterable<ComposerPredictionResult | null>
+
+/**
+ * Read one employee schedule binding synchronously from catalog or memory.
+ * @param scheduleId - durable schedule identifier.
+ * @returns binding record if present.
+ */
+getScheduleBindingSync(scheduleId: string): EmployeeScheduleBinding | undefined
+
+/**
+ * List employee schedule bindings synchronously.
+ * @param profileId - optional owning profile filter.
+ * @returns durable schedule bindings.
+ */
+listScheduleBindingsSync(profileId?: AssistantProfileId): readonly EmployeeScheduleBinding[]
+
+/**
+ * Persist one employee schedule binding.
+ * @param binding - binding record to store.
+ * @returns saved binding record.
+ */
+async putScheduleBinding(binding: EmployeeScheduleBinding): Promise<EmployeeScheduleBinding>
+
+/**
+ * Delete one employee schedule binding.
+ * @param scheduleId - durable schedule identifier.
+ */
+async deleteScheduleBinding(scheduleId: string): Promise<void>
+
+/**
+ * Read one scheduled occurrence claim synchronously.
+ * @param key - composite `(scheduleId, occurrenceAt)` key.
+ * @returns occurrence claim record if present.
+ */
+getScheduleOccurrenceClaimSync(key: string): EmployeeScheduleOccurrenceClaim | undefined
+
+/**
+ * List scheduled occurrence claims synchronously.
+ * @param filter - optional schedule, profile, or state filter.
+ * @returns matching occurrence claims.
+ */
+listScheduleOccurrenceClaimsSync(filter?: { readonly scheduleId?: string | undefined readonly profileId?: AssistantProfileId | undefined readonly state?: EmployeeScheduleOccurrenceState | undefined }): readonly EmployeeScheduleOccurrenceClaim[]
+
+/**
+ * Atomically claim one scheduled occurrence before executing side effects.
+ * @param claim - occurrence claim record.
+ * @returns whether the claim succeeded or the existing claim that won.
+ */
+async claimScheduleOccurrence(claim: EmployeeScheduleOccurrenceClaim): Promise< | { readonly claimed: true; readonly record: EmployeeScheduleOccurrenceClaim } | { readonly claimed: false; readonly existing: EmployeeScheduleOccurrenceClaim } >
+
+/**
+ * Settle one previously claimed scheduled occurrence.
+ * @param key - composite `(scheduleId, occurrenceAt)` key.
+ * @param patch - terminal state and metadata.
+ * @returns updated claim record.
+ */
+async settleScheduleOccurrence( key: string, patch: { readonly state: Exclude<EmployeeScheduleOccurrenceState, 'claimed'> readonly reason?: string | undefined readonly targetSessionId?: SessionId | undefined readonly receiptReported?: boolean | undefined readonly settledAt?: number | undefined }, ): Promise<EmployeeScheduleOccurrenceClaim>
+
+/**
+ * Read the cold-safe workbench snapshot (confirmations, active tasks, results, schedules, access)
+ * for one AI employee without starting or resuming any dormant session.
+ * @param profileId - target employee profile identifier.
+ * @returns employee workbench snapshot.
+ */
+@Remote('getEmployeeWorkbench') async getEmployeeWorkbench(profileId: AssistantProfileId): Promise<EmployeeWorkbenchSnapshot>
+
+/**
+ * Preview one proposed employee schedule before saving.
+ * @param request - proposed schedule configuration.
+ * @returns normalized preview with time zone, next run, execution location, and destination.
+ */
+@Remote('previewEmployeeSchedule') async previewEmployeeSchedule(request: PreviewEmployeeScheduleRequest): Promise<EmployeeSchedulePreview>
+
+/**
+ * Create one durable employee-bound schedule backed by ScheduleService.
+ * @param request - schedule creation options.
+ * @returns created schedule view.
+ */
+@Remote('createEmployeeSchedule') async createEmployeeSchedule(request: CreateEmployeeScheduleRequest): Promise<EmployeeScheduleItemView>
+
+/**
+ * Pause or resume one employee-bound schedule.
+ * @param profileId - owning employee profile identifier.
+ * @param scheduleId - durable schedule identifier.
+ * @param active - true to resume, false to pause.
+ * @param expectedUpdatedAt - optional optimistic revision token.
+ * @returns updated schedule view.
+ */
+@Remote('setEmployeeScheduleActive') async setEmployeeScheduleActive( profileId: AssistantProfileId, scheduleId: string, active: boolean, expectedUpdatedAt?: string | null, ): Promise<EmployeeScheduleItemView>
+
+/**
+ * Delete one employee-bound schedule and its durable binding.
+ * @param profileId - owning employee profile identifier.
+ * @param scheduleId - durable schedule identifier.
+ * @param expectedUpdatedAt - optional optimistic revision token.
+ */
+@Remote('deleteEmployeeSchedule') async deleteEmployeeSchedule( profileId: AssistantProfileId, scheduleId: string, expectedUpdatedAt?: string | null, ): Promise<void>
+
+/**
+ * Execute one due scheduled occurrence through the durable claim-before-dispatch ledger.
+ * @param context - occurrence context from ScheduleService.
+ * @param signal - optional cancellation signal.
+ * @param crashHook - optional crash checkpoint for recovery tests.
+ * @returns delivery receipt or honest non-delivery outcome.
+ */
+async dispatchScheduledOccurrence( context: EmployeeScheduleDispatchContext, signal?: AbortSignal, crashHook?: ScheduleDispatchCrashHook, ): Promise<EmployeeScheduleDispatchResult>
+
+/**
+ * Reconcile interrupted in-flight scheduled occurrence claims after startup or reload.
+ */
+async reconcileScheduleOccurrences(): Promise<void>
 
 /**
  * Flush in-memory cursors and round journal to disk and close catalog if held.
