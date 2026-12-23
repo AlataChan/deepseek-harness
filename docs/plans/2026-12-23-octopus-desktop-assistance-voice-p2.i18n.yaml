@@ -1,0 +1,58 @@
+# Bilingual-pair consistency record for 2026-12-23-octopus-desktop-assistance-voice-p2.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-12-23-octopus-desktop-assistance-voice-p2.md
+/octopus-voice-and-interactive-desktop-assistance-design-plan:
+  en: 170b0f2a601dbd84
+  zh: 8c9edd549a49c5d3
+/octopus-voice-and-interactive-desktop-assistance-design-plan/summary:
+  en: 1fabc7852fab072c
+  zh: 8f9f34a36f2be74c
+/octopus-voice-and-interactive-desktop-assistance-design-plan/end-to-end-voice-workflow-in-two-modes:
+  en: c6ec1bf8a71b5855
+  zh: 70092dac9812500f
+/octopus-voice-and-interactive-desktop-assistance-design-plan/architecture-and-capability-ownership:
+  en: aff4c96703952aad
+  zh: bd69b544decb5427
+/octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states:
+  en: a40d3903450cbe26
+  zh: ebe4a3417fa526aa
+/octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/bounded-local-audio-capture-and-transcription:
+  en: f84f4a99026099f0
+  zh: ddf44df26d923bae
+/octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/helper-to-worker-multi-turn-framing:
+  en: 8f7983d5a1568ae2
+  zh: 27df374a9db1a86c
+/octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/immutable-paired-session-scope-across-follow-up-turns:
+  en: 8a30a5578f02041e
+  zh: 74cc3be45693b3b0
+/octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/spoken-feedback-and-barge-in-rules:
+  en: 5f70ae29068e1033
+  zh: 4f73b5af2796fc85
+/octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/paired-session-state-machine:
+  en: 086889f7499c940d
+  zh: 5ba3441969e40659
+/octopus-voice-and-interactive-desktop-assistance-design-plan/guarded-ui-actions-and-high-impact-firewall:
+  en: 0445c5aa225cf13a
+  zh: 8b43b8912809a8e7
+/octopus-voice-and-interactive-desktop-assistance-design-plan/guarded-ui-actions-and-high-impact-firewall/perform-ui-action-tool-specification:
+  en: e81c3bb25bf47cb7
+  zh: 6815303e9878fa16
+/octopus-voice-and-interactive-desktop-assistance-design-plan/guarded-ui-actions-and-high-impact-firewall/deterministic-high-impact-action-firewall:
+  en: e258469a9cbcfd14
+  zh: e7d5fb3e5e33488b
+/octopus-voice-and-interactive-desktop-assistance-design-plan/privacy-permissions-and-configuration:
+  en: 7ac9fb94cbe0afc9
+  zh: 0e75f321a18572e3
+/octopus-voice-and-interactive-desktop-assistance-design-plan/privacy-permissions-and-configuration/four-permission-degradation-matrix:
+  en: bb5ba01c9d97391e
+  zh: d239b4ccee9f4d2f
+/octopus-voice-and-interactive-desktop-assistance-design-plan/privacy-permissions-and-configuration/sealed-policy-configuration-additions:
+  en: 65a6224dfb776117
+  zh: e21984a232ee587e
+/octopus-voice-and-interactive-desktop-assistance-design-plan/staged-delivery-and-acceptance:
+  en: a9e8eb7269a819ae
+  zh: 58bc42853505c1d6
+/octopus-voice-and-interactive-desktop-assistance-design-plan/staged-delivery-and-acceptance/release-verification-gates:
+  en: b3893741916406f2
+  zh: 7a3bff07ac2b5e40
