@@ -103,6 +103,10 @@ import {
   type CreateEmployeeScheduleRequest,
   type EmployeeScheduleItemView,
   type EmployeeWorkbenchSnapshot,
+  type SanitizedEmployeeTemplate,
+  type EmployeeOrgHandoffRecord,
+  type CreateEmployeeOrgHandoffRequest,
+  type ResolveEmployeeOrgHandoffShareResult,
 } from './types.ts'
 import { readPersistedSession } from './persisted.ts'
 import {
@@ -145,6 +149,7 @@ import {
   capabilityPolicySchema,
   employeeScheduleBindingSchema,
   employeeScheduleOccurrenceClaimSchema,
+  employeeOrgHandoffSchema,
 } from './schema.ts'
 import {
   CatalogAlreadyOwnedError,
@@ -219,6 +224,12 @@ import {
   type StructuralScheduleEntry,
   type StructuralScheduleService,
 } from './workbench.ts'
+import {
+  OrganizationHandoffCoordinator,
+  sanitizeEmployeeTemplate,
+  type OrgHandoffAuthorizationCheck,
+  type OrganizationHandoffHost,
+} from './org-handoff.ts'
 
 export type * from './types.ts'
 export type { TeamView as AgentTeamView } from '@deepseek-ai/dsh-experimental-agent-team'
@@ -263,6 +274,7 @@ export {
   capabilityPolicySchema,
   employeeScheduleBindingSchema,
   employeeScheduleOccurrenceClaimSchema,
+  employeeOrgHandoffSchema,
 }
 export {
   CatalogAlreadyOwnedError,
@@ -336,6 +348,12 @@ export {
   type ScheduleDispatchCrashHook,
   type StructuralScheduleEntry,
   type StructuralScheduleService,
+}
+export {
+  OrganizationHandoffCoordinator,
+  sanitizeEmployeeTemplate,
+  type OrgHandoffAuthorizationCheck,
+  type OrganizationHandoffHost,
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -554,9 +572,12 @@ export class AssistantService extends TypertRemoteService {
   private readonly memories = new Map<MemoryEntryId, MemoryEntry>()
   private readonly scheduleBindings = new Map<string, EmployeeScheduleBinding>()
   private readonly scheduleOccurrences = new Map<string, EmployeeScheduleOccurrenceClaim>()
+  private readonly orgHandoffs = new Map<string, EmployeeOrgHandoffRecord>()
   private scheduleDispatchSuspendedOverride?: boolean | undefined
   /** Optional hook overriding workspace authorization for scheduled employee runs (used in tests). */
   public isWorkspacePathAuthorized?: ((workspacePath: string, profileId: AssistantProfileId) => boolean) | undefined
+  /** Optional hook overriding organization handoff authorization at handoff & delivery (used in tests). */
+  public isOrgHandoffAuthorized?: ((check: OrgHandoffAuthorizationCheck) => Promise<boolean> | boolean) | undefined
 
   private readonly capturedRoutes = new Map<string, CapturedRoute>()
   private readonly stepMessages = new Map<string, readonly UserMessage[]>()
@@ -585,6 +606,9 @@ export class AssistantService extends TypertRemoteService {
 
   /** Coordinator providing cold-safe employee workbench, durable schedule dispatch, and access views. */
   public readonly workbench: EmployeeWorkbenchCoordinator
+
+  /** Coordinator providing sanitized template export and cross-member organization handoffs. */
+  public readonly orgHandoffsCoordinator: OrganizationHandoffCoordinator
 
   /** Active persistent catalog instance if opened or attached. */
   public catalog?: AssistantCatalog | undefined
@@ -691,6 +715,16 @@ export class AssistantService extends TypertRemoteService {
       claimScheduleOccurrence: claim => this.claimScheduleOccurrence(claim),
       settleScheduleOccurrence: (key, patch) => this.settleScheduleOccurrence(key, patch),
       isWorkspacePathAuthorized: (workspacePath, profileId) => this.isWorkspacePathAuthorized?.(workspacePath, profileId) ?? true,
+      listOrgHandoffsSync: profileId => this.listOrgHandoffsSync(profileId),
+    })
+    this.orgHandoffsCoordinator = new OrganizationHandoffCoordinator({
+      ctx,
+      ensureCatalogReady: async () => { await this.ensureCatalogOpen() },
+      getProfileSync: id => this.getProfileSync(id),
+      getOrgHandoffSync: handoffId => this.getOrgHandoffSync(handoffId),
+      listOrgHandoffsSync: profileId => this.listOrgHandoffsSync(profileId),
+      putOrgHandoff: record => this.putOrgHandoff(record),
+      isOrgHandoffAuthorized: check => this.isOrgHandoffAuthorized?.(check) ?? true,
     })
     installRouteOverride(ctx, this)
     this.roleInstaller = installRoleInjection(ctx, this)
@@ -1098,6 +1132,10 @@ export class AssistantService extends TypertRemoteService {
     const scheduleOccurrences = this.catalog.listScheduleOccurrenceClaims()
     for (const claim of scheduleOccurrences) {
       this.scheduleOccurrences.set(claim.key, claim)
+    }
+    const orgHandoffs = this.catalog.listOrgHandoffs()
+    for (const handoff of orgHandoffs) {
+      this.orgHandoffs.set(handoff.handoffId, handoff)
     }
     this.workbench.markCatalogReloaded()
   }
@@ -6759,6 +6797,99 @@ export class AssistantService extends TypertRemoteService {
    */
   async reconcileScheduleOccurrences(): Promise<void> {
     await this.workbench.reconcileScheduleOccurrences()
+  }
+
+  /**
+   * Read one cross-member organization handoff record synchronously.
+   * @param handoffId - handoff identifier.
+   * @returns handoff record if present.
+   */
+  getOrgHandoffSync(handoffId: string): EmployeeOrgHandoffRecord | undefined {
+    return this.catalog?.getOrgHandoff(handoffId) ?? this.orgHandoffs.get(handoffId)
+  }
+
+  /**
+   * List cross-member organization handoffs synchronously.
+   * @param profileId - optional requester or assignee profile filter.
+   * @returns matching handoff records sorted newest-updated first.
+   */
+  listOrgHandoffsSync(profileId?: AssistantProfileId): readonly EmployeeOrgHandoffRecord[] {
+    if (this.catalog) return this.catalog.listOrgHandoffs(profileId)
+    const all = [...this.orgHandoffs.values()]
+    const filtered = profileId === undefined
+      ? all
+      : all.filter(rec => rec.assignee.employeeId === profileId || rec.requester.employeeId === profileId)
+    return filtered.sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  /**
+   * Persist or update one cross-member organization handoff record.
+   * @param record - handoff record to persist.
+   * @returns persisted handoff record.
+   */
+  async putOrgHandoff(record: EmployeeOrgHandoffRecord): Promise<EmployeeOrgHandoffRecord> {
+    const cat = await this.ensureCatalogOpen()
+    if (cat) {
+      const saved = await cat.putOrgHandoff(record)
+      this.orgHandoffs.set(saved.handoffId, saved)
+      return saved
+    }
+    this.orgHandoffs.set(record.handoffId, record)
+    return record
+  }
+
+  /**
+   * Export one employee profile as a sanitized shareable template without private memory,
+   * credentials, or local workspace folder access.
+   * @param profileId - source employee profile identifier.
+   * @returns sanitized shareable employee template.
+   */
+  @Remote('exportEmployeeTemplate')
+  async exportEmployeeTemplate(profileId: AssistantProfileId): Promise<SanitizedEmployeeTemplate> {
+    return await this.orgHandoffsCoordinator.exportEmployeeTemplate(profileId)
+  }
+
+  /**
+   * Create one cross-member organization handoff with handoff-time access validation.
+   * @param request - handoff requester, assignee, task, permitted inputs, and destination.
+   * @returns persisted handoff record.
+   */
+  @Remote('createEmployeeOrgHandoff')
+  async createEmployeeOrgHandoff(request: CreateEmployeeOrgHandoffRequest): Promise<EmployeeOrgHandoffRecord> {
+    return await this.orgHandoffsCoordinator.createEmployeeOrgHandoff(request)
+  }
+
+  /**
+   * Record one completed organization handoff result awaiting explicit share choice.
+   * @param handoffId - handoff identifier.
+   * @param resultSummary - sanitized result summary.
+   * @param callerOrganizationId - caller organization ID for isolation enforcement.
+   * @returns updated handoff record awaiting share choice.
+   */
+  @Remote('recordEmployeeOrgHandoffResult')
+  async recordEmployeeOrgHandoffResult(
+    handoffId: string,
+    resultSummary: string,
+    callerOrganizationId: string,
+  ): Promise<EmployeeOrgHandoffRecord> {
+    return await this.orgHandoffsCoordinator.recordEmployeeOrgHandoffResult(handoffId, resultSummary, callerOrganizationId)
+  }
+
+  /**
+   * Resolve the explicit result-sharing choice (`share` or `withhold`) with delivery-time
+   * access recheck and at-most-once delivery on retries.
+   * @param handoffId - handoff identifier.
+   * @param choice - explicit choice to share or withhold the result.
+   * @param callerOrganizationId - caller organization ID for isolation enforcement.
+   * @returns updated handoff record and duplicate-suppression flag.
+   */
+  @Remote('resolveEmployeeOrgHandoffShare')
+  async resolveEmployeeOrgHandoffShare(
+    handoffId: string,
+    choice: 'share' | 'withhold',
+    callerOrganizationId: string,
+  ): Promise<ResolveEmployeeOrgHandoffShareResult> {
+    return await this.orgHandoffsCoordinator.resolveEmployeeOrgHandoffShare(handoffId, choice, callerOrganizationId)
   }
 
   /**

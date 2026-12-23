@@ -31,6 +31,7 @@ import {
   type EmployeeAccessSummary,
   type EmployeeActiveTaskItem,
   type EmployeeChannelAccessView,
+  type EmployeeOrgHandoffRecord,
   type EmployeePendingConfirmationItem,
   type EmployeeRecentResultItem,
   type EmployeeScheduleBinding,
@@ -224,6 +225,8 @@ export interface EmployeeWorkbenchHost {
   ): Promise<EmployeeScheduleOccurrenceClaim>
   /** Optional authorization hook for testing revoked workspace access on scheduled runs. */
   isWorkspacePathAuthorized?: ((workspacePath: string, profileId: AssistantProfileId) => boolean) | undefined
+  /** List cross-member organization handoffs involving one employee profile. */
+  listOrgHandoffsSync?: ((profileId?: AssistantProfileId) => readonly EmployeeOrgHandoffRecord[]) | undefined
 }
 
 /** Deterministic crash-injection checkpoints used by crash-recovery tests. */
@@ -1231,6 +1234,7 @@ export class EmployeeWorkbenchCoordinator {
       recentResults: recentResults.slice(0, MAX_RECENT_RESULTS),
       schedules,
       access,
+      orgHandoffs: this.host.listOrgHandoffsSync?.(profileId) ?? [],
     }
   }
 

@@ -1057,4 +1057,94 @@ export interface EmployeeWorkbenchSnapshot {
   readonly recentResults: readonly EmployeeRecentResultItem[]
   readonly schedules: readonly EmployeeScheduleItemView[]
   readonly access: EmployeeAccessSummary
+  readonly orgHandoffs: readonly EmployeeOrgHandoffRecord[]
+}
+
+/**
+ * Sanitized shareable employee template stripped of private memory, credentials,
+ * local workspace folder paths, and session bindings.
+ */
+export interface SanitizedEmployeeTemplate {
+  readonly name: string
+  readonly responsibility: string
+  readonly instructions?: string | undefined
+  readonly avatar?: string | undefined
+}
+
+/** Permitted input artifact or redacted excerpt attached to one cross-member organization handoff. */
+export interface EmployeeOrgHandoffPermittedInput {
+  readonly label: string
+  readonly sha256?: string | undefined
+  readonly excerpt?: string | undefined
+}
+
+/** Target destination where an explicitly shared cross-member handoff result is delivered. */
+export interface EmployeeOrgHandoffDestination {
+  readonly kind: 'requester_inbox' | 'project_publication'
+  readonly destinationId: string
+  readonly projectCode?: string | undefined
+}
+
+/** Explicit result-sharing choice required before a completed handoff leaves the assignee. */
+export type EmployeeOrgHandoffShareChoice = 'pending_choice' | 'explicitly_shared' | 'withheld'
+
+/** Lifecycle state of one cross-member organization handoff. */
+export type EmployeeOrgHandoffState =
+  | 'handed_off'
+  | 'completed_pending_share_choice'
+  | 'delivered'
+  | 'withheld'
+  | 'revoked'
+
+/**
+ * Durable record for one cross-member organization handoff strictly separated from
+ * local standing-team delegation (`GroupRoundScheduler` / `DispatchOwnershipManager`).
+ */
+export interface EmployeeOrgHandoffRecord {
+  readonly handoffId: string
+  readonly organizationId: string
+  readonly requester: {
+    readonly memberId: string
+    readonly employeeId?: AssistantProfileId | undefined
+  }
+  readonly assignee: {
+    readonly memberId: string
+    readonly employeeId: AssistantProfileId
+  }
+  readonly task: string
+  readonly permittedInputs: readonly EmployeeOrgHandoffPermittedInput[]
+  readonly resultDestination: EmployeeOrgHandoffDestination
+  /** Stable idempotency key (`handoff:<handoffId>`) linking to `CloudProjectPublicationRecordClient`. */
+  readonly deliveryKey: string
+  readonly state: EmployeeOrgHandoffState
+  readonly shareChoice: EmployeeOrgHandoffShareChoice
+  readonly resultSummary?: string | undefined
+  readonly linkedPublicationId?: string | undefined
+  readonly deliveredReceiptId?: string | undefined
+  readonly denialReason?: string | undefined
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+/** Input payload for staging one cross-member organization handoff. */
+export interface CreateEmployeeOrgHandoffRequest {
+  readonly handoffId?: string | undefined
+  readonly organizationId: string
+  readonly requester: {
+    readonly memberId: string
+    readonly employeeId?: AssistantProfileId | undefined
+  }
+  readonly assignee: {
+    readonly memberId: string
+    readonly employeeId: AssistantProfileId
+  }
+  readonly task: string
+  readonly permittedInputs?: readonly EmployeeOrgHandoffPermittedInput[] | undefined
+  readonly resultDestination: EmployeeOrgHandoffDestination
+}
+
+/** Outcome of resolving the explicit result-sharing choice for a completed handoff. */
+export interface ResolveEmployeeOrgHandoffShareResult {
+  readonly record: EmployeeOrgHandoffRecord
+  readonly duplicateSuppressed: boolean
 }

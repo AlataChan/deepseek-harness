@@ -408,8 +408,9 @@ isScheduleDispatchSuspended(): boolean
 /**
  * Toggle scheduled employee dispatch suspension without deleting schedules or pending confirmations.
  * @param suspended - true to suppress scheduled dispatches; false to resume normal dispatch.
+ * @returns resolved promise after toggling suspension state.
  */
-@Remote('setScheduleDispatchSuspended') async setScheduleDispatchSuspended(suspended: boolean): Promise<void>
+@Remote('setScheduleDispatchSuspended') setScheduleDispatchSuspended(suspended: boolean): Promise<void>
 
 /**
  * Resolve configured explicit local IM profile bindings.
@@ -1736,6 +1737,61 @@ async dispatchScheduledOccurrence( context: EmployeeScheduleDispatchContext, sig
  * Reconcile interrupted in-flight scheduled occurrence claims after startup or reload.
  */
 async reconcileScheduleOccurrences(): Promise<void>
+
+/**
+ * Read one cross-member organization handoff record synchronously.
+ * @param handoffId - handoff identifier.
+ * @returns handoff record if present.
+ */
+getOrgHandoffSync(handoffId: string): EmployeeOrgHandoffRecord | undefined
+
+/**
+ * List cross-member organization handoffs synchronously.
+ * @param profileId - optional requester or assignee profile filter.
+ * @returns matching handoff records sorted newest-updated first.
+ */
+listOrgHandoffsSync(profileId?: AssistantProfileId): readonly EmployeeOrgHandoffRecord[]
+
+/**
+ * Persist or update one cross-member organization handoff record.
+ * @param record - handoff record to persist.
+ * @returns persisted handoff record.
+ */
+async putOrgHandoff(record: EmployeeOrgHandoffRecord): Promise<EmployeeOrgHandoffRecord>
+
+/**
+ * Export one employee profile as a sanitized shareable template without private memory,
+ * credentials, or local workspace folder access.
+ * @param profileId - source employee profile identifier.
+ * @returns sanitized shareable employee template.
+ */
+@Remote('exportEmployeeTemplate') async exportEmployeeTemplate(profileId: AssistantProfileId): Promise<SanitizedEmployeeTemplate>
+
+/**
+ * Create one cross-member organization handoff with handoff-time access validation.
+ * @param request - handoff requester, assignee, task, permitted inputs, and destination.
+ * @returns persisted handoff record.
+ */
+@Remote('createEmployeeOrgHandoff') async createEmployeeOrgHandoff(request: CreateEmployeeOrgHandoffRequest): Promise<EmployeeOrgHandoffRecord>
+
+/**
+ * Record one completed organization handoff result awaiting explicit share choice.
+ * @param handoffId - handoff identifier.
+ * @param resultSummary - sanitized result summary.
+ * @param callerOrganizationId - caller organization ID for isolation enforcement.
+ * @returns updated handoff record awaiting share choice.
+ */
+@Remote('recordEmployeeOrgHandoffResult') async recordEmployeeOrgHandoffResult( handoffId: string, resultSummary: string, callerOrganizationId: string, ): Promise<EmployeeOrgHandoffRecord>
+
+/**
+ * Resolve the explicit result-sharing choice (`share` or `withhold`) with delivery-time
+ * access recheck and at-most-once delivery on retries.
+ * @param handoffId - handoff identifier.
+ * @param choice - explicit choice to share or withhold the result.
+ * @param callerOrganizationId - caller organization ID for isolation enforcement.
+ * @returns updated handoff record and duplicate-suppression flag.
+ */
+@Remote('resolveEmployeeOrgHandoffShare') async resolveEmployeeOrgHandoffShare( handoffId: string, choice: 'share' | 'withhold', callerOrganizationId: string, ): Promise<ResolveEmployeeOrgHandoffShareResult>
 
 /**
  * Flush in-memory cursors and round journal to disk and close catalog if held.

@@ -28,6 +28,7 @@ import {
   type MemoryScope,
   type EmployeeScheduleBinding,
   type EmployeeScheduleOccurrenceClaim,
+  type EmployeeOrgHandoffRecord,
 } from './types.ts'
 
 /** Zod schema for capability policy. */
@@ -346,10 +347,76 @@ export const employeeScheduleOccurrenceClaimSchema: z.ZodType<EmployeeScheduleOc
   ...(val.settledAt !== undefined ? { settledAt: val.settledAt } : {}),
 }))
 
+/** Zod validation schema for one cross-member organization handoff record. */
+export const employeeOrgHandoffSchema: z.ZodType<EmployeeOrgHandoffRecord> = z.object({
+  handoffId: z.string().min(1),
+  organizationId: z.string().min(1),
+  requester: z.object({
+    memberId: z.string().min(1),
+    employeeId: z.string().min(1).transform(AssistantProfileId).optional(),
+  }),
+  assignee: z.object({
+    memberId: z.string().min(1),
+    employeeId: z.string().min(1).transform(AssistantProfileId),
+  }),
+  task: z.string().min(1),
+  permittedInputs: z.array(z.object({
+    label: z.string().min(1),
+    sha256: z.string().min(1).optional(),
+    excerpt: z.string().optional(),
+  })),
+  resultDestination: z.object({
+    kind: z.enum(['requester_inbox', 'project_publication']),
+    destinationId: z.string().min(1),
+    projectCode: z.string().min(1).optional(),
+  }),
+  deliveryKey: z.string().min(1),
+  state: z.enum(['handed_off', 'completed_pending_share_choice', 'delivered', 'withheld', 'revoked']),
+  shareChoice: z.enum(['pending_choice', 'explicitly_shared', 'withheld']),
+  resultSummary: z.string().optional(),
+  linkedPublicationId: z.string().min(1).optional(),
+  deliveredReceiptId: z.string().min(1).optional(),
+  denialReason: z.string().optional(),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+}).transform(val => ({
+  handoffId: val.handoffId,
+  organizationId: val.organizationId,
+  requester: {
+    memberId: val.requester.memberId,
+    ...(val.requester.employeeId !== undefined ? { employeeId: val.requester.employeeId } : {}),
+  },
+  assignee: {
+    memberId: val.assignee.memberId,
+    employeeId: val.assignee.employeeId,
+  },
+  task: val.task,
+  permittedInputs: val.permittedInputs.map(input => ({
+    label: input.label,
+    ...(input.sha256 !== undefined ? { sha256: input.sha256 } : {}),
+    ...(input.excerpt !== undefined ? { excerpt: input.excerpt } : {}),
+  })),
+  resultDestination: {
+    kind: val.resultDestination.kind,
+    destinationId: val.resultDestination.destinationId,
+    ...(val.resultDestination.projectCode !== undefined ? { projectCode: val.resultDestination.projectCode } : {}),
+  },
+  deliveryKey: val.deliveryKey,
+  state: val.state,
+  shareChoice: val.shareChoice,
+  ...(val.resultSummary !== undefined ? { resultSummary: val.resultSummary } : {}),
+  ...(val.linkedPublicationId !== undefined ? { linkedPublicationId: val.linkedPublicationId } : {}),
+  ...(val.deliveredReceiptId !== undefined ? { deliveredReceiptId: val.deliveredReceiptId } : {}),
+  ...(val.denialReason !== undefined ? { denialReason: val.denialReason } : {}),
+  createdAt: val.createdAt,
+  updatedAt: val.updatedAt,
+}))
+
 /**
  * Storage domain spec for the assistants catalog (`~/.dsh/storages/assistants.json`).
- * Retains `version: 1` so pre-P1 catalogs open with empty `schedule_bindings` and `schedule_occurrences`
- * tables automatically and P0 rollback readers ignore the additive tables without version mismatch.
+ * Retains `version: 1` so pre-P1/P2 catalogs open with empty `schedule_bindings`,
+ * `schedule_occurrences`, and `org_handoffs` tables automatically and P0 rollback readers
+ * ignore the additive tables without version mismatch.
  */
 export const assistantsDomainSpec = defineDomain({
   name: 'assistants',
@@ -365,5 +432,6 @@ export const assistantsDomainSpec = defineDomain({
     memory: domainTable<MemoryEntryId, MemoryEntry>(memoryEntrySchema),
     schedule_bindings: domainTable<string, EmployeeScheduleBinding>(employeeScheduleBindingSchema),
     schedule_occurrences: domainTable<string, EmployeeScheduleOccurrenceClaim>(employeeScheduleOccurrenceClaimSchema),
+    org_handoffs: domainTable<string, EmployeeOrgHandoffRecord>(employeeOrgHandoffSchema),
   },
 })

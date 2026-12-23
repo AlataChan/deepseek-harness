@@ -949,7 +949,7 @@ export interface Config {
 
 - `inject`: `storageDomain` · `storage`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/experimental/assistant-registry/src/index.ts:371`](../packages/experimental/assistant-registry/src/index.ts)
+- `source`: [`packages/experimental/assistant-registry/src/index.ts:389`](../packages/experimental/assistant-registry/src/index.ts)
 
 ```ts config-catalog
 /** Deployment configuration for assistant registry. */

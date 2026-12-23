@@ -8,6 +8,8 @@ import type {
   AssistantProfileId,
   CreateEmployeeScheduleRequest,
   EmployeeChannelAccessView,
+  EmployeeOrgHandoffRecord,
+  EmployeeOrgHandoffState,
   EmployeePendingConfirmationItem,
   EmployeeScheduleDestinationKind,
   EmployeeScheduleItemView,
@@ -15,6 +17,7 @@ import type {
   EmployeeScheduleTimingInput,
   EmployeeWorkbenchSnapshot,
   PreviewEmployeeScheduleRequest,
+  ResolveEmployeeOrgHandoffShareResult,
 } from '@deepseek-ai/dsh-experimental-assistant-registry/types'
 import type { AssistantLocaleKey } from './locales.ts'
 import { defaultLocalTimeZone, defaultTomorrowDate } from './workbench-defaults.ts'
@@ -48,6 +51,14 @@ export interface EmployeeWorkbenchPanelProps {
     | undefined
   /** Open a bound session directly when the user acts on a confirmation, task, or result. */
   onOpenSession?: ((sessionId: SessionId) => void) | undefined
+  /** Resolve an explicit result-sharing choice for one completed cross-member organization handoff. */
+  onResolveOrgHandoffShare?:
+    | ((
+      handoffId: string,
+      choice: 'share' | 'withhold',
+      callerOrganizationId: string,
+    ) => Promise<ResolveEmployeeOrgHandoffShareResult>)
+    | undefined
   /** Assistants namespace translator. */
   t: (key: AssistantLocaleKey) => string
 }
@@ -72,6 +83,16 @@ function destinationLabelKey(kind: EmployeeScheduleDestinationKind): AssistantLo
   return kind === 'new' ? 'workbenchScheduleDestNewConv' : 'workbenchScheduleDestEmployeeConv'
 }
 
+function handoffStateLocaleKey(state: EmployeeOrgHandoffState): AssistantLocaleKey {
+  switch (state) {
+    case 'handed_off': return 'workbenchHandoffStateHandedOff'
+    case 'completed_pending_share_choice': return 'workbenchHandoffStatePendingChoice'
+    case 'delivered': return 'workbenchHandoffStateDelivered'
+    case 'withheld': return 'workbenchHandoffStateWithheld'
+    case 'revoked': return 'workbenchHandoffStateRevoked'
+  }
+}
+
 /**
  * Employee workbench tab rendering pending confirmations first, active tasks, recent results,
  * preview-gated scheduled work, and verifiable capability/channel access.
@@ -86,6 +107,7 @@ export function EmployeeWorkbenchPanel({
   onSetScheduleActive,
   onDeleteSchedule,
   onOpenSession,
+  onResolveOrgHandoffShare,
   t,
 }: EmployeeWorkbenchPanelProps) {
   const [snapshot, setSnapshot] = useState<EmployeeWorkbenchSnapshot | null>(null)
@@ -109,6 +131,8 @@ export function EmployeeWorkbenchPanel({
   const [scheduleBusy, setScheduleBusy] = useState(false)
   const [scheduleError, setScheduleError] = useState<string | null>(null)
   const [mutatingScheduleId, setMutatingScheduleId] = useState<string | null>(null)
+  const [mutatingHandoffId, setMutatingHandoffId] = useState<string | null>(null)
+  const [handoffError, setHandoffError] = useState<string | null>(null)
 
   const mountedRef = useRef(true)
   const requestSeqRef = useRef(0)
@@ -277,6 +301,22 @@ export function EmployeeWorkbenchPanel({
       if (mountedRef.current) setScheduleError(t('operationFailed'))
     } finally {
       if (mountedRef.current) setMutatingScheduleId(null)
+    }
+  }
+
+  const handleResolveOrgHandoff = async (handoff: EmployeeOrgHandoffRecord, choice: 'share' | 'withhold') => {
+    if (!onResolveOrgHandoffShare || mutatingHandoffId !== null) return
+    setMutatingHandoffId(handoff.handoffId)
+    setHandoffError(null)
+    try {
+      await onResolveOrgHandoffShare(handoff.handoffId, choice, handoff.organizationId)
+      if (mountedRef.current) await fetchSnapshot(false)
+    } catch (error) {
+      if (mountedRef.current) {
+        setHandoffError(error instanceof Error && error.message ? error.message : t('operationFailed'))
+      }
+    } finally {
+      if (mountedRef.current) setMutatingHandoffId(null)
     }
   }
 
@@ -820,6 +860,61 @@ export function EmployeeWorkbenchPanel({
           </div>
         </div>
       </section>
+
+      {snapshot.orgHandoffs.length > 0 && (
+        <section className={css.workbenchSection} data-testid="workbench-section-org-handoffs">
+          <div className={css.workbenchSectionHeader}>
+            <span className={css.groupTitle}>{t('workbenchSectionOrgHandoffs')}</span>
+            <span className={css.badge}>{snapshot.orgHandoffs.length}</span>
+          </div>
+          {handoffError && <div className={css.alert} role="alert">{handoffError}</div>}
+          <div className={css.workbenchList}>
+            {snapshot.orgHandoffs.map(handoff => (
+              <div
+                key={handoff.handoffId}
+                className={css.workbenchItem}
+                data-testid={`workbench-handoff-${handoff.handoffId}`}
+              >
+                <div className={css.workbenchItemTop}>
+                  <p className={css.workbenchItemTitle}>{handoff.task}</p>
+                  <span className={handoff.state === 'revoked' ? css.warnBadge : css.badge}>
+                    {t(handoffStateLocaleKey(handoff.state))}
+                  </span>
+                </div>
+                <div className={css.workbenchItemMeta}>
+                  <span>{t('workbenchHandoffRequester')}: {handoff.requester.memberId}</span>
+                  <span>{t('workbenchHandoffAssignee')}: {handoff.assignee.memberId}</span>
+                  <span>{t('workbenchHandoffInputs')}: {handoff.permittedInputs.length}</span>
+                  <span>{t('workbenchHandoffDestination')}: {handoff.resultDestination.destinationId}</span>
+                </div>
+                {handoff.resultSummary && <p className={css.workbenchItemBody}>{handoff.resultSummary}</p>}
+                {handoff.state === 'completed_pending_share_choice' && onResolveOrgHandoffShare && (
+                  <div className={css.workbenchItemActions}>
+                    <button
+                      type="button"
+                      className={css.secondaryButton}
+                      data-testid={`handoff-withhold-${handoff.handoffId}`}
+                      disabled={mutatingHandoffId !== null}
+                      onClick={() => { void handleResolveOrgHandoff(handoff, 'withhold') }}
+                    >
+                      {t('workbenchHandoffWithhold')}
+                    </button>
+                    <button
+                      type="button"
+                      className={css.primaryButton}
+                      data-testid={`handoff-share-${handoff.handoffId}`}
+                      disabled={mutatingHandoffId !== null}
+                      onClick={() => { void handleResolveOrgHandoff(handoff, 'share') }}
+                    >
+                      {t('workbenchHandoffShareConfirm')}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   )
 }

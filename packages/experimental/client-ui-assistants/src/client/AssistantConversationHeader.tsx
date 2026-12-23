@@ -16,6 +16,7 @@ import type {
   MemoryEntryId,
   MemoryScope,
   PreviewEmployeeScheduleRequest,
+  ResolveEmployeeOrgHandoffShareResult,
   UpdateAssistantProfileOptions,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -60,6 +61,13 @@ export interface AssistantConversationHeaderInjected {
     | ((profileId: AssistantProfileId, scheduleId: string, expectedUpdatedAt?: string | null) => Promise<void>)
     | undefined
   onOpenSession?: ((sessionId: SessionId) => void) | undefined
+  onResolveOrgHandoffShare?:
+    | ((
+      handoffId: string,
+      choice: 'share' | 'withhold',
+      callerOrganizationId: string,
+    ) => Promise<ResolveEmployeeOrgHandoffShareResult>)
+    | undefined
 }
 
 /** Component props for AssistantConversationHeader. */
@@ -100,6 +108,7 @@ export function AssistantConversationHeader({
   onSetScheduleActive,
   onDeleteSchedule,
   onOpenSession,
+  onResolveOrgHandoffShare,
 }: AssistantConversationHeaderProps) {
   const changes = bindingChanges ?? noBindingChanges
   const bindingRevision = useSyncExternalStore(changes.subscribe, changes.getSnapshot)
@@ -282,6 +291,7 @@ export function AssistantConversationHeader({
         onSetScheduleActive={onSetScheduleActive}
         onDeleteSchedule={onDeleteSchedule}
         onOpenSession={onOpenSession}
+        onResolveOrgHandoffShare={onResolveOrgHandoffShare}
         t={t}
       />
     </div>

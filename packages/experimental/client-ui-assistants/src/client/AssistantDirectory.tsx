@@ -16,6 +16,7 @@ import type {
   MemoryEntryId,
   MemoryScope,
   PreviewEmployeeScheduleRequest,
+  ResolveEmployeeOrgHandoffShareResult,
   TeamDefinition,
   TeamDefinitionId,
   TeamSeat,
@@ -99,6 +100,13 @@ export interface AssistantDirectoryInjected {
     | ((profileId: AssistantProfileId, scheduleId: string, expectedUpdatedAt?: string | null) => Promise<void>)
     | undefined
   onOpenSession?: ((sessionId: SessionId) => void) | undefined
+  onResolveOrgHandoffShare?:
+    | ((
+      handoffId: string,
+      choice: 'share' | 'withhold',
+      callerOrganizationId: string,
+    ) => Promise<ResolveEmployeeOrgHandoffShareResult>)
+    | undefined
 }
 
 const noTeamRequest = { subscribe: (_listener: () => void) => () => {}, getSnapshot: () => undefined }
@@ -160,6 +168,7 @@ export function AssistantDirectory({
   onSetScheduleActive,
   onDeleteSchedule,
   onOpenSession,
+  onResolveOrgHandoffShare,
 }: AssistantDirectoryProps) {
   const requestedTeam = useSyncExternalStore((teamRequest ?? noTeamRequest).subscribe, (teamRequest ?? noTeamRequest).getSnapshot)
   useEffect(() => {
@@ -909,6 +918,7 @@ export function AssistantDirectory({
           onSetScheduleActive={onSetScheduleActive}
           onDeleteSchedule={onDeleteSchedule}
           onOpenSession={onOpenSession}
+          onResolveOrgHandoffShare={onResolveOrgHandoffShare}
           renderActions={renderSlot
             ? () => renderSlot('assistants.detail.actions', {
               profileId: detailProfile.id,

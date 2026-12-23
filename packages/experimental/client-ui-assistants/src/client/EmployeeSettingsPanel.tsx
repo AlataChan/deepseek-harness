@@ -17,6 +17,7 @@ import type {
   MemoryEntryId,
   MemoryScope,
   PreviewEmployeeScheduleRequest,
+  ResolveEmployeeOrgHandoffShareResult,
   REVISION_CONFLICT_CODE,
   UpdateAssistantProfileOptions,
 } from '@deepseek-ai/dsh-experimental-assistant-registry/types'
@@ -99,6 +100,14 @@ export interface EmployeeSettingsPanelProps {
     | undefined
   /** Open a bound session directly from the workbench. */
   onOpenSession?: ((sessionId: SessionId) => void) | undefined
+  /** Resolve an explicit result-sharing choice for one completed organization handoff. */
+  onResolveOrgHandoffShare?:
+    | ((
+      handoffId: string,
+      choice: 'share' | 'withhold',
+      callerOrganizationId: string,
+    ) => Promise<ResolveEmployeeOrgHandoffShareResult>)
+    | undefined
   /** Initial active tab (defaults to `settings`). */
   initialTab?: 'settings' | 'workbench' | undefined
   /** Assistants namespace translator. */
@@ -167,6 +176,7 @@ export function EmployeeSettingsPanel({
   onSetScheduleActive,
   onDeleteSchedule,
   onOpenSession,
+  onResolveOrgHandoffShare,
   initialTab = 'settings',
   t,
 }: EmployeeSettingsPanelProps) {
@@ -640,6 +650,7 @@ export function EmployeeSettingsPanel({
           onSetScheduleActive={onSetScheduleActive}
           onDeleteSchedule={onDeleteSchedule}
           onOpenSession={onOpenSession}
+          onResolveOrgHandoffShare={onResolveOrgHandoffShare}
           t={t}
         />
       ) : (

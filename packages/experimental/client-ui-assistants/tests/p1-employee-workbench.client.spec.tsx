@@ -146,6 +146,7 @@ function sampleSnapshot(overrides?: Partial<EmployeeWorkbenchSnapshot>): Employe
         },
       ],
     },
+    orgHandoffs: [],
     ...overrides,
   }
 }

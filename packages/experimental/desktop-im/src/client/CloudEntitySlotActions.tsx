@@ -14,11 +14,15 @@ import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-experimental-client-ui-assistants/types'
 import type {
+  CloudAudienceScope,
+  CloudCapabilityStatusClient,
   CloudOrgConnectionSummary,
+  CloudPhaseCReadinessClient,
   CloudPublishDraft,
   CloudPublicationInboxResult,
   PublishCandidate,
 } from '../cloud-publish-schema.ts'
+import type { SharedEmployeeSummary } from '../types.ts'
 import { CloudReleaseReviewForm, type CloudReleaseReviewActions } from './CloudReleaseReviewForm.tsx'
 import type { SharedEmployeeActions } from './SharedEmployeeDirectory.tsx'
 import type { ImLocaleKey, NS } from './locales.ts'
@@ -45,7 +49,7 @@ const IM_SECTION_FALLBACK_RE = /^(IM 接入|IM integrations)$/
 
 function isImSectionButton(btn: HTMLButtonElement, imSectionLabel: string): boolean {
   const aria = (btn.getAttribute('aria-label') ?? '').trim()
-  const text = (btn.textContent ?? '').trim()
+  const text = btn.textContent.trim()
   return aria === imSectionLabel
     || text === imSectionLabel
     || IM_SECTION_FALLBACK_RE.test(aria)
@@ -87,7 +91,7 @@ function pollForImSection(imSectionLabel: string, clickMenuItemFirst: boolean): 
   const step = () => {
     if (!clickedMenuItem) {
       const items = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'))
-      const settingsItem = items.find(el => SETTINGS_TRIGGER_RE.test((el.textContent ?? '').trim()))
+      const settingsItem = items.find(el => SETTINGS_TRIGGER_RE.test(el.textContent.trim()))
       if (settingsItem) {
         settingsItem.click()
         clickedMenuItem = true
@@ -109,7 +113,7 @@ function openCloudSettingsBestEffort(imSectionLabel: string): void {
   const candidates = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).filter((btn) => {
     if (!isOutsideOverlay(btn)) return false
     const aria = (btn.getAttribute('aria-label') ?? '').trim()
-    const text = (btn.textContent ?? '').trim()
+    const text = btn.textContent.trim()
     return SETTINGS_TRIGGER_RE.test(aria) || SETTINGS_TRIGGER_RE.test(text)
   })
   const settingsBtn = candidates.find(btn => btn.getAttribute('aria-haspopup') === 'dialog') ?? candidates[0]
@@ -159,18 +163,18 @@ function CloudPublishEntityEntry({
 
   useEffect(() => {
     const controller = new AbortController()
-    let active = true
+    const isAborted = () => controller.signal.aborted
     void (async () => {
       try {
         const status = await getOrgStatus(controller.signal)
-        if (!active) return
+        if (isAborted()) return
         setOrgStatus(status)
         if (!status.connected) {
           setEntityStatus('none')
           return
         }
         const inbox = await listRequests()
-        if (!active) return
+        if (isAborted()) return
         const matching = inbox.requests.filter(req => req.targetId === sourceId)
         if (matching.some(req => req.status === 'pending' || req.status === 'approved')) {
           setEntityStatus('pending')
@@ -184,7 +188,6 @@ function CloudPublishEntityEntry({
       }
     })()
     return () => {
-      active = false
       controller.abort()
     }
   }, [getOrgStatus, listRequests, sourceId])
@@ -248,11 +251,31 @@ function CloudPublishEntityEntry({
   )
 }
 
+function audienceLocaleKey(scope: CloudAudienceScope): ImLocaleKey {
+  if (scope === 'organization_wide') return 'cloudSlotAudienceOrg'
+  if (scope === 'project_members') return 'cloudSlotAudienceProject'
+  return 'cloudSlotAudienceNarrow'
+}
+
+interface ConsolidatedEmployeeOrgRelease {
+  readonly org: CloudOrgConnectionSummary
+  readonly deployed: SharedEmployeeSummary | null
+  readonly directPublishEnabled: boolean
+  readonly audienceScope: CloudAudienceScope
+  readonly capabilityStatus: CloudCapabilityStatusClient | null
+  readonly phaseCReadiness: CloudPhaseCReadinessClient | null
+  readonly candidate: PublishCandidate | null
+}
+
 /**
  * Slot contribution rendered inside the employee detail drawer (`assistants.detail.actions`).
  *
+ * Consolidates existing `desktopIm/*` release state (active online revision vs local draft,
+ * audience, policy mode, and available organization channels) without introducing a second
+ * publication store.
+ *
  * @param props - Employee identity from slot owner, injected desktop-im operations, and locale.
- * @returns Cloud publish entry button and live status badge for the selected employee.
+ * @returns Cloud publish entry button, consolidated org status, and live status badge.
  */
 export function EmployeeCloudPublishSlot({
   profileId,
@@ -265,38 +288,138 @@ export function EmployeeCloudPublishSlot({
   onDraftSaved,
   t,
 }: PropsRuntime<'assistants.detail.actions'> & PropsLocale<typeof NS> & CloudEntitySlotInjected) {
-  const [target, setTarget] = useState<{ org: CloudOrgConnectionSummary; candidate: PublishCandidate } | null>(null)
+  const [summary, setSummary] = useState<ConsolidatedEmployeeOrgRelease | null>(null)
   useEffect(() => {
     const life = new AbortController()
-    setTarget(null)
+    const isAborted = () => life.signal.aborted
+    setSummary(null)
     if (direct) void (async () => {
       const org = await getOrgStatus(life.signal)
-      if (!org.connected || life.signal.aborted) return
-      const catalog = await direct.shared.list(life.signal)
-      if (!catalog.directPublishEnabled || life.signal.aborted) return
-      const choices = await direct.candidates(life.signal)
-      const candidate = choices.find(row => row.kind === 'employee' && row.id === profileId && row.revision === revision)
-      if (candidate && !life.signal.aborted) setTarget({ org, candidate })
+      if (!org.connected || isAborted()) return
+      const [catalog, inbox, capabilityStatus, phaseCReadiness, choices] = await Promise.all([
+        direct.shared.list(life.signal).catch(() => null),
+        listRequests().catch(() => null),
+        direct.review.getCapabilityStatus?.(life.signal).catch(() => null) ?? Promise.resolve(null),
+        direct.review.getPhaseCReadiness?.(life.signal).catch(() => null) ?? Promise.resolve(null),
+        direct.candidates(life.signal).catch(() => [] as readonly PublishCandidate[]),
+      ])
+      const deployed = catalog?.employees.find(row => row.employeeId === profileId) ?? null
+      const matchingReq = inbox?.requests.find(req => req.targetId === profileId)
+      const activeAudience = capabilityStatus?.activeRevision.targetId === profileId
+        ? capabilityStatus.activeRevision.audienceScope
+        : null
+      const audienceScope: CloudAudienceScope = activeAudience ?? matchingReq?.audienceScope ?? 'narrow'
+      const candidate = choices.find(row => row.kind === 'employee' && row.id === profileId && row.revision === revision) ?? null
+      if (!isAborted()) {
+        setSummary({
+          org,
+          deployed,
+          directPublishEnabled: catalog?.directPublishEnabled === true,
+          audienceScope,
+          capabilityStatus,
+          phaseCReadiness,
+          candidate,
+        })
+      }
     })().catch(() => { /* Offline or older servers retain the existing approval entry. */ })
-    return () => life.abort()
-  }, [profileId, revision, direct, getOrgStatus])
-  if (direct && target?.candidate.id === profileId && target.candidate.revision === revision) return <>
-    <div className={css.section}>
-      <CloudReleaseReviewForm key={profileId + ':' + revision} employeeDetail candidates={[target.candidate]} capabilities={target.org.capabilities}
-        orgStatus={target.org} actions={direct.review} publishDirect={direct.shared.publish} t={t} />
-    </div>
-  </>
+    return () => { life.abort() }
+  }, [profileId, revision, direct, getOrgStatus, listRequests])
+
+  const orgSummaryCard = summary ? (() => {
+    const { org, deployed, directPublishEnabled, audienceScope, capabilityStatus, phaseCReadiness } = summary
+    const revoked = capabilityStatus !== null
+      && capabilityStatus.activeRevision.targetId === profileId
+      && capabilityStatus.disabledCapabilities.length > 0
+    const draftDiverged = deployed !== null && deployed.sourceRevision !== revision
+    const canPublishDirectly = directPublishEnabled || org.role === 'admin'
+    const feishuReady = phaseCReadiness ? phaseCReadiness.channels.feishu.textDmQualified : false
+    const dingtalkReady = phaseCReadiness ? phaseCReadiness.channels.dingtalk.textDmQualified : false
+    const formatRev = (n: number) => t('cloudSlotRevisionTag').replace('{n}', String(n))
+    return (
+      <div className={css.section} data-testid="employee-org-release-summary">
+        <span className={css.badge}>{t('cloudSlotOrgSummaryTitle')}</span>
+        <div className={css.hint} data-testid="employee-org-revision-status">
+          {deployed ? (
+            <>
+              <span>
+                {`${t('cloudSlotActiveRevision')}: ${deployed.revisionId} (${formatRev(deployed.sourceRevision)})`}
+              </span>
+              {' · '}
+              <span>{`${t('cloudSlotLocalRevision')}: ${formatRev(revision)}`}</span>
+            </>
+          ) : (
+            <span>{`${t('cloudSlotNotDeployed')} (${formatRev(revision)})`}</span>
+          )}
+        </div>
+        {draftDiverged && (
+          <span className={css.badge} data-testid="employee-org-draft-diverged">
+            {t('cloudSlotDraftDiverged')}
+          </span>
+        )}
+        <div className={css.actions} data-testid="employee-org-policy-mode">
+          <span className={css.badge}>
+            {t('cloudSlotAudienceLabel')}: {t(audienceLocaleKey(audienceScope))}
+          </span>
+          <span className={css.badge}>
+            {canPublishDirectly ? t('cloudSlotPolicyDirect') : t('cloudSlotPolicyApproval')}
+          </span>
+        </div>
+        <div className={css.actions} data-testid="employee-org-channels">
+          <span className={css.badge}>
+            {t('cloudSlotChannelsLabel')}: {feishuReady ? t('cloudSlotChannelFeishuReady') : t('cloudSlotChannelFeishuOff')}
+          </span>
+          <span className={css.badge}>
+            {dingtalkReady ? t('cloudSlotChannelDingTalkReady') : t('cloudSlotChannelDingTalkOff')}
+          </span>
+          {revoked && (
+            <span className={css.badge} data-testid="employee-org-revoked-badge">
+              {t('cloudSlotEmployeeRevoked')}
+            </span>
+          )}
+        </div>
+        <span className={css.hint}>{t('cloudSlotTemplateBoundaryHint')}</span>
+      </div>
+    )
+  })() : null
+
+  if (
+    direct &&
+    summary &&
+    summary.directPublishEnabled &&
+    summary.candidate?.id === profileId &&
+    summary.candidate.revision === revision
+  ) {
+    return <>
+      {orgSummaryCard}
+      <div className={css.section}>
+        <CloudReleaseReviewForm
+          key={`${profileId}:${String(revision)}`}
+          employeeDetail
+          candidates={[summary.candidate]}
+          capabilities={summary.org.capabilities}
+          orgStatus={summary.org}
+          actions={direct.review}
+          publishDirect={(...args) => direct.shared.publish(...args)}
+          t={t}
+        />
+      </div>
+    </>
+  }
+
   return (
-    <CloudPublishEntityEntry
-      sourceKind="employee"
-      sourceId={profileId}
-      sourceName={profileName}
-      getOrgStatus={getOrgStatus}
-      listRequests={listRequests}
-      saveDraft={saveDraft}
-      onDraftSaved={onDraftSaved}
-      t={t}
-    />
+    <>
+      {orgSummaryCard}
+      <CloudPublishEntityEntry
+        sourceKind="employee"
+        sourceId={profileId}
+        sourceName={profileName}
+        getOrgStatus={getOrgStatus}
+        listRequests={listRequests}
+        saveDraft={saveDraft}
+        onDraftSaved={onDraftSaved}
+        t={t}
+      />
+    </>
   )
 }
 

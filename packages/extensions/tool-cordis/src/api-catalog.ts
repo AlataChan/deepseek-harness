@@ -790,9 +790,10 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'true when scheduled employee dispatches are suspended.',
       },
       {
-        signature: '@Remote(\'setScheduleDispatchSuspended\') async setScheduleDispatchSuspended(suspended: boolean): Promise<void>',
+        signature: '@Remote(\'setScheduleDispatchSuspended\') setScheduleDispatchSuspended(suspended: boolean): Promise<void>',
         description: 'Toggle scheduled employee dispatch suspension without deleting schedules or pending confirmations.',
         parameters: [{ name: 'suspended', description: 'true to suppress scheduled dispatches; false to resume normal dispatch.' }],
+        returns: 'resolved promise after toggling suspension state.',
       },
       {
         signature: 'getLocalImProfileBindings(): Partial<Record<\'feishu\' | \'dingtalk\', AssistantProfileId>>',
@@ -803,6 +804,11 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       {
         signature: 'public isWorkspacePathAuthorized?: ((workspacePath: string, profileId: AssistantProfileId) => boolean) | undefined',
         description: 'Optional hook overriding workspace authorization for scheduled employee runs (used in tests).',
+        parameters: [],
+      },
+      {
+        signature: 'public isOrgHandoffAuthorized?: ((check: OrgHandoffAuthorizationCheck) => Promise<boolean> | boolean) | undefined',
+        description: 'Optional hook overriding organization handoff authorization at handoff & delivery (used in tests).',
         parameters: [],
       },
       {
@@ -843,6 +849,11 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       {
         signature: 'public readonly workbench: EmployeeWorkbenchCoordinator',
         description: 'Coordinator providing cold-safe employee workbench, durable schedule dispatch, and access views.',
+        parameters: [],
+      },
+      {
+        signature: 'public readonly orgHandoffsCoordinator: OrganizationHandoffCoordinator',
+        description: 'Coordinator providing sanitized template export and cross-member organization handoffs.',
         parameters: [],
       },
       {
@@ -1850,6 +1861,48 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         signature: 'async reconcileScheduleOccurrences(): Promise<void>',
         description: 'Reconcile interrupted in-flight scheduled occurrence claims after startup or reload.',
         parameters: [],
+      },
+      {
+        signature: 'getOrgHandoffSync(handoffId: string): EmployeeOrgHandoffRecord | undefined',
+        description: 'Read one cross-member organization handoff record synchronously.',
+        parameters: [{ name: 'handoffId', description: 'handoff identifier.' }],
+        returns: 'handoff record if present.',
+      },
+      {
+        signature: 'listOrgHandoffsSync(profileId?: AssistantProfileId): readonly EmployeeOrgHandoffRecord[]',
+        description: 'List cross-member organization handoffs synchronously.',
+        parameters: [{ name: 'profileId', description: 'optional requester or assignee profile filter.' }],
+        returns: 'matching handoff records sorted newest-updated first.',
+      },
+      {
+        signature: 'async putOrgHandoff(record: EmployeeOrgHandoffRecord): Promise<EmployeeOrgHandoffRecord>',
+        description: 'Persist or update one cross-member organization handoff record.',
+        parameters: [{ name: 'record', description: 'handoff record to persist.' }],
+        returns: 'persisted handoff record.',
+      },
+      {
+        signature: '@Remote(\'exportEmployeeTemplate\') async exportEmployeeTemplate(profileId: AssistantProfileId): Promise<SanitizedEmployeeTemplate>',
+        description: 'Export one employee profile as a sanitized shareable template without private memory, credentials, or local workspace folder access.',
+        parameters: [{ name: 'profileId', description: 'source employee profile identifier.' }],
+        returns: 'sanitized shareable employee template.',
+      },
+      {
+        signature: '@Remote(\'createEmployeeOrgHandoff\') async createEmployeeOrgHandoff(request: CreateEmployeeOrgHandoffRequest): Promise<EmployeeOrgHandoffRecord>',
+        description: 'Create one cross-member organization handoff with handoff-time access validation.',
+        parameters: [{ name: 'request', description: 'handoff requester, assignee, task, permitted inputs, and destination.' }],
+        returns: 'persisted handoff record.',
+      },
+      {
+        signature: '@Remote(\'recordEmployeeOrgHandoffResult\') async recordEmployeeOrgHandoffResult( handoffId: string, resultSummary: string, callerOrganizationId: string, ): Promise<EmployeeOrgHandoffRecord>',
+        description: 'Record one completed organization handoff result awaiting explicit share choice.',
+        parameters: [{ name: 'handoffId', description: 'handoff identifier.' }, { name: 'resultSummary', description: 'sanitized result summary.' }, { name: 'callerOrganizationId', description: 'caller organization ID for isolation enforcement.' }],
+        returns: 'updated handoff record awaiting share choice.',
+      },
+      {
+        signature: '@Remote(\'resolveEmployeeOrgHandoffShare\') async resolveEmployeeOrgHandoffShare( handoffId: string, choice: \'share\' | \'withhold\', callerOrganizationId: string, ): Promise<ResolveEmployeeOrgHandoffShareResult>',
+        description: 'Resolve the explicit result-sharing choice (`share` or `withhold`) with delivery-time access recheck and at-most-once delivery on retries.',
+        parameters: [{ name: 'handoffId', description: 'handoff identifier.' }, { name: 'choice', description: 'explicit choice to share or withhold the result.' }, { name: 'callerOrganizationId', description: 'caller organization ID for isolation enforcement.' }],
+        returns: 'updated handoff record and duplicate-suppression flag.',
       },
       {
         signature: 'async dispose(): Promise<void>',
@@ -10321,6 +10374,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CreatedWorktree {\n    path: string;\n    branch: string;\n    baseCommit: string;\n    repositoryRoot: string;\n}',
   },
   {
+    name: 'CreateEmployeeOrgHandoffRequest',
+    declaration: 'export interface CreateEmployeeOrgHandoffRequest {\n    readonly handoffId?: string | undefined;\n    readonly organizationId: string;\n    readonly requester: {\n        readonly memberId: string;\n        readonly employeeId?: AssistantProfileId | undefined;\n    };\n    readonly assignee: {\n        readonly memberId: string;\n        readonly employeeId: AssistantProfileId;\n    };\n    readonly task: string;\n    readonly permittedInputs?: readonly EmployeeOrgHandoffPermittedInput[] | undefined;\n    readonly resultDestination: EmployeeOrgHandoffDestination;\n}',
+  },
+  {
     name: 'CreateEmployeeScheduleRequest',
     declaration: 'export interface CreateEmployeeScheduleRequest extends PreviewEmployeeScheduleRequest {\n    readonly enabled?: boolean | undefined;\n}',
   },
@@ -10817,6 +10874,26 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface EmployeeChannelAccessView {\n    readonly channel: \'feishu\' | \'dingtalk\' | \'wechat\';\n    readonly status: \'authorized\' | \'routed\' | \'connected_not_routed\' | \'disconnected\' | \'deferred\';\n    readonly connected: boolean;\n    readonly routed: boolean;\n    readonly authorized: boolean;\n    readonly routeOrigin?: \'cloud_employee\' | \'local_profile_binding\' | undefined;\n    readonly localSingleUserConnected?: boolean | undefined;\n}',
   },
   {
+    name: 'EmployeeOrgHandoffDestination',
+    declaration: 'export interface EmployeeOrgHandoffDestination {\n    readonly kind: \'requester_inbox\' | \'project_publication\';\n    readonly destinationId: string;\n    readonly projectCode?: string | undefined;\n}',
+  },
+  {
+    name: 'EmployeeOrgHandoffPermittedInput',
+    declaration: 'export interface EmployeeOrgHandoffPermittedInput {\n    readonly label: string;\n    readonly sha256?: string | undefined;\n    readonly excerpt?: string | undefined;\n}',
+  },
+  {
+    name: 'EmployeeOrgHandoffRecord',
+    declaration: 'export interface EmployeeOrgHandoffRecord {\n    readonly handoffId: string;\n    readonly organizationId: string;\n    readonly requester: {\n        readonly memberId: string;\n        readonly employeeId?: AssistantProfileId | undefined;\n    };\n    readonly assignee: {\n        readonly memberId: string;\n        readonly employeeId: AssistantProfileId;\n    };\n    readonly task: string;\n    readonly permittedInputs: readonly EmployeeOrgHandoffPermittedInput[];\n    readonly resultDestination: EmployeeOrgHandoffDestination;\n    readonly deliveryKey: string;\n    readonly state: EmployeeOrgHandoffState;\n    readonly shareChoice: EmployeeOrgHandoffShareChoice;\n    readonly resultSummary?: string | undefined;\n    readonly linkedPublicationId?: string | undefined;\n    readonly deliveredReceiptId?: string | undefined;\n    readonly denialReason?: string | undefined;\n    readonly createdAt: number;\n    readonly updatedAt: number;\n}',
+  },
+  {
+    name: 'EmployeeOrgHandoffShareChoice',
+    declaration: 'export type EmployeeOrgHandoffShareChoice = \'pending_choice\' | \'explicitly_shared\' | \'withheld\';',
+  },
+  {
+    name: 'EmployeeOrgHandoffState',
+    declaration: 'export type EmployeeOrgHandoffState = \'handed_off\' | \'completed_pending_share_choice\' | \'delivered\' | \'withheld\' | \'revoked\';',
+  },
+  {
     name: 'EmployeePendingConfirmationItem',
     declaration: 'export type EmployeePendingConfirmationItem = {\n    readonly kind: \'clarification\';\n    readonly id: string;\n    readonly sessionId: SessionId;\n    readonly question: string;\n    readonly choicesCount: number;\n    readonly createdAtUtc: string;\n    readonly expiresAtUtc: string;\n    readonly suspended: boolean;\n} | {\n    readonly kind: \'tool_approval\';\n    readonly id: string;\n    readonly sessionId: SessionId;\n    readonly toolName: string;\n    readonly callId?: string | undefined;\n    readonly reason?: string | undefined;\n    readonly askedAt: number;\n};',
   },
@@ -10870,7 +10947,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'EmployeeWorkbenchSnapshot',
-    declaration: 'export interface EmployeeWorkbenchSnapshot {\n    readonly profileId: AssistantProfileId;\n    readonly fetchedAt: number;\n    readonly dispatchSuspended: boolean;\n    readonly pendingConfirmations: readonly EmployeePendingConfirmationItem[];\n    readonly activeTasks: readonly EmployeeActiveTaskItem[];\n    readonly recentResults: readonly EmployeeRecentResultItem[];\n    readonly schedules: readonly EmployeeScheduleItemView[];\n    readonly access: EmployeeAccessSummary;\n}',
+    declaration: 'export interface EmployeeWorkbenchSnapshot {\n    readonly profileId: AssistantProfileId;\n    readonly fetchedAt: number;\n    readonly dispatchSuspended: boolean;\n    readonly pendingConfirmations: readonly EmployeePendingConfirmationItem[];\n    readonly activeTasks: readonly EmployeeActiveTaskItem[];\n    readonly recentResults: readonly EmployeeRecentResultItem[];\n    readonly schedules: readonly EmployeeScheduleItemView[];\n    readonly access: EmployeeAccessSummary;\n    readonly orgHandoffs: readonly EmployeeOrgHandoffRecord[];\n}',
   },
   {
     name: 'EncodedFileAttachment',
@@ -12285,8 +12362,20 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type OptionalSessionSeq = SessionSeq | null;',
   },
   {
+    name: 'OrganizationHandoffCoordinator',
+    declaration: 'export class OrganizationHandoffCoordinator {\n    constructor(private readonly host: OrganizationHandoffHost);\n    async exportEmployeeTemplate(profileId: AssistantProfileId): Promise<SanitizedEmployeeTemplate>;\n    listEmployeeOrgHandoffs(profileId?: AssistantProfileId): readonly EmployeeOrgHandoffRecord[];\n    async createEmployeeOrgHandoff(request: CreateEmployeeOrgHandoffRequest): Promise<EmployeeOrgHandoffRecord>;\n    async recordEmployeeOrgHandoffResult(handoffId: string, resultSummary: string, callerOrganizationId: string): Promise<EmployeeOrgHandoffRecord>;\n    async resolveEmployeeOrgHandoffShare(handoffId: string, choice: \'share\' | \'withhold\', callerOrganizationId: string): Promise<ResolveEmployeeOrgHandoffShareResult>;\n}',
+  },
+  {
+    name: 'OrganizationHandoffHost',
+    declaration: 'export interface OrganizationHandoffHost {\n    readonly ctx: Context;\n    ensureCatalogReady(): Promise<void>;\n    getProfileSync(id: AssistantProfileId): AssistantProfile | undefined;\n    getOrgHandoffSync(handoffId: string): EmployeeOrgHandoffRecord | undefined;\n    listOrgHandoffsSync(profileId?: AssistantProfileId): readonly EmployeeOrgHandoffRecord[];\n    putOrgHandoff(record: EmployeeOrgHandoffRecord): Promise<EmployeeOrgHandoffRecord>;\n    isOrgHandoffAuthorized?: ((check: OrgHandoffAuthorizationCheck) => Promise<boolean> | boolean) | undefined;\n}',
+  },
+  {
     name: 'OrgClarificationAnswerOutcome',
     declaration: 'export interface OrgClarificationAnswerOutcome {\n    readonly clarification: CloudClarificationRecord;\n    readonly replayed: boolean;\n    readonly resumedDeliveryKey: string;\n    readonly taskId: string;\n    readonly sessionId: string;\n    readonly executionStatus: \'admitted\' | \'completed\' | \'failed\' | \'cancelled\';\n    readonly resultText: string | null;\n    readonly deliveryStatus: \'pending\' | \'sent\' | \'unknown\' | \'suppressed\';\n    readonly deliveryReceiptKind: \'none\' | \'platform_message_id\' | \'platform_accepted\' | \'recipient_confirmed\';\n    readonly deliveryDestination: string | null;\n}',
+  },
+  {
+    name: 'OrgHandoffAuthorizationCheck',
+    declaration: 'export interface OrgHandoffAuthorizationCheck {\n    readonly phase: \'handoff\' | \'delivery\';\n    readonly organizationId: string;\n    readonly requester: EmployeeOrgHandoffRecord[\'requester\'];\n    readonly assignee: EmployeeOrgHandoffRecord[\'assignee\'];\n}',
   },
   {
     name: 'OrgMemberRecord',
@@ -13157,6 +13246,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ResolvedToolSet {\n    dispose(): void;\n    view(scope: ScopeKey | undefined): ReadonlyMap<string, ToolDefinition>;\n}',
   },
   {
+    name: 'ResolveEmployeeOrgHandoffShareResult',
+    declaration: 'export interface ResolveEmployeeOrgHandoffShareResult {\n    readonly record: EmployeeOrgHandoffRecord;\n    readonly duplicateSuppressed: boolean;\n}',
+  },
+  {
     name: 'RestoredSessionOptions',
     declaration: 'export interface RestoredSessionOptions {\n    readonly seed: SessionEvent[];\n    readonly meta: SessionHeader;\n    readonly inheritedEventCount: SessionLogOffset;\n    readonly eventState: SessionSeedEventState;\n}',
   },
@@ -13271,6 +13364,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SandboxPolicyRequest',
     declaration: 'export interface SandboxPolicyRequest {\n    session?: Session;\n    mode?: SandboxMode;\n    capability?: SandboxCapabilityKind;\n}',
+  },
+  {
+    name: 'SanitizedEmployeeTemplate',
+    declaration: 'export interface SanitizedEmployeeTemplate {\n    readonly name: string;\n    readonly responsibility: string;\n    readonly instructions?: string | undefined;\n    readonly avatar?: string | undefined;\n}',
   },
   {
     name: 'SaveFileAttachment',

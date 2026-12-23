@@ -40,6 +40,7 @@ import {
   type EmployeeScheduleBinding,
   type EmployeeScheduleOccurrenceClaim,
   type EmployeeScheduleOccurrenceState,
+  type EmployeeOrgHandoffRecord,
 } from './types.ts'
 import { assistantsDomainSpec } from './schema.ts'
 import { CatalogWriteLease } from './lease.ts'
@@ -71,6 +72,7 @@ export class AssistantCatalog {
   private readonly memoryTable: KvTable<MemoryEntryId, MemoryEntry>
   private readonly scheduleBindingsTable: KvTable<string, EmployeeScheduleBinding>
   private readonly scheduleOccurrencesTable: KvTable<string, EmployeeScheduleOccurrenceClaim>
+  private readonly orgHandoffsTable: KvTable<string, EmployeeOrgHandoffRecord>
 
   private writeLock: Promise<void> = Promise.resolve()
   private readonly inflightOperations = new Map<
@@ -104,6 +106,7 @@ export class AssistantCatalog {
     this.memoryTable = domain.table('memory')
     this.scheduleBindingsTable = domain.table('schedule_bindings')
     this.scheduleOccurrencesTable = domain.table('schedule_occurrences')
+    this.orgHandoffsTable = domain.table('org_handoffs')
   }
 
   /**
@@ -1764,6 +1767,42 @@ export class AssistantCatalog {
       }
       await this.scheduleOccurrencesTable.put(key, updated)
       return updated
+    })
+  }
+
+  // --- Cross-Member Organization Handoffs (P2) ---
+
+  /**
+   * Look up one cross-member organization handoff record by ID.
+   * @param handoffId - handoff identifier.
+   * @returns stored handoff record if present.
+   */
+  getOrgHandoff(handoffId: string): EmployeeOrgHandoffRecord | undefined {
+    return this.orgHandoffsTable.get(handoffId)
+  }
+
+  /**
+   * List cross-member organization handoffs, optionally filtered to one employee profile.
+   * @param profileId - optional requester or assignee profile filter.
+   * @returns matching handoff records sorted newest-updated first.
+   */
+  listOrgHandoffs(profileId?: AssistantProfileId): readonly EmployeeOrgHandoffRecord[] {
+    const all = [...this.orgHandoffsTable.entries()].map(([, record]) => record)
+    const filtered = profileId === undefined
+      ? all
+      : all.filter(rec => rec.assignee.employeeId === profileId || rec.requester.employeeId === profileId)
+    return filtered.sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  /**
+   * Persist or update one cross-member organization handoff record.
+   * @param record - handoff record to persist.
+   * @returns persisted handoff record.
+   */
+  async putOrgHandoff(record: EmployeeOrgHandoffRecord): Promise<EmployeeOrgHandoffRecord> {
+    return this.serializeWrite(async () => {
+      await this.orgHandoffsTable.put(record.handoffId, record)
+      return record
     })
   }
 }

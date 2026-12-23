@@ -41,6 +41,7 @@ import type {
   EmployeeSchedulePreview,
   EmployeeWorkbenchSnapshot,
   PreviewEmployeeScheduleRequest,
+  ResolveEmployeeOrgHandoffShareResult,
 } from '@deepseek-ai/dsh-experimental-assistant-registry/types'
 import { AssistantsPanelIcon } from './AssistantsPanelIcon.tsx'
 import { AssistantConversationLauncher } from './conversation-launch.ts'
@@ -174,6 +175,13 @@ export interface AssistantClientOps extends OptionalDiscussionOps {
   deleteEmployeeSchedule?:
     | ((profileId: AssistantProfileId, scheduleId: string, expectedUpdatedAt?: string | null) => Promise<void>)
     | undefined
+  resolveEmployeeOrgHandoffShare?:
+    | ((
+      handoffId: string,
+      choice: 'share' | 'withhold',
+      callerOrganizationId: string,
+    ) => Promise<ResolveEmployeeOrgHandoffShareResult>)
+    | undefined
 }
 
 type DiscussionRemoteMethods = {
@@ -263,6 +271,11 @@ interface AssistantRemoteMethods extends DiscussionRemoteMethods {
     scheduleId: string,
     expectedUpdatedAt?: string | null,
   ) => Promise<RemoteResult<void>>
+  resolveEmployeeOrgHandoffShare?: (
+    handoffId: string,
+    choice: 'share' | 'withhold',
+    callerOrganizationId: string,
+  ) => Promise<RemoteResult<ResolveEmployeeOrgHandoffShareResult>>
 }
 
 function unwrapRemote<T>(result: RemoteResult<T>): T {
@@ -317,6 +330,7 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
   const createScheduleRemote = remote?.createEmployeeSchedule
   const setScheduleActiveRemote = remote?.setEmployeeScheduleActive
   const deleteScheduleRemote = remote?.deleteEmployeeSchedule
+  const resolveOrgHandoffRemote = remote?.resolveEmployeeOrgHandoffShare
   const activeOps: AssistantClientOps = {
     listDiscussions:
       ops?.listDiscussions ??
@@ -503,6 +517,12 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
         ? async (profileId, scheduleId, expectedUpdatedAt) => {
           unwrapRemote(await deleteScheduleRemote(profileId, scheduleId, expectedUpdatedAt))
         }
+        : undefined),
+    resolveEmployeeOrgHandoffShare:
+      ops?.resolveEmployeeOrgHandoffShare ??
+      (resolveOrgHandoffRemote
+        ? async (handoffId, choice, callerOrganizationId) =>
+          unwrapRemote(await resolveOrgHandoffRemote(handoffId, choice, callerOrganizationId))
         : undefined),
   }
 
@@ -943,6 +963,7 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
           onSetScheduleActive: activeOps.setEmployeeScheduleActive,
           onDeleteSchedule: activeOps.deleteEmployeeSchedule,
           onOpenSession: uiWorkspace ? (targetSessionId) => { uiWorkspace.openSession(targetSessionId) } : undefined,
+          onResolveOrgHandoffShare: activeOps.resolveEmployeeOrgHandoffShare,
         }),
       },
       AssistantDirectory,
@@ -985,6 +1006,7 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
           onSetScheduleActive: activeOps.setEmployeeScheduleActive,
           onDeleteSchedule: activeOps.deleteEmployeeSchedule,
           onOpenSession: uiWorkspace ? (targetSessionId) => { uiWorkspace.openSession(targetSessionId) } : undefined,
+          onResolveOrgHandoffShare: activeOps.resolveEmployeeOrgHandoffShare,
         }),
       },
       AssistantConversationHeader,

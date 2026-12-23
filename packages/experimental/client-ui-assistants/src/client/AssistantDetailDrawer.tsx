@@ -15,6 +15,7 @@ import type {
   MemoryEntryId,
   MemoryScope,
   PreviewEmployeeScheduleRequest,
+  ResolveEmployeeOrgHandoffShareResult,
   UpdateAssistantProfileOptions,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { AssistantModelOption, ModelCatalogStatus } from './models.ts'
@@ -68,6 +69,13 @@ export interface AssistantDetailDrawerProps {
     | ((profileId: AssistantProfileId, scheduleId: string, expectedUpdatedAt?: string | null) => Promise<void>)
     | undefined
   onOpenSession?: ((sessionId: SessionId) => void) | undefined
+  onResolveOrgHandoffShare?:
+    | ((
+      handoffId: string,
+      choice: 'share' | 'withhold',
+      callerOrganizationId: string,
+    ) => Promise<ResolveEmployeeOrgHandoffShareResult>)
+    | undefined
   initialTab?: 'settings' | 'workbench' | undefined
   t: (key: AssistantLocaleKey) => string
 }
@@ -160,6 +168,7 @@ export function AssistantDetailDrawer(props: AssistantDetailDrawerProps) {
               props.onOpenSession?.(targetSessionId)
             }
             : undefined}
+          onResolveOrgHandoffShare={props.onResolveOrgHandoffShare}
           initialTab={props.initialTab}
           t={t}
         />

@@ -40,6 +40,8 @@ kind: "package-bundle"
 
 AI 员工工作台读取（`getEmployeeWorkbench`）只投影持久化待答复确认、运行中 Agent 的实时工具审批、有界会话活动、员工绑定的定时工作以及可核验的启动前或已绑定会话访问范围，不唤醒冷态 Agent，也不恢复休眠会话。持久化 `ScheduleId ↔ AssistantProfileId` 绑定（`schedule_bindings`）与派发前提交的 `(scheduleId, occurrenceAt)` 去重台账（`schedule_occurrences`）作为增量表保存在 `assistantsDomainSpec` `version: 1` 中，使 P1 之前的旧目录可直接以空表打开，P0 回退版本也可忽略新增表并完整保留档案与会话记录。设置 `suspendScheduleDispatch: true`（动态生效配置或 `setScheduleDispatchSuspended(true)`）可干净地暂停新的定时派发，同时不删除定时任务、不重复发送，也不丢失待确认问题与审批；中断的派发在启动时根据本地会话持久化证据核对恢复，无法证明送达或涉及外部渠道的运行会标记为 `uncertain` 且不盲目重放。
 
+脱敏员工模板导出（`exportEmployeeTemplate`）仅返回可共享的角色定义字段，剥离私密记忆、凭证、本地文件夹路径与会话绑定。跨成员机构协作交接（`version: 1` 下的增量表 `org_handoffs`，通过 `handoff:<handoffId>` 关联 `desktopIm` 项目发布记录而不建立第二套发布存储）与本地常设团队委派（`GroupRoundScheduler` / `DispatchOwnershipManager`）保持严格隔离，在交接与投递两个阶段均复核组织隔离与访问权限，要求在分享结果前作出显式确认或本地保留选择，并在重试时保持至多一次送达。
+
 <a id="model-experience"></a>
 ## Model Experience
 
