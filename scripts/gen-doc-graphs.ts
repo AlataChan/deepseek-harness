@@ -215,6 +215,14 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'One provider-owned name per service instance. Each provider also owns its model tools; the service has no common action API, runtime selection, or Session workflow lock.',
   },
   {
+    key: 'desktopAssist',
+    pkg: 'experimental-desktop-operation',
+    title: 'Desktop assistance host supervisor and recovery service',
+    mode: 'service',
+    consumers: ['api-session-controller', 'experimental-desktop-operation'],
+    note: 'Owns sealed carrier readiness checks, isolated worker-helper supervision, read-only history filtering, and post-teardown action recovery reconciliation.',
+  },
+  {
     key: 'officeToPdf', pkg: 'office-to-pdf', title: 'Office to PDF conversion',
     mode: 'core', consumers: ['client-ui-sidebar-documentpreview'],
     note: 'Authorized Office bytes are converted on the Host using the declared native target engine, or Node WASM when no native target is declared.',

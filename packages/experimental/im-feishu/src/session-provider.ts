@@ -35,7 +35,8 @@ interface OptionalAgentPresetRegistry {
 }
 
 function resolveAgentPresetRegistry(ctx: Context): OptionalAgentPresetRegistry | undefined {
-  const candidate: unknown = Reflect.apply(ctx.get, ctx, ['agentPresets'])
+  const getService: unknown = Reflect.get(ctx, 'get')
+  const candidate: unknown = typeof getService === 'function' ? Reflect.apply(getService, ctx, ['agentPresets']) : undefined
   if (
     typeof candidate === 'object'
     && candidate !== null

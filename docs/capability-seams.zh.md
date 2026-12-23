@@ -49,13 +49,15 @@ flowchart LR
   svc_computerUse["ctx.computerUse<br/>Computer-use provider registration"]
   pkg_experimental_computer_use_cua_driver_mcp["experimental-computer-use-cua-driver-mcp"]
   pkg_experimental_computer_use_cua_driver_native["experimental-computer-use-cua-driver-native"]
+  pkg_experimental_desktop_operation["experimental-desktop-operation"]
+  svc_desktopAssist["ctx.desktopAssist<br/>Desktop assistance host supervisor and recovery service"]
+  pkg_api_session_controller["api-session-controller"]
   pkg_office_to_pdf["office-to-pdf"]
   svc_officeToPdf["ctx.officeToPdf<br/>Office to PDF conversion"]
   pkg_client_ui_sidebar_documentpreview["client-ui-sidebar-documentpreview"]
   pkg_attachment["attachment"]
   svc_attachments["ctx.attachments<br/>Durable binary attachment storage"]
   pkg_attachment_local["attachment-local"]
-  pkg_api_session_controller["api-session-controller"]
   pkg_llm_pi_ai["llm-pi-ai"]
   pkg_llm_deepseek["llm-deepseek"]
   pkg_client_file_upload["client-file-upload"]
@@ -384,6 +386,7 @@ flowchart LR
   pkg_experimental_desktop_files --> svc_workspaceEntries
   pkg_experimental_desktop_im --> svc_desktopIm
   pkg_experimental_desktop_media --> svc_desktopMedia
+  pkg_experimental_desktop_operation --> svc_desktopAssist
   pkg_experimental_desktop_product_library --> svc_desktopProductLibrary
   pkg_experimental_desktop_project_workspace --> svc_desktopProjectWorkspace
   pkg_experimental_desktop_project_workspace --> svc_projectWorkspaces
@@ -541,6 +544,8 @@ flowchart LR
   svc_deepseekAccount --> pkg_api_account_controller
   svc_deepseekAccount --> pkg_llm_deepseek
   svc_deepseekLlmApiExtensions --> pkg_llm_deepseek
+  svc_desktopAssist --> pkg_api_session_controller
+  svc_desktopAssist --> pkg_experimental_desktop_operation
   svc_desktopBrowser --> pkg_experimental_desktop_browser
   svc_desktopMedia --> pkg_api_session_controller
   svc_desktopProjectWorkspace --> pkg_experimental_desktop_project_workspace
@@ -682,6 +687,7 @@ flowchart LR
 | `ctx.browserOperation` | `service` | [`experimental-browser-operation`](../packages/experimental/browser-operation) | - | [`experimental-browser-operation`](../packages/experimental/browser-operation), [`experimental-desktop-browser`](../packages/experimental/desktop-browser) | - | 负责固定版本 CLI 的准备以及每个活跃 Session 的浏览器进程生命周期。 |
 | `ctx.desktopBrowser` | `service` | [`experimental-desktop-browser`](../packages/experimental/desktop-browser) | - | [`experimental-desktop-browser`](../packages/experimental/desktop-browser) | - | 向桌面 Client 提供浏览器组件准备与平台就绪状态。 |
 | `ctx.computerUse` | `seam` | [`computer-use`](../packages/computer-use/computer-use) | [`experimental-computer-use-cua-driver-mcp`](../packages/experimental/computer-use-cua-driver-mcp), [`experimental-computer-use-cua-driver-native`](../packages/experimental/computer-use-cua-driver-native) | [`experimental-computer-use-cua-driver-mcp`](../packages/experimental/computer-use-cua-driver-mcp), [`experimental-computer-use-cua-driver-native`](../packages/experimental/computer-use-cua-driver-native) | - | 每个服务实例只注册一个提供方自定的名称。各提供方也拥有自己的模型工具；服务不提供通用操作 API、运行时选择或 Session 流程锁。 |
+| `ctx.desktopAssist` | `service` | [`experimental-desktop-operation`](../packages/experimental/desktop-operation) | - | [`api-session-controller`](../packages/api/session-controller), [`experimental-desktop-operation`](../packages/experimental/desktop-operation) | - | 负责已封装载体的就绪检查、隔离 worker 与 helper 的进程监管、只读历史记录过滤以及退出后的操作恢复对账。 |
 | `ctx.officeToPdf` | `core` | [`office-to-pdf`](../packages/document/office-to-pdf) | - | [`client-ui-sidebar-documentpreview`](../packages/client/ui-sidebar-documentpreview) | - | 已授权的 Office 字节在宿主上使用已声明的原生目标引擎转换；未声明原生目标时使用 Node WASM。 |
 | `ctx.attachments` | `seam` | [`attachment`](../packages/attachment/attachment) | [`attachment-local`](../packages/attachment/attachment-local) | [`api-session-controller`](../packages/api/session-controller), [`tool-fs`](../packages/fs/tool-fs), [`llm-pi-ai`](../packages/llm/llm-pi-ai), [`llm-deepseek`](../packages/llm/llm-deepseek) | - | 宿主会在会话事件之前提交已接受的图片；提供方适配器将已授权的持久引用解析为提供方原生内容。 |
 | `ctx.fileUploads` | `core` | [`client-file-upload`](../packages/client/file-upload) | - | [`api-session-controller`](../packages/api/session-controller) | - | 负责流式接收、持久存储和暂存回执生命周期；Session Controller 将回执绑定到已接受的提交。 |

@@ -1,6 +1,5 @@
 /**
- * Targeted, 100% in-memory-guarded branch and race coverage for `src/assist-teardown.ts`
- * (targeting `210c83b2ffd4c528dcb3d76c2ddef4db8398dd47`):
+ * Targeted, 100% in-memory-guarded branch and race coverage for `src/assist-teardown.ts`:
  * - Real private-temp-dir `posixFsTeardownOps` 3-phase publication (`mkdir`, `writeTempAndFsync`,
  *   `renameAtomic`, `fsyncDirectory`, `statPath`)
  * - Pending owner linkage parsing and conflict rejection (`sessionId`, `boundSessionId`,

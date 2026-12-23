@@ -2306,7 +2306,7 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
         },
         onPublishedNew: (id) => { publishedNewPreLink.push(id) },
       })
-      /* When attachment-local supports 3-arg canPublish (combined archive with e9083adfb1), pre-link denies with 0 objects! */
+      /* When attachment-local supports 3-arg canPublish, pre-link denies with 0 objects! */
       if (preLinkChecks >= 3) {
         expect(preLinkRes).toEqual({ status: 'rejected', reason: 'grant revoked before attachment publication' })
         expect(publishedNewPreLink).toEqual([])

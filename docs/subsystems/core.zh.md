@@ -538,6 +538,33 @@ async resolve(id?: string): Promise<AgentPreset>
  */
 @Remote('read') readDocument(agentPreset: string): Promise<AgentPresetDocument>
 
+/** Register a read-only cold history policy for a reserved preset independent of task enablement.
+ * @param presetId - reserved preset identifier.
+ * @param policy - header evaluation policy.
+ * @returns disposer removing the registration.
+ */
+registerReadOnlyHistoryPolicy(presetId: string, policy: ReadOnlyHistoryPolicy): () => void
+
+/** Look up a registered read-only cold history policy for `presetId`.
+ * @param presetId - candidate preset identifier from a session header.
+ * @returns registered policy, or undefined for ordinary presets.
+ */
+readOnlyHistoryPolicyFor(presetId: string | undefined): ReadOnlyHistoryPolicy | undefined
+
+/** Report whether `presetId` is reserved and barred from generic creation or delivery.
+ * Does not activate, mount, or resolve any preset definition.
+ * @param presetId - candidate preset identifier.
+ * @returns true when `presetId` is built-in reserved, carries a reserved preset guard, or carries a read-only history policy.
+ */
+isReservedPreset(presetId: string | undefined): boolean
+
+/** Register an admission guard preventing generic activation/inheritance of a reserved preset without a consumed ticket.
+ * @param presetId - reserved preset identifier.
+ * @param guard - synchronous guard throwing when the operation lacks authority.
+ * @returns disposer removing the guard.
+ */
+registerReservedPresetGuard(presetId: string, guard: ReservedPresetGuard): () => void
+
 /** Bind an unpublished Agent to the current preset revision.
  * @param ctx Agent context from its setup callback.
  * @param id Requested preset, or the default.

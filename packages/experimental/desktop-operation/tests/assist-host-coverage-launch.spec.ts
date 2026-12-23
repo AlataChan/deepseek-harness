@@ -1,7 +1,7 @@
 /**
  * Deterministic, wholly in-memory behavior coverage for `DesktopAssistService.launchTask`,
  * `createSentinelSocketPair`, `createDarwinAxCarrierLivenessChannel` injected `deps`, and
- * the a07f4ddc native Start / control_event relay protocol in `src/assist-host.ts`.
+ * the native Start / control_event relay protocol in `src/assist-host.ts`.
  *
  * Strict safety: `node:child_process`, `node:net`, `/tmp/octs-*.s` `unlink`, and `process.kill`
  * are completely intercepted in memory before any OS call executes. Zero real child processes,

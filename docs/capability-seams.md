@@ -47,13 +47,15 @@ flowchart LR
   svc_computerUse["ctx.computerUse<br/>Computer-use provider registration"]
   pkg_experimental_computer_use_cua_driver_mcp["experimental-computer-use-cua-driver-mcp"]
   pkg_experimental_computer_use_cua_driver_native["experimental-computer-use-cua-driver-native"]
+  pkg_experimental_desktop_operation["experimental-desktop-operation"]
+  svc_desktopAssist["ctx.desktopAssist<br/>Desktop assistance host supervisor and recovery service"]
+  pkg_api_session_controller["api-session-controller"]
   pkg_office_to_pdf["office-to-pdf"]
   svc_officeToPdf["ctx.officeToPdf<br/>Office to PDF conversion"]
   pkg_client_ui_sidebar_documentpreview["client-ui-sidebar-documentpreview"]
   pkg_attachment["attachment"]
   svc_attachments["ctx.attachments<br/>Durable binary attachment storage"]
   pkg_attachment_local["attachment-local"]
-  pkg_api_session_controller["api-session-controller"]
   pkg_llm_pi_ai["llm-pi-ai"]
   pkg_llm_deepseek["llm-deepseek"]
   pkg_client_file_upload["client-file-upload"]
@@ -382,6 +384,7 @@ flowchart LR
   pkg_experimental_desktop_files --> svc_workspaceEntries
   pkg_experimental_desktop_im --> svc_desktopIm
   pkg_experimental_desktop_media --> svc_desktopMedia
+  pkg_experimental_desktop_operation --> svc_desktopAssist
   pkg_experimental_desktop_product_library --> svc_desktopProductLibrary
   pkg_experimental_desktop_project_workspace --> svc_desktopProjectWorkspace
   pkg_experimental_desktop_project_workspace --> svc_projectWorkspaces
@@ -539,6 +542,8 @@ flowchart LR
   svc_deepseekAccount --> pkg_api_account_controller
   svc_deepseekAccount --> pkg_llm_deepseek
   svc_deepseekLlmApiExtensions --> pkg_llm_deepseek
+  svc_desktopAssist --> pkg_api_session_controller
+  svc_desktopAssist --> pkg_experimental_desktop_operation
   svc_desktopBrowser --> pkg_experimental_desktop_browser
   svc_desktopMedia --> pkg_api_session_controller
   svc_desktopProjectWorkspace --> pkg_experimental_desktop_project_workspace
@@ -680,6 +685,7 @@ flowchart LR
 | `ctx.browserOperation` | `service` | [`experimental-browser-operation`](../packages/experimental/browser-operation) | - | [`experimental-browser-operation`](../packages/experimental/browser-operation), [`experimental-desktop-browser`](../packages/experimental/desktop-browser) | - | Owns pinned CLI setup and browser process lifetimes for each live Session. |
 | `ctx.desktopBrowser` | `service` | [`experimental-desktop-browser`](../packages/experimental/desktop-browser) | - | [`experimental-desktop-browser`](../packages/experimental/desktop-browser) | - | Exposes browser preparation and platform readiness to the desktop Client. |
 | `ctx.computerUse` | `seam` | [`computer-use`](../packages/computer-use/computer-use) | [`experimental-computer-use-cua-driver-mcp`](../packages/experimental/computer-use-cua-driver-mcp), [`experimental-computer-use-cua-driver-native`](../packages/experimental/computer-use-cua-driver-native) | [`experimental-computer-use-cua-driver-mcp`](../packages/experimental/computer-use-cua-driver-mcp), [`experimental-computer-use-cua-driver-native`](../packages/experimental/computer-use-cua-driver-native) | - | One provider-owned name per service instance. Each provider also owns its model tools; the service has no common action API, runtime selection, or Session workflow lock. |
+| `ctx.desktopAssist` | `service` | [`experimental-desktop-operation`](../packages/experimental/desktop-operation) | - | [`api-session-controller`](../packages/api/session-controller), [`experimental-desktop-operation`](../packages/experimental/desktop-operation) | - | Owns sealed carrier readiness checks, isolated worker-helper supervision, read-only history filtering, and post-teardown action recovery reconciliation. |
 | `ctx.officeToPdf` | `core` | [`office-to-pdf`](../packages/document/office-to-pdf) | - | [`client-ui-sidebar-documentpreview`](../packages/client/ui-sidebar-documentpreview) | - | Authorized Office bytes are converted on the Host using the declared native target engine, or Node WASM when no native target is declared. |
 | `ctx.attachments` | `seam` | [`attachment`](../packages/attachment/attachment) | [`attachment-local`](../packages/attachment/attachment-local) | [`api-session-controller`](../packages/api/session-controller), [`tool-fs`](../packages/fs/tool-fs), [`llm-pi-ai`](../packages/llm/llm-pi-ai), [`llm-deepseek`](../packages/llm/llm-deepseek) | - | The host commits accepted images before session events; provider adapters resolve authorized durable references into provider-native content. |
 | `ctx.fileUploads` | `core` | [`client-file-upload`](../packages/client/file-upload) | - | [`api-session-controller`](../packages/api/session-controller) | - | Owns streaming intake, durable storage, and staged receipt lifetime; the Session controller binds receipts to accepted submissions. |

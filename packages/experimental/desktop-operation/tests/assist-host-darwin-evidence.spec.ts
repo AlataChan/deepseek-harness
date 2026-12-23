@@ -1,12 +1,11 @@
 /**
- * Deterministic, 100% in-memory-guarded behavior coverage targeting `f215a338b4b7477ff834f0f63197ab1cb71d0184`
+ * Deterministic, 100% in-memory-guarded behavior coverage targeting
  * Host evidence handling, strict single-line Recovery ABI, confirmed-exit lease retention, per-call v4 evidence,
  * read-only history header/capability guards, `pending-spawn` vs `boundSessionId` reconciliation with
  * `DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER`, and `runInstalledDiagnostic` in `src/assist-host.ts`.
  *
- * Target revision: `f215a338b4b7477ff834f0f63197ab1cb71d0184` (stronger per-call v4 evidence, strict
- * single-line recovery ABI, TERM->KILL confirmed exit & lease retention, `boundSessionId` ownership,
- * and fail-closed read-only history/unreadable log checks; intentionally NOT weakened for older `eb9878ee12`).
+ * Covers stronger per-call v4 evidence, strict single-line recovery ABI, TERM->KILL confirmed exit
+ * & lease retention, `boundSessionId` ownership, and fail-closed read-only history/unreadable log checks.
  *
  * Strict safety: `node:child_process` and `process.kill` are completely intercepted in memory;
  * zero real `ps`, `lsof`, `stat`, `codesign`, helper binaries, or OS signals ever execute.
@@ -230,7 +229,7 @@ afterEach(async () => {
   }
 })
 
-describe('Target f215a338b4 per-call v4 evidence, read-only history policy, and capability guards', () => {
+describe('Host per-call v4 evidence, read-only history policy, and capability guards', () => {
   it('preserves per-call v4 evidence without turn-abort overwrite, sanitizes labels, checks capability, and isolates orphaned actions', async () => {
     const base = await makeTempDir()
     const home = join(base, 'home')
@@ -510,7 +509,7 @@ describe('Target f215a338b4 per-call v4 evidence, read-only history policy, and 
   })
 })
 
-describe('Target f215a338b4 strict Recovery ABI, TERM->KILL confirmed exit, lease retention, and symlink scope guard', () => {
+describe('Host strict Recovery ABI, TERM->KILL confirmed exit, lease retention, and symlink scope guard', () => {
   it('enforces single-line JSON ABI, native confirmation flags, symlink rejection, and TERM->KILL confirmed-exit lease retention', async () => {
     const base = await makeTempDir()
     const home = join(base, 'home')
@@ -796,7 +795,7 @@ describe('Target f215a338b4 strict Recovery ABI, TERM->KILL confirmed exit, leas
   })
 })
 
-describe('Target f215a338b4 pending-spawn vs boundSessionId reconciliation, Darwin default sentinel, and installed diagnostic', () => {
+describe('Host pending-spawn vs boundSessionId reconciliation, Darwin default sentinel, and installed diagnostic', () => {
   it('clears pending-spawn without confirming unrelated rows, confirms ONLY exact boundSessionId, and fails closed on unbound post-spawn or corrupt DB', async () => {
     const base = await makeTempDir()
     const home = join(base, 'home')

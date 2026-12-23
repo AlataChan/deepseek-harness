@@ -1270,6 +1270,22 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
 @Remote('cancel') cancel(request: SessionCancelRequest): SessionCancelValue
 
 /**
+ * Read reconciled local desktop assistance recovery actions without activating a Session or Agent.
+ * @param request - session-scoped or standalone orphaned query.
+ * @param signal - caller cancellation.
+ * @returns sanitized local recovery rows, or unavailable when the local assistance service is absent.
+ */
+@Remote('readRecoveryActions') readRecoveryActions( request: SessionReadRecoveryActionsRequest, signal: AbortSignal, ): Promise<SessionReadRecoveryActionsValue>
+
+/**
+ * Request one native post-termination Recovery check after fresh native confirmation without activating a Session or Agent.
+ * @param request - session and unresolved action identity.
+ * @param signal - caller cancellation.
+ * @returns terminal local check outcome without field values or authorship claims.
+ */
+@Remote('runRecoveryCheck') runRecoveryCheck( request: SessionRunRecoveryCheckRequest, signal: AbortSignal, ): Promise<SessionRunRecoveryCheckValue>
+
+/**
  * Read one cold-safe, message-aligned Session history page.
  * @param request - durable address, backward cursor, and page budget.
  * @param signal - cancellation for persistence reads.
@@ -1531,6 +1547,23 @@ One Agent failed outside a durable turn position.
 ```
 
 Types: [SessionId](core.zh.md)
+
+Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
+
+<a id="api-sessionhistory-invalidated--emit"></a>
+
+#### `api-session/history-invalidated` — emit
+
+Committed read-only history or local Recovery state changed and clients should refresh through normal policy. Payload-free invalidation carrying no session summaries, authority, or file data.
+
+```ts cordis-catalog
+/**
+ * Committed read-only history or local Recovery state changed and clients should refresh through normal policy.
+ * Payload-free invalidation carrying no session summaries, authority, or file data.
+ * @mode emit
+ */
+'api-session/history-invalidated'(): void
+```
 
 Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
 

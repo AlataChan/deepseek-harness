@@ -226,7 +226,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-api-session-controller`
 
 - `inject`: `agentDefaultModel` · `agents` · `attachments` · `fileUploads` · `fs` · `llm` · `sessions` · `sessionProjections` · `sessionQuery` · `typert` · `workspaceRegistry`
-- `source`: [`packages/api/session-controller/src/index.ts:151`](../packages/api/session-controller/src/index.ts)
+- `source`: [`packages/api/session-controller/src/index.ts:158`](../packages/api/session-controller/src/index.ts)
 
 ```ts config-catalog
 /** Session Controller deployment policy. */
@@ -1423,7 +1423,7 @@ export interface ImportLimits {
 ## `@deepseek-ai/dsh-experimental-desktop-operation`
 
 - `inject`: `agentPresets`
-- `source`: [`packages/experimental/desktop-operation/src/index.ts:56`](../packages/experimental/desktop-operation/src/index.ts)
+- `source`: [`packages/experimental/desktop-operation/src/index.ts:63`](../packages/experimental/desktop-operation/src/index.ts)
 
 ```ts config-catalog
 /** Validated plugin configuration. */
@@ -3173,7 +3173,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-schedule`
 
 - `inject`: `agents` · `sessions` · `storageDomain` · `sessionPersistence`
-- `source`: [`packages/schedule/schedule/src/index.ts:79`](../packages/schedule/schedule/src/index.ts)
+- `source`: [`packages/schedule/schedule/src/index.ts:81`](../packages/schedule/schedule/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for the Host Schedule domain. */

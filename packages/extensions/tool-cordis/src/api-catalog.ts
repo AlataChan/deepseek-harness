@@ -178,6 +178,30 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'The declared composition beside its published metadata.',
       },
       {
+        signature: 'registerReadOnlyHistoryPolicy(presetId: string, policy: ReadOnlyHistoryPolicy): () => void',
+        description: 'Register a read-only cold history policy for a reserved preset independent of task enablement.',
+        parameters: [{ name: 'presetId', description: 'reserved preset identifier.' }, { name: 'policy', description: 'header evaluation policy.' }],
+        returns: 'disposer removing the registration.',
+      },
+      {
+        signature: 'readOnlyHistoryPolicyFor(presetId: string | undefined): ReadOnlyHistoryPolicy | undefined',
+        description: 'Look up a registered read-only cold history policy for `presetId`.',
+        parameters: [{ name: 'presetId', description: 'candidate preset identifier from a session header.' }],
+        returns: 'registered policy, or undefined for ordinary presets.',
+      },
+      {
+        signature: 'isReservedPreset(presetId: string | undefined): boolean',
+        description: 'Report whether `presetId` is reserved and barred from generic creation or delivery. Does not activate, mount, or resolve any preset definition.',
+        parameters: [{ name: 'presetId', description: 'candidate preset identifier.' }],
+        returns: 'true when `presetId` is built-in reserved, carries a reserved preset guard, or carries a read-only history policy.',
+      },
+      {
+        signature: 'registerReservedPresetGuard(presetId: string, guard: ReservedPresetGuard): () => void',
+        description: 'Register an admission guard preventing generic activation/inheritance of a reserved preset without a consumed ticket.',
+        parameters: [{ name: 'presetId', description: 'reserved preset identifier.' }, { name: 'guard', description: 'synchronous guard throwing when the operation lacks authority.' }],
+        returns: 'disposer removing the guard.',
+      },
+      {
         signature: 'async mount(ctx: Context, id?: string): Promise<AgentPreset>',
         description: 'Bind an unpublished Agent to the current preset revision.',
         parameters: [{ name: 'ctx', description: 'Agent context from its setup callback.' }, { name: 'id', description: 'Requested preset, or the default.' }],
@@ -2453,6 +2477,77 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Prepare every currently registered field from one immutable base request. Preparation failures reject before HTTP dispatch. Field values are cloned and frozen; providers retain no mutable alias to the outgoing request.',
         parameters: [{ name: 'request', description: 'exact serialized request facts before extension fields.' }],
         returns: 'detached fields and their idempotent joint acceptance transaction.',
+      },
+    ],
+  },
+  {
+    key: 'desktopAssist',
+    summary: 'Plugin-owned Host service coordinating desktop-assist sealed policy enforcement, preset reservation, non-blocking cold read-only history inspection, automatic startup crash reconciliation, carrier verification, and fail-closed supervised launches with joined disposal.',
+    description: 'Plugin-owned Host service coordinating desktop-assist sealed policy enforcement, preset reservation, non-blocking cold read-only history inspection, automatic startup crash reconciliation, carrier verification, and fail-closed supervised launches with joined disposal.',
+    methods: [
+      {
+        signature: 'readonly policy: DesktopAssistPolicyConfig',
+        description: 'Effective desktop-assist policy already intersected with the immutable sealed ceiling.',
+        parameters: [],
+      },
+      {
+        signature: 'mountOnContext(ctx: Context): void',
+        description: 'Register reserved preset admission guard, non-blocking read-only cold history policy on `ctx.agentPresets`, and automatic bounded startup reconciliation with deterministic `ctx.effect()` teardown. Runs even while `guideEnabled: false` and `editEnabled: false` so cold read-only history remains inspectable and `desktop-assist` can never be activated through generic preset routes.',
+        parameters: [{ name: 'ctx', description: 'Cordis plugin context hosting `agentPresets`.' }],
+      },
+      {
+        signature: 'onHistoryChanged(listener: () => void): () => void',
+        description: 'Subscribe to payload-free notifications emitted when durable desktop assistance history visibility updates after lifecycle teardown confirmation commits to SQLite (including zero-edit runs). Subscribers never receive raw session content, field values, or paths.',
+        parameters: [{ name: 'listener', description: 'callback invoked after durable history visibility changes.' }],
+        returns: 'disposer that unsubscribes `listener`.',
+      },
+      {
+        signature: 'async readColdHistoryOverview(options?: { readonly hasAssistSessionTraces?: boolean readonly existingSessionLogIds?: ReadonlySet<string> }): Promise<CompanionAssistSnapshot>',
+        description: 'Read fresh read-only SQLite overview (tasks, actions, standalone recovery candidates) without DDL or writes.',
+        parameters: [{ name: 'options', description: 'optional session trace flags and existing session log ID set.' }],
+        returns: 'read-only {@link CompanionAssistSnapshot}.',
+      },
+      {
+        signature: 'async readRecoveryActions( request: DesktopAssistRecoveryActionsRequest, signal?: AbortSignal, ): Promise<DesktopAssistRecoveryActionsResult>',
+        description: 'Read reconciled desktop assistance actions for one session or all orphaned unresolved rows without activating any Session, Agent, or controller and without mutating SQLite or pending proofs (plan lines 205-216 and 228). Enforces `createAssistReadOnlyHistoryPolicy` against any present session header and computes `recoveryEligible` using non-activating capability readiness. Returns only client-localizable outcome codes and sanitized static labels; never returns raw field values, hashes, filesystem paths, target process identity, or credentials.',
+        parameters: [{ name: 'request', description: 'session-scoped or orphaned recovery query.' }, { name: 'signal', description: 'optional caller cancellation signal.' }],
+        returns: 'reconciled sanitized action summaries or `{ status: \'unavailable\' }`.',
+      },
+      {
+        signature: 'async runRecoveryCheck( request: DesktopAssistRecoveryCheckRequest, signal?: AbortSignal, ): Promise<DesktopAssistRecoveryCheckResult>',
+        description: 'Run one local post-termination field recovery check after fresh native human confirmation (`ASSIST_CONTROL_RECOVERY`) and one-use desktop lease acquisition (plan line 228). Target process, document, and control identity are revalidated strictly from durable SQLite state; caller parameters never supply PIDs, paths, or control identifiers, and the return value never exposes raw field contents, hashes, paths, target identity, or credentials.',
+        parameters: [{ name: 'request', description: 'owning `sessionId` and unresolved `actionId`.' }, { name: 'signal', description: 'optional caller cancellation signal (immediately kills helper and releases lease).' }],
+        returns: 'sanitized local field state (`checked`, `cancelled`, `manual-inspection`, or `unavailable`).',
+      },
+      {
+        signature: 'reconcileActionOutcome( action: AssistActionRecord, sessionLogResult: \'succeeded\' | \'aborted\' | \'missing-or-unknown\', taskTerminated: boolean, hasValidatedTargetIdentity?: boolean, ): ReconciledActionPresentation',
+        description: 'Reconcile one stored action record against durable session log status and teardown confirmation.',
+        parameters: [{ name: 'action', description: 'durable action record from SQLite.' }, { name: 'sessionLogResult', description: 'session log tool-result classification.' }, { name: 'taskTerminated', description: 'whether task teardown is confirmed.' }, { name: 'hasValidatedTargetIdentity', description: 'whether target identity was verified.' }],
+        returns: 'reconciled {@link ReconciledActionPresentation}.',
+      },
+      {
+        signature: 'async reconcilePendingRun(): Promise<TeardownResult>',
+        description: 'Reconcile any surviving `active-teardown.json` before permitting a new assistance launch. Joins any outstanding in-process retained owner for the same canonical app directory and `dshHome` so replacement services can recover after disposal, timer exhaustion, or a trailing post-unlink directory `fsync` fault while retaining exclusion until durable evidence.',
+        parameters: [],
+        returns: '{@link TeardownResult} from bounded replacement reconciliation.',
+      },
+      {
+        signature: 'inspectCarrierReadiness( signingMode: AssistSigningVerificationMode = \'internal-adhoc\', expectedTeamId?: string, ): DesktopAssistCarrierReadiness',
+        description: 'Non-prompting inspection of platform, sealed bundle, carrier ancestry, shell liveness, and policy.',
+        parameters: [{ name: 'signingMode', description: 'signature verification policy.' }, { name: 'expectedTeamId', description: 'expected Apple Team ID for public builds.' }],
+        returns: 'structured {@link DesktopAssistCarrierReadiness}.',
+      },
+      {
+        signature: 'async launchTask(request: DesktopAssistLaunchRequest): Promise<DesktopAssistLaunchOutcome>',
+        description: 'Attempt one supervised assistance launch using strictly sealed bundle paths, Host-owned canonical+legacy `flock` lease set, real Unix socketpair sentinel, exclusive token file, `--setpgid-exec` isolated supervisor PGID (no `detached`/`setsid`), 3-phase `active-teardown.json` publication, and verified `helper_published` handshake BEFORE returning `{ ok: true }`. Reserves an in-flight cancellation slot before the first `await` so plugin disposal at any point aborts launch cleanly, releases partial resources, and joins teardown before returning.',
+        parameters: [{ name: 'request', description: 'supervised assistance launch request.' }],
+        returns: 'refusal code or live supervised run handle ({@link DesktopAssistLaunchOutcome}).',
+      },
+      {
+        signature: 'runInstalledDiagnostic(signingMode: AssistSigningVerificationMode = \'internal-adhoc\'): { readonly ok: boolean readonly readiness: DesktopAssistCarrierReadiness readonly diagnostic?: { readonly executed: number; readonly passed: number; readonly failed: number } readonly error?: string }',
+        description: 'Run the sealed native attribution diagnostic fixture (`octopus-assist-diagnostic-fixture`) through the Host service without weakening default-off policy or mutating OS permissions.',
+        parameters: [{ name: 'signingMode', description: 'signature verification mode (`internal-adhoc` or `public-developer-id`).' }],
+        returns: 'structured carrier readiness plus executed diagnostic counts.',
       },
     ],
   },
@@ -5530,6 +5625,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'acknowledgement that cancellation was requested.',
       },
       {
+        signature: '@Remote(\'readRecoveryActions\') readRecoveryActions( request: SessionReadRecoveryActionsRequest, signal: AbortSignal, ): Promise<SessionReadRecoveryActionsValue>',
+        description: 'Read reconciled local desktop assistance recovery actions without activating a Session or Agent.',
+        parameters: [{ name: 'request', description: 'session-scoped or standalone orphaned query.' }, { name: 'signal', description: 'caller cancellation.' }],
+        returns: 'sanitized local recovery rows, or unavailable when the local assistance service is absent.',
+      },
+      {
+        signature: '@Remote(\'runRecoveryCheck\') runRecoveryCheck( request: SessionRunRecoveryCheckRequest, signal: AbortSignal, ): Promise<SessionRunRecoveryCheckValue>',
+        description: 'Request one native post-termination Recovery check after fresh native confirmation without activating a Session or Agent.',
+        parameters: [{ name: 'request', description: 'session and unresolved action identity.' }, { name: 'signal', description: 'caller cancellation.' }],
+        returns: 'terminal local check outcome without field values or authorship claims.',
+      },
+      {
         signature: '@Remote(\'page\') page(request: SessionPageRequest, signal: AbortSignal): Promise<SessionPage>',
         description: 'Read one cold-safe, message-aligned Session history page.',
         parameters: [{ name: 'request', description: 'durable address, backward cursor, and page budget.' }, { name: 'signal', description: 'cancellation for persistence reads.' }],
@@ -7687,6 +7794,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'sessionId', description: 'Agent and Session identity.' }, { name: 'message', description: 'user-safe failure chain.' }],
   },
   {
+    name: 'api-session/history-invalidated',
+    mode: 'emit',
+    signature: '\'api-session/history-invalidated\'(): void',
+    summary: 'Committed read-only history or local Recovery state changed and clients should refresh through normal policy.',
+    description: 'Committed read-only history or local Recovery state changed and clients should refresh through normal policy. Payload-free invalidation carrying no session summaries, authority, or file data.',
+    parameters: [],
+  },
+  {
     name: 'api-session/removed',
     mode: 'emit',
     signature: '\'api-session/removed\'(sessionId: SessionId): void',
@@ -8483,6 +8598,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ApprovalRequestEvent {\n    readonly agent: Agent;\n    readonly toolName: string;\n    readonly callId?: ToolCallId;\n    readonly reason?: string;\n    readonly displayReason?: {\n        readonly en: string;\n        readonly [locale: string]: string;\n    };\n    readonly signal?: AbortSignal;\n}',
   },
   {
+    name: 'ApprovedCatalogRoute',
+    declaration: 'export interface ApprovedCatalogRoute {\n    readonly providerId: string;\n    readonly modelId: string;\n    readonly endpointUrl: string;\n    readonly adapterId: string;\n    readonly credentialRef: string;\n    readonly allowLoopbackHttp?: boolean;\n}',
+  },
+  {
     name: 'ApprovedStandingTeamTemplate',
     declaration: 'export type ApprovedStandingTeamTemplate = (typeof APPROVED_STANDING_TEAM_TEMPLATES)[number];',
   },
@@ -8623,6 +8742,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface AssembledSection {\n    name: string;\n    text: string;\n    interpolate?: boolean;\n}',
   },
   {
+    name: 'AssistActionPhase',
+    declaration: 'export type AssistActionPhase = \'prepared\' | \'rejected\' | \'not-submitted\' | \'possibly-submitted\' | \'verified\' | \'unknown\';',
+  },
+  {
+    name: 'AssistActionRecord',
+    declaration: 'export interface AssistActionRecord {\n    readonly actionId: string;\n    readonly sessionId: string;\n    readonly toolCallId: string;\n    readonly phase: AssistActionPhase;\n    readonly fieldLabel: string;\n    readonly windowRef: string;\n    readonly controlRef: string;\n    readonly documentId?: string;\n    readonly controlIdentifier?: string;\n    readonly sanitizedEvidence: string;\n    readonly createdAtMs: number;\n    readonly updatedAtMs: number;\n    readonly migrationTrail?: readonly number[];\n}',
+  },
+  {
     name: 'AssistantCatalog',
     declaration: 'export class AssistantCatalog {\n    static async open(ctx: Context, options: AssistantCatalogOptions = {}): Promise<AssistantCatalog>;\n    async close(): Promise<void>;\n    get isHeld(): boolean;\n    getProfile(id: AssistantProfileId): AssistantProfile | undefined;\n    requireProfile(id: AssistantProfileId): AssistantProfile;\n    listProfiles(includeArchived: boolean = false): readonly AssistantProfile[];\n    async createProfile(options: CreateAssistantProfileOptions): Promise<AssistantProfile>;\n    async updateProfile(id: AssistantProfileId, options: UpdateAssistantProfileOptions, expectedRevision?: number): Promise<AssistantProfile>;\n    async archiveProfile(id: AssistantProfileId, expectedRevision?: number): Promise<AssistantProfile>;\n    async unarchiveProfile(id: AssistantProfileId, expectedRevision?: number): Promise<AssistantProfile>;\n    getOperation(id: ProvisioningOperationId): ProvisioningOperation | undefined;\n    listOperations(): readonly ProvisioningOperation[];\n    listAmbiguousOperations(): readonly ProvisioningOperation[];\n    async repairAmbiguousOperation(id: ProvisioningOperationId, resolution: \'retry\' | \'abort\' | \'completed\', allocationsPatch?: Record<string, string>): Promise<ProvisioningOperation>;\n    async executeProvisioning<P = unknown, R extends Record<string, string> = Record<string, string>>(options: ExecuteProvisioningOptions<P, R>): Promise<ProvisioningResult<R>>;\n    getConversation(id: AssistantConversationId): AssistantConversation | undefi /* …truncated — full shape in source */',
   },
@@ -8665,6 +8792,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'AssistantStreamRecord',
     declaration: 'export type AssistantStreamRecord = {\n    readonly type: \'text-chunks\';\n    readonly time0: number;\n    readonly index: number;\n    readonly dt: readonly number[];\n    readonly texts: readonly string[];\n} | {\n    readonly type: \'reasoning-chunks\';\n    readonly time0: number;\n    readonly index: number;\n    readonly dt: readonly number[];\n    readonly texts: readonly string[];\n} | {\n    readonly type: \'tool-call-chunks\';\n    readonly time0: number;\n    readonly index: number;\n    readonly dt: readonly number[];\n    readonly id: ToolCallId;\n    readonly name?: string;\n    readonly args: readonly string[];\n} | {\n    readonly type: \'chunk\';\n    readonly time: number;\n    readonly chunk: StreamChunk;\n};',
+  },
+  {
+    name: 'AssistLaunchRefusalCode',
+    declaration: 'export type AssistLaunchRefusalCode = \'UNSUPPORTED_PLATFORM\' | \'POLICY_DISABLED\' | \'UNSEALED_RUNTIME\' | \'MISSING_APP_DATA\' | \'CARRIER_ANCESTRY_UNVERIFIED\' | \'CARRIER_SHELL_LIVENESS_UNAVAILABLE\' | \'INVALID_DOCUMENT_SCOPE\' | \'ROUTE_UNAPPROVED\' | \'PRIOR_RUN_RECONCILIATION_BLOCKED\' | \'TASK_ALREADY_ACTIVE\' | \'LAUNCH_FAILED\';',
+  },
+  {
+    name: 'AssistSigningVerificationMode',
+    declaration: 'export type AssistSigningVerificationMode = \'internal-adhoc\' | \'public-developer-id\';',
+  },
+  {
+    name: 'AssistTargetAppInstance',
+    declaration: 'export interface AssistTargetAppInstance {\n    readonly pid: number;\n    readonly startTimeMs: number;\n    readonly bundleId: string;\n}',
+  },
+  {
+    name: 'AssistTaskRecord',
+    declaration: 'export interface AssistTaskRecord {\n    readonly sessionId: string;\n    readonly createdAtMs: number;\n    readonly appDisplayName: string;\n    readonly mode: \'guide\' | \'edit\';\n    readonly teardownConfirmed: boolean;\n    readonly schemaRevision: number;\n    readonly targetAppInstance?: AssistTargetAppInstance;\n}',
   },
   {
     name: 'AtInput',
@@ -9687,6 +9830,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type CompactionTrigger = \'pressure\' | \'context-overflow\';',
   },
   {
+    name: 'CompanionAssistSnapshot',
+    declaration: 'export type CompanionAssistSnapshot = {\n    readonly status: \'empty-first-use\';\n    readonly tasks: readonly AssistTaskRecord[];\n    readonly actions: readonly AssistActionRecord[];\n} | {\n    readonly status: \'ok\';\n    readonly unitVersion: number;\n    readonly tasks: readonly AssistTaskRecord[];\n    readonly actions: readonly AssistActionRecord[];\n    readonly standaloneRecoveryActions: readonly AssistActionRecord[];\n} | {\n    readonly status: \'unavailable\';\n    readonly reason: SqliteSnapshotUnavailableReason | \'missing-with-existing-traces\';\n    readonly detail: string;\n};',
+  },
+  {
     name: 'Completeness',
     declaration: 'export type Completeness = \'complete\' | \'truncated\' | \'partial\' | \'snippet\' | \'unknown\';',
   },
@@ -10071,6 +10218,70 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type DeploymentRevisionRecord = z.infer<typeof deploymentRevisionRecordSchema>;',
   },
   {
+    name: 'DesktopAssistCarrierReadiness',
+    declaration: 'export interface DesktopAssistCarrierReadiness {\n    readonly platformSupported: boolean;\n    readonly policy: DesktopAssistPolicyConfig;\n    readonly sealedBundleDetected: boolean;\n    readonly canonicalAppDataDir: string | undefined;\n    readonly carrierAncestryVerified: boolean;\n    readonly shellLivenessChannelAttached: boolean;\n    readonly canLaunchGuide: boolean;\n    readonly canLaunchEdit: boolean;\n    readonly blockers: readonly string[];\n}',
+  },
+  {
+    name: 'DesktopAssistControlAction',
+    declaration: 'export type DesktopAssistControlAction = \'next\' | \'takeover\' | \'resume\' | \'stop\' | \'observer_pause\';',
+  },
+  {
+    name: 'DesktopAssistHandshakeResult',
+    declaration: 'export interface DesktopAssistHandshakeResult {\n    readonly ok: boolean;\n    readonly workerPid?: number;\n    readonly sessionId?: string;\n    readonly code?: string;\n    readonly error?: string;\n}',
+  },
+  {
+    name: 'DesktopAssistHostEvent',
+    declaration: 'export type DesktopAssistHostEvent = {\n    readonly type: \'native_start_confirmed\';\n    readonly monotonicNs: string;\n    readonly revocationSeq: number;\n} | {\n    readonly type: \'control_event\';\n    readonly action: DesktopAssistControlAction;\n    readonly monotonicNs: string;\n    readonly revocationSeq: number;\n} | (DesktopAssistTelemetryEnvelope & {\n    readonly type: \'observation_sanitized\';\n    readonly titlesSuppressed: boolean;\n    readonly maskedCropEmitted: boolean;\n    readonly ambiguousTitleRefusal: boolean;\n}) | (DesktopAssistTelemetryEnvelope & {\n    readonly type: \'observer_status\';\n    readonly observerDisabled: boolean;\n    readonly observerDegradedOrStopped: boolean;\n    readonly editBlocked: boolean;\n}) | (DesktopAssistTelemetryEnvelope & {\n    readonly type: \'shell_liveness_telemetry\';\n    readonly kind: DesktopAssistShellLivenessKind;\n    readonly pipeRemainedOpen?: boolean;\n    readonly foregroundPingOnly?: boolean;\n    readonly survivingTokenHolderCount?: number;\n    readonly flockFreeAfterTeardown?: boolean;\n    readonly replacementReconcileConfirmed?: boolean;\n}) | {\n    readonly type: \'step_guidance\';\n    readonly label: string;\n    readonly instruction: string;\n} | {\n    readonly type: \'edit_outcome\';\n    readonly ok: boolean;\n    readonly outcome?: string;\n    readonly outcomeCode?: number;\n    readonly controlIdentifier: string;\n    readonly detail: string;\n} | {\n    readonly type: \'worker_result\';\n    readonly sessionId: string;\n    readonly outco /* …truncated — full shape in source */',
+  },
+  {
+    name: 'DesktopAssistLaunchOutcome',
+    declaration: 'export type DesktopAssistLaunchOutcome = {\n    readonly ok: false;\n    readonly code: AssistLaunchRefusalCode;\n    readonly reason: string;\n} | {\n    readonly ok: true;\n    readonly runId: string;\n    readonly route: VerifiedAssistRoute;\n    readonly supervisorPid: number;\n    readonly helperPid: number;\n    readonly helperPgid: number;\n    readonly handshakeReady: Promise<DesktopAssistHandshakeResult>;\n    readonly result: Promise<DesktopAssistTerminalResult | undefined>;\n    readonly stop: () => Promise<TeardownResult>;\n    readonly exited: Promise<number>;\n};',
+  },
+  {
+    name: 'DesktopAssistLaunchRequest',
+    declaration: 'export interface DesktopAssistLaunchRequest {\n    readonly mode: \'guide\' | \'edit\';\n    readonly taskText: string;\n    readonly targetPid: number;\n    readonly targetBundleId: string;\n    readonly targetSigningTeam: string;\n    readonly targetVersion: string;\n    readonly appDisplayName: string;\n    readonly allowedDocuments?: readonly string[];\n    readonly preferTextOnly?: boolean;\n    readonly locale?: \'en\' | \'zh\';\n    readonly signingMode?: AssistSigningVerificationMode;\n    readonly expectedTeamId?: string;\n    readonly internalQualificationTelemetry?: boolean;\n    readonly onEvent?: (event: DesktopAssistHostEvent) => void;\n}',
+  },
+  {
+    name: 'DesktopAssistPolicyConfig',
+    declaration: 'export interface DesktopAssistPolicyConfig {\n    readonly guideEnabled: boolean;\n    readonly editEnabled: boolean;\n    readonly imageAssistEnabled: boolean;\n    readonly editAllowlist: readonly EditAllowlistEntry[];\n    readonly confirmationTimeoutMs: number;\n    readonly launchTicketTtlMs: number;\n    readonly pausedLeaseTimeoutMs: number;\n    readonly inputQuietMs: number;\n    readonly axMessagingTimeoutMs: number;\n    readonly readbackTimeoutMs: number;\n    readonly actionBusyTimeoutMs: number;\n    readonly helperHandshakeTimeoutMs: number;\n    readonly helperHeartbeatMs: number;\n    readonly helperHeartbeatMissLimit: number;\n    readonly helperShutdownGraceMs: number;\n    readonly replacementReconcileAttemptMs: number;\n    readonly maxObservationNodes: number;\n    readonly maxObservationBytes: number;\n    readonly maxCropPixels: number;\n    readonly maxCropBytes: number;\n    readonly approvedRoutes: readonly ApprovedCatalogRoute[];\n}',
+  },
+  {
+    name: 'DesktopAssistRecoveryActionOutcome',
+    declaration: 'export type DesktopAssistRecoveryActionOutcome = \'verified\' | \'verified-cancelled\' | \'verified-unavailable\' | \'not-submitted\' | \'rejected\' | \'unresolved\';',
+  },
+  {
+    name: 'DesktopAssistRecoveryActionsRequest',
+    declaration: 'export type DesktopAssistRecoveryActionsRequest = {\n    readonly kind: \'session\';\n    readonly sessionId: SessionId;\n} | {\n    readonly kind: \'orphaned\';\n};',
+  },
+  {
+    name: 'DesktopAssistRecoveryActionsResult',
+    declaration: 'export type DesktopAssistRecoveryActionsResult = {\n    readonly status: \'unavailable\';\n} | {\n    readonly status: \'ok\';\n    readonly actions: readonly DesktopAssistRecoveryActionSummary[];\n};',
+  },
+  {
+    name: 'DesktopAssistRecoveryActionSummary',
+    declaration: 'export interface DesktopAssistRecoveryActionSummary {\n    readonly sessionId: SessionId;\n    readonly actionId: string;\n    readonly fieldLabel: string;\n    readonly outcome: DesktopAssistRecoveryActionOutcome;\n    readonly recoveryEligible: boolean;\n}',
+  },
+  {
+    name: 'DesktopAssistRecoveryCheckRequest',
+    declaration: 'export interface DesktopAssistRecoveryCheckRequest {\n    readonly sessionId: SessionId;\n    readonly actionId: string;\n}',
+  },
+  {
+    name: 'DesktopAssistRecoveryCheckResult',
+    declaration: 'export type DesktopAssistRecoveryCheckResult = {\n    readonly status: \'checked\';\n    readonly empty: boolean;\n} | {\n    readonly status: \'cancelled\' | \'manual-inspection\' | \'unavailable\';\n};',
+  },
+  {
+    name: 'DesktopAssistShellLivenessKind',
+    declaration: 'export type DesktopAssistShellLivenessKind = \'downstream_heartbeat\' | \'shell_stall_detected\' | \'watchdog_revoked\' | \'watchdog_terminated\';',
+  },
+  {
+    name: 'DesktopAssistTelemetryEnvelope',
+    declaration: 'export interface DesktopAssistTelemetryEnvelope {\n    readonly runId: string;\n    readonly identityBound: boolean;\n    readonly sessionId?: string;\n    readonly controlGeneration: number;\n    readonly helperPid: number;\n    readonly workerPid?: number;\n    readonly monotonicNs: string;\n}',
+  },
+  {
+    name: 'DesktopAssistTerminalResult',
+    declaration: 'export interface DesktopAssistTerminalResult {\n    readonly sessionId?: string;\n    readonly outcome: string;\n    readonly verifiedEdits: number;\n    readonly summary: string;\n    readonly error?: string;\n}',
+  },
+  {
     name: 'DesktopBrowserActionResult',
     declaration: 'export interface DesktopBrowserActionResult {\n    readonly ok: boolean;\n    readonly status: DesktopBrowserStatus;\n    readonly error?: string | undefined;\n}',
   },
@@ -10229,6 +10440,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DynamicCordisRunRequest',
     declaration: 'export interface DynamicCordisRunRequest {\n    requestId: ApprovalRequestId;\n    agentId: SessionId;\n    pluginId: CordisDynamicPluginId;\n    packageId: CordisDynamicPackageId;\n    mode: CordisDynamicRunMode;\n    name: string;\n    purpose: string;\n    requiresApproval: boolean;\n}',
+  },
+  {
+    name: 'EditAllowlistEntry',
+    declaration: 'export interface EditAllowlistEntry {\n    readonly bundleId: string;\n    readonly signingTeam: string;\n    readonly minVersion: string;\n    readonly maxVersion: string;\n    readonly controlRole: \'AXTextField\' | \'AXTextArea\';\n    readonly controlIdentifier?: string;\n}',
   },
   {
     name: 'EditGoalRequest',
@@ -12327,6 +12542,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ReadHtmlPreviewResult {\n    readonly path: string;\n    readonly html: string;\n}',
   },
   {
+    name: 'ReadOnlyHistoryEvaluator',
+    declaration: 'export interface ReadOnlyHistoryEvaluator {\n    evaluateHeader(header: SessionHeader): {\n        readonly visible: boolean;\n        readonly readOnly: true;\n        readonly displayTitle?: string;\n    };\n}',
+  },
+  {
+    name: 'ReadOnlyHistoryPolicy',
+    declaration: 'export interface ReadOnlyHistoryPolicy extends ReadOnlyHistoryEvaluator {\n    prepareOperation?(signal?: AbortSignal): Promise<ReadOnlyHistoryEvaluator>;\n}',
+  },
+  {
     name: 'ReadOnlyReason',
     declaration: 'export type ReadOnlyReason = \'management-required\' | \'unaddressable\';',
   },
@@ -12345,6 +12568,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ReasoningEffortId',
     declaration: 'export type ReasoningEffortId = Branded<\'ReasoningEffortId\'>;',
+  },
+  {
+    name: 'ReconciledActionPresentation',
+    declaration: 'export interface ReconciledActionPresentation {\n    readonly actionId: string;\n    readonly durablePhase: AssistActionPhase;\n    readonly effectivePhase: AssistActionPhase;\n    readonly label: \'Edit verified\' | \'Edit verified, task cancelled\' | \'Edit verified, original session result unavailable\' | \'Edit declined\' | \'Edit not submitted\' | \'Result unknown. Check the field\';\n    readonly recoveryEligible: boolean;\n}',
   },
   {
     name: 'RecordMutationOutcome',
@@ -12449,6 +12676,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'RequestUserInput',
     declaration: 'export interface RequestUserInput {\n    readonly role: \'user\';\n    readonly content: UserMessage[\'content\'];\n    readonly id?: never;\n    readonly source?: never;\n}',
+  },
+  {
+    name: 'ReservedPresetGuard',
+    declaration: 'export type ReservedPresetGuard = (operation: \'mount\' | \'select\' | \'recompose\' | \'composeFrom\' | \'resolve\' | \'acquireScope\', ctx?: Context) => void;',
   },
   {
     name: 'ResidentAdminEndpointInput',
@@ -13479,8 +13710,24 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionPromptValue {\n    readonly accepted: true;\n}',
   },
   {
+    name: 'SessionReadRecoveryActionsRequest',
+    declaration: 'export type SessionReadRecoveryActionsRequest = {\n    readonly kind: \'session\';\n    readonly sessionId: SessionId;\n} | {\n    readonly kind: \'orphaned\';\n};',
+  },
+  {
+    name: 'SessionReadRecoveryActionsValue',
+    declaration: 'export type SessionReadRecoveryActionsValue = {\n    readonly status: \'unavailable\';\n} | {\n    readonly status: \'ok\';\n    readonly actions: readonly SessionRecoveryActionItem[];\n};',
+  },
+  {
     name: 'SessionRecord',
     declaration: 'export interface SessionRecord {\n    header: SessionHeader;\n    live: boolean;\n    persisted: boolean;\n}',
+  },
+  {
+    name: 'SessionRecoveryActionItem',
+    declaration: 'export interface SessionRecoveryActionItem {\n    readonly sessionId: SessionId;\n    readonly actionId: string;\n    readonly fieldLabel: string;\n    readonly outcome: SessionRecoveryActionOutcome;\n    readonly recoveryEligible: boolean;\n}',
+  },
+  {
+    name: 'SessionRecoveryActionOutcome',
+    declaration: 'export type SessionRecoveryActionOutcome = \'verified\' | \'verified-cancelled\' | \'verified-unavailable\' | \'not-submitted\' | \'rejected\' | \'unresolved\';',
   },
   {
     name: 'SessionReferenceCandidate',
@@ -13525,6 +13772,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionResultRange',
     declaration: 'export interface SessionResultRange {\n    from?: number;\n    to?: number;\n}',
+  },
+  {
+    name: 'SessionRunRecoveryCheckRequest',
+    declaration: 'export interface SessionRunRecoveryCheckRequest {\n    readonly sessionId: SessionId;\n    readonly actionId: string;\n}',
+  },
+  {
+    name: 'SessionRunRecoveryCheckValue',
+    declaration: 'export type SessionRunRecoveryCheckValue = {\n    readonly status: \'checked\';\n    readonly empty: boolean;\n} | {\n    readonly status: \'cancelled\' | \'manual-inspection\' | \'unavailable\';\n};',
   },
   {
     name: 'SessionSaveMediaWorkAsRequest',
@@ -13592,7 +13847,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionSummary',
-    declaration: 'export interface SessionSummary {\n    readonly agentAvailable: boolean;\n    readonly sessionId: SessionId;\n    readonly updatedAt: number;\n    readonly running: boolean;\n    readonly blank: boolean;\n    readonly parentSessionId?: SessionId;\n    readonly origin?: \'subagent\';\n    readonly hidden?: boolean;\n    readonly cwd?: string;\n    readonly projections?: SessionProjectionHints;\n}',
+    declaration: 'export interface SessionSummary {\n    readonly agentAvailable: boolean;\n    readonly sessionId: SessionId;\n    readonly updatedAt: number;\n    readonly running: boolean;\n    readonly blank: boolean;\n    readonly parentSessionId?: SessionId;\n    readonly origin?: \'subagent\';\n    readonly hidden?: boolean;\n    readonly readOnly?: boolean;\n    readonly displayTitle?: string;\n    readonly cwd?: string;\n    readonly projections?: SessionProjectionHints;\n}',
   },
   {
     name: 'SessionSurface',
@@ -13680,7 +13935,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionWireHeader',
-    declaration: 'export interface SessionWireHeader {\n    readonly version: number;\n    readonly id: SessionId;\n    readonly createdAt: number;\n    readonly cwd?: string;\n    readonly parentSession?: SessionId;\n    readonly isSeeded: boolean;\n    readonly origin?: \'subagent\';\n    readonly delegationDepth?: number;\n    readonly agentPreset?: string;\n}',
+    declaration: 'export interface SessionWireHeader {\n    readonly version: number;\n    readonly id: SessionId;\n    readonly createdAt: number;\n    readonly cwd?: string;\n    readonly parentSession?: SessionId;\n    readonly isSeeded: boolean;\n    readonly origin?: \'subagent\';\n    readonly delegationDepth?: number;\n    readonly agentPreset?: string;\n    readonly readOnly?: boolean;\n    readonly displayTitle?: string;\n}',
   },
   {
     name: 'SessionWorkspaceEntry',
@@ -13985,6 +14240,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SpillSource',
     declaration: 'export type SpillSource = {\n    kind: \'tool\';\n    toolName: string;\n    callId: ToolCallId;\n    label: string;\n} | {\n    kind: \'session-reference\';\n    sessionId: SessionId;\n    label: string;\n};',
+  },
+  {
+    name: 'SqliteSnapshotUnavailableReason',
+    declaration: 'export type SqliteSnapshotUnavailableReason = \'unreadable\' | \'dangling-symlink\' | \'empty-file\' | \'corrupt\' | \'busy\' | \'incompatible-schema\' | \'incompatible-unit-version\' | \'io-error\';',
   },
   {
     name: 'SshStreamEndpoint',
@@ -14397,6 +14656,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'TeamWaitResult',
     declaration: 'export interface TeamWaitResult {\n    readonly timedOut: boolean;\n}',
+  },
+  {
+    name: 'TeardownResult',
+    declaration: 'export interface TeardownResult {\n    readonly confirmed: boolean;\n    readonly removedRecord: boolean;\n    readonly postUnlinkDirSyncFailed?: boolean;\n    readonly unpublishedQuiescent: boolean;\n    readonly ambiguousHoldersDetected: boolean;\n    readonly signalsSent: ReadonlyArray<{\n        readonly target: number;\n        readonly signal: \'SIGSTOP\' | \'SIGTERM\' | \'SIGKILL\';\n    }>;\n    readonly reason: string;\n}',
   },
   {
     name: 'TenantAttachmentStagingArea',
@@ -14957,6 +15220,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'UserQuestionState',
     declaration: 'export type UserQuestionState = \'open\' | \'continued\';',
+  },
+  {
+    name: 'VerifiedAssistRoute',
+    declaration: 'export interface VerifiedAssistRoute {\n    readonly providerId: \'deepseek-official\';\n    readonly modelId: \'deepseek-flash\';\n    readonly canonicalEndpointUrl: string;\n    readonly adapterId: \'llm-deepseek\';\n    readonly credentialRef: string;\n    readonly isLoopbackHttp: boolean;\n    readonly routeDigest: string;\n}',
   },
   {
     name: 'VerifiedWebhookDelivery',
