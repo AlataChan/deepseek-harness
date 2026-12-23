@@ -17,6 +17,7 @@ export interface DesktopAssistPermissionState {
   readonly accessibility: boolean
   readonly inputMonitoring: boolean
   readonly screenRecording: boolean
+  readonly microphone?: 'authorized' | 'denied' | 'not-determined' | 'restricted' | undefined
 }
 
 /** Allowed macOS System Settings Privacy & Security pane targets. */
@@ -24,6 +25,59 @@ export type DesktopAssistPrivacyPane =
   | 'accessibility'
   | 'input-monitoring'
   | 'screen-recording'
+  | 'microphone'
+
+/** Optional user-configured global Push-to-Talk hotkey preset (`'none'` uses bar button only). */
+export type DesktopAssistPttShortcut =
+  | 'none'
+  | 'Alt+Space'
+  | 'Ctrl+Alt+Space'
+  | 'Shift+Alt+Space'
+
+/** Preparation and availability phase for local SenseVoice desktop-assistance voice input. */
+export type DesktopAssistVoicePhase =
+  | 'disabled'
+  | 'unavailable'
+  | 'unprepared'
+  | 'checking'
+  | 'downloading'
+  | 'loading'
+  | 'waking'
+  | 'cancelling'
+  | 'cancelled'
+  | 'failed'
+  | 'standby'
+  | 'ready'
+
+/** Local SenseVoice readiness and download progress reported to the Desktop Assistance setup modal. */
+export interface DesktopAssistVoiceStatus {
+  readonly voiceInputEnabled: boolean
+  readonly globalPttHotkeyEnabled: boolean
+  readonly maxPttDurationMs: number
+  readonly providerSource: 'shared-speech-service' | 'scoped-sensevoice' | 'unavailable'
+  readonly phase: DesktopAssistVoicePhase
+  readonly downloadSources: readonly string[]
+  readonly activeResource?: string | undefined
+  readonly completedBytes?: number | undefined
+  readonly totalBytes?: number | undefined
+  readonly errorMessage?: string | undefined
+}
+
+/** Canonical base64 16 kHz mono PCM16 WAV input submitted from the setup modal for local transcription. */
+export interface DesktopAssistTranscribeAudioInput {
+  readonly audioBase64: string
+  readonly language?: string | undefined
+}
+
+/** Plain-text result returned after local in-memory SenseVoice transcription. */
+export interface DesktopAssistTranscribeAudioResult {
+  readonly ok: boolean
+  readonly text?: string | undefined
+  readonly audioSeconds?: number | undefined
+  readonly inferenceSeconds?: number | undefined
+  readonly code?: string | undefined
+  readonly reason?: string | undefined
+}
 
 /** Window bounds in global screen coordinates (points). */
 export interface DesktopAssistWindowBounds {
@@ -117,6 +171,8 @@ export interface DesktopAssistSetupSnapshot {
   readonly guideEnabled: boolean
   readonly editEnabled: boolean
   readonly imageAssistEnabled: boolean
+  readonly voiceInputEnabled?: boolean | undefined
+  readonly globalPttHotkeyEnabled?: boolean | undefined
   readonly canLaunchGuide: boolean
   readonly canLaunchEdit: boolean
   readonly approvedRoutes: readonly DesktopAssistApprovedRouteView[]
@@ -141,6 +197,7 @@ export interface DesktopAssistStartTaskInput {
   readonly allowedDocuments?: readonly string[] | undefined
   readonly preferTextOnly: boolean
   readonly locale: 'en' | 'zh'
+  readonly pttShortcut?: DesktopAssistPttShortcut | undefined
 }
 
 /** Outcome returned after native Start confirmation and worker handshake (or refusal). */

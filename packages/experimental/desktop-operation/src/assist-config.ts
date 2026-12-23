@@ -60,6 +60,53 @@ export interface ApprovedCatalogRoute {
   readonly allowLoopbackHttp?: boolean
 }
 
+/** Allowed in-window Accessibility roles admitted by `perform_ui_action`. */
+export type UiActionControlRole =
+  | 'AXButton'
+  | 'AXDisclosureTriangle'
+  | 'AXCheckBox'
+  | 'AXRadioButton'
+  | 'AXTabGroup'
+  | 'AXRow'
+  | 'AXOutlineRow'
+
+/** Target-anchored observable postconditions admitted for `press` UI actions. */
+export type UiActionExpectedEffect =
+  | 'disclosure-expanded-flip'
+  | 'in-scope-window-opened'
+  | 'target-control-appeared'
+  | 'target-control-disappeared'
+
+/** Positive per-control match criteria for one `uiActionAllowlist` rule. */
+export interface UiActionMatchRule {
+  /** Exact non-wildcard accessibility identifier (mandatory for rows and tabs). */
+  readonly controlIdentifier?: string | undefined
+  /** Exact non-empty static labels (forbidden on rows and tabs). */
+  readonly exactStaticLabels?: readonly string[] | undefined
+}
+
+/** One positively qualified control eligible for guarded `perform_ui_action` execution. */
+export interface UiActionAllowlistEntry {
+  /** Exact application bundle identifier (wildcards rejected). */
+  readonly bundleId: string
+  /** Expected signing team identifier (wildcards rejected). */
+  readonly signingTeam: string
+  /** Inclusive minimum application version string (wildcards rejected). */
+  readonly minVersion: string
+  /** Inclusive maximum application version string (wildcards rejected). */
+  readonly maxVersion: string
+  /** Permitted UI action kind. */
+  readonly action: 'press' | 'toggle' | 'select'
+  /** Exact admitted in-window Accessibility control role. */
+  readonly controlRole: UiActionControlRole
+  /** Concrete target-anchored postcondition (required for `'press'`). */
+  readonly expectedEffect?: UiActionExpectedEffect | undefined
+  /** Required target control identifier for `target-control-appeared` / `target-control-disappeared`. */
+  readonly expectedTargetIdentifier?: string | undefined
+  /** Positive identity or static-label match rule. */
+  readonly match: UiActionMatchRule
+}
+
 /** Validated sealed policy configuration for desktop assistance. */
 export interface DesktopAssistPolicyConfig {
   /** Enables Guide me on qualified Macs (pilot default `false`). */
@@ -68,8 +115,30 @@ export interface DesktopAssistPolicyConfig {
   readonly editEnabled: boolean
   /** Enables automatic masked image attachments when qualified (pilot default `false`). */
   readonly imageAssistEnabled: boolean
+  /** Enables local SenseVoice voice input in setup modal and floating bar (default `false`). */
+  readonly voiceInputEnabled: boolean
+  /** Permits optional user-selected Carbon global Push-to-Talk hotkeys (default `false`). */
+  readonly globalPttHotkeyEnabled: boolean
+  /** Enables offline macOS `AVSpeechSynthesizer` spoken feedback on the floating bar (default `false`). */
+  readonly spokenFeedbackEnabled: boolean
+  /** Keeps paired sessions open in `awaiting_followup` across follow-up turns (default `false`). */
+  readonly multiTurnEnabled: boolean
+  /** Enables guarded `perform_ui_action` in `edit` mode; requires `multiTurnEnabled` (default `false`). */
+  readonly uiActionsEnabled: boolean
   /** Allowlist of controls eligible for reversible background edits. */
   readonly editAllowlist: readonly EditAllowlistEntry[]
+  /** Positively qualified per-control rules admitted for `perform_ui_action`. */
+  readonly uiActionAllowlist: readonly UiActionAllowlistEntry[]
+  /** Postcondition verification polling window for `perform_ui_action` in milliseconds. */
+  readonly uiActionVerifyTimeoutMs: number
+  /** Maximum Push-to-Talk recording length in milliseconds. */
+  readonly maxPttDurationMs: number
+  /** Dedicated local SenseVoice transcription deadline for modal and floating-bar speech. */
+  readonly barTranscribeTimeoutMs: number
+  /** Cancelable preview pill window on the floating bar in milliseconds. */
+  readonly transcriptPreviewMs: number
+  /** Maximum idle duration in `awaiting_followup` before closing the paired session. */
+  readonly idleFollowupTimeoutMs: number
   /** Timeout for native Start and post-termination Recovery checks. */
   readonly confirmationTimeoutMs: number
   /** One-use launch ticket lifetime. */
@@ -122,6 +191,12 @@ export interface UntrustedAssistSelector {
   readonly guideEnabled?: boolean
   readonly editEnabled?: boolean
   readonly imageAssistEnabled?: boolean
+  readonly voiceInputEnabled?: boolean
+  readonly globalPttHotkeyEnabled?: boolean
+  readonly spokenFeedbackEnabled?: boolean
+  readonly multiTurnEnabled?: boolean
+  readonly uiActionsEnabled?: boolean
+  readonly uiActionAllowlist?: readonly UiActionAllowlistEntry[]
 }
 
 /** Immutable verified model route and its canonical SHA-256 digest. */
@@ -140,7 +215,18 @@ export const DEFAULT_ASSIST_POLICY_CONFIG: DesktopAssistPolicyConfig = {
   guideEnabled: false,
   editEnabled: false,
   imageAssistEnabled: false,
+  voiceInputEnabled: false,
+  globalPttHotkeyEnabled: false,
+  spokenFeedbackEnabled: false,
+  multiTurnEnabled: false,
+  uiActionsEnabled: false,
   editAllowlist: [],
+  uiActionAllowlist: [],
+  uiActionVerifyTimeoutMs: 1_500,
+  maxPttDurationMs: 60_000,
+  barTranscribeTimeoutMs: 15_000,
+  transcriptPreviewMs: 1_200,
+  idleFollowupTimeoutMs: 300_000,
   confirmationTimeoutMs: 60_000,
   launchTicketTtlMs: 10_000,
   pausedLeaseTimeoutMs: 120_000,
@@ -248,10 +334,107 @@ export function computeCanonicalRouteDigest(route: {
  * @param partial - sealed defaults merged with optional read-only admin policy.
  * @returns validated immutable {@link DesktopAssistPolicyConfig}.
  */
+const UI_ACTION_PRESS_ROLES = new Set<string>(['AXButton', 'AXDisclosureTriangle'])
+const UI_ACTION_SELECT_ROLES = new Set<string>(['AXRadioButton', 'AXTabGroup', 'AXRow', 'AXOutlineRow'])
+const UI_ACTION_IDENTIFIER_ONLY_ROLES = new Set<string>(['AXRow', 'AXOutlineRow', 'AXTabGroup'])
+const UI_ACTION_EXPECTED_EFFECTS = new Set<string>([
+  'disclosure-expanded-flip',
+  'in-scope-window-opened',
+  'target-control-appeared',
+  'target-control-disappeared',
+])
+
+function assertBoundedInteger(name: string, value: number, min: number, max: number): void {
+  assertPositiveInteger(name, value)
+  if (value < min || value > max) {
+    throw new Error(`desktop-assist: ${name} must be between ${String(min)} and ${String(max)} (got ${String(value)})`)
+  }
+}
+
+function freezeAndValidateUiActionEntry(entry: UiActionAllowlistEntry): UiActionAllowlistEntry {
+  const requiredFields: ReadonlyArray<readonly [string, string]> = [
+    ['bundleId', entry.bundleId],
+    ['signingTeam', entry.signingTeam],
+    ['minVersion', entry.minVersion],
+    ['maxVersion', entry.maxVersion],
+  ]
+  for (const [field, val] of requiredFields) {
+    if (typeof val !== 'string' || val.trim() === '' || val.includes('*')) {
+      throw new Error(`desktop-assist: uiActionAllowlist.${field} must be a non-empty concrete value without wildcards`)
+    }
+  }
+  if (entry.action === 'press') {
+    if (!UI_ACTION_PRESS_ROLES.has(entry.controlRole)) {
+      throw new Error(`desktop-assist: uiActionAllowlist press action does not admit role '${String(entry.controlRole)}'`)
+    }
+    if (entry.expectedEffect === undefined || !UI_ACTION_EXPECTED_EFFECTS.has(entry.expectedEffect)) {
+      throw new Error('desktop-assist: uiActionAllowlist press entry requires a valid target-anchored expectedEffect')
+    }
+    if (
+      (entry.expectedEffect === 'target-control-appeared' || entry.expectedEffect === 'target-control-disappeared')
+      && (typeof entry.expectedTargetIdentifier !== 'string' || entry.expectedTargetIdentifier.trim() === '' || entry.expectedTargetIdentifier.includes('*'))
+    ) {
+      throw new Error(`desktop-assist: uiActionAllowlist ${entry.expectedEffect} requires a non-empty non-wildcard expectedTargetIdentifier`)
+    }
+  } else if (entry.action === 'toggle') {
+    if (entry.controlRole !== 'AXCheckBox') {
+      throw new Error(`desktop-assist: uiActionAllowlist toggle action admits only AXCheckBox (got '${String(entry.controlRole)}')`)
+    }
+  } else if (entry.action === 'select') {
+    if (!UI_ACTION_SELECT_ROLES.has(entry.controlRole)) {
+      throw new Error(`desktop-assist: uiActionAllowlist select action does not admit role '${String(entry.controlRole)}'`)
+    }
+  } else {
+    throw new Error(`desktop-assist: unsupported uiActionAllowlist action '${String(entry.action)}'`)
+  }
+
+  const rawId = entry.match?.controlIdentifier
+  const hasId = typeof rawId === 'string' && rawId.trim().length > 0
+  if (rawId !== undefined && (!hasId || rawId.includes('*'))) {
+    throw new Error('desktop-assist: uiActionAllowlist controlIdentifier must be non-empty and must not contain wildcards')
+  }
+  const rawLabels = entry.match?.exactStaticLabels
+  const hasLabels = Array.isArray(rawLabels) && rawLabels.length > 0
+  if (rawLabels !== undefined) {
+    if (!Array.isArray(rawLabels) || rawLabels.length === 0 || rawLabels.some(l => typeof l !== 'string' || l.trim() === '')) {
+      throw new Error('desktop-assist: uiActionAllowlist exactStaticLabels must contain non-empty strings')
+    }
+  }
+  if (UI_ACTION_IDENTIFIER_ONLY_ROLES.has(entry.controlRole)) {
+    if (!hasId || rawLabels !== undefined) {
+      throw new Error(`desktop-assist: uiActionAllowlist role '${entry.controlRole}' requires controlIdentifier and forbids exactStaticLabels`)
+    }
+  } else if (!hasId && !hasLabels) {
+    throw new Error('desktop-assist: uiActionAllowlist entry requires non-empty controlIdentifier or exactStaticLabels')
+  }
+
+  return Object.freeze({
+    bundleId: entry.bundleId,
+    signingTeam: entry.signingTeam,
+    minVersion: entry.minVersion,
+    maxVersion: entry.maxVersion,
+    action: entry.action,
+    controlRole: entry.controlRole,
+    ...(entry.expectedEffect === undefined ? {} : { expectedEffect: entry.expectedEffect }),
+    ...(entry.expectedTargetIdentifier === undefined ? {} : { expectedTargetIdentifier: entry.expectedTargetIdentifier }),
+    match: Object.freeze({
+      ...(hasId ? { controlIdentifier: rawId } : {}),
+      ...(hasLabels ? { exactStaticLabels: Object.freeze([...rawLabels]) } : {}),
+    }),
+  })
+}
+
+/**
+ * Validate resolved sealed policy configuration at load and fail loud on any invalid timer,
+ * budget overrun, mode dependency violation, or unapproved catalog entry.
+ * @param partial - sealed defaults merged with optional read-only admin policy.
+ * @returns validated immutable {@link DesktopAssistPolicyConfig}.
+ */
 export function resolveAssistPolicyConfig(
   partial: Partial<DesktopAssistPolicyConfig> = {},
 ): DesktopAssistPolicyConfig {
   const rawAllowlist = partial.editAllowlist ?? DEFAULT_ASSIST_POLICY_CONFIG.editAllowlist
+  const rawUiAllowlist = partial.uiActionAllowlist ?? DEFAULT_ASSIST_POLICY_CONFIG.uiActionAllowlist
   const rawRoutes = partial.approvedRoutes ?? DEFAULT_ASSIST_POLICY_CONFIG.approvedRoutes
 
   const frozenAllowlist: readonly EditAllowlistEntry[] = Object.freeze(
@@ -263,6 +446,10 @@ export function resolveAssistPolicyConfig(
       controlRole: entry.controlRole,
       ...(entry.controlIdentifier === undefined ? {} : { controlIdentifier: entry.controlIdentifier }),
     })),
+  )
+
+  const frozenUiAllowlist: readonly UiActionAllowlistEntry[] = Object.freeze(
+    rawUiAllowlist.map(freezeAndValidateUiActionEntry),
   )
 
   const frozenRoutes: readonly ApprovedCatalogRoute[] = Object.freeze(
@@ -283,14 +470,26 @@ export function resolveAssistPolicyConfig(
     ...DEFAULT_ASSIST_POLICY_CONFIG,
     ...partial,
     editAllowlist: frozenAllowlist,
+    uiActionAllowlist: frozenUiAllowlist,
     approvedRoutes: frozenRoutes,
   })
 
   if (typeof config.guideEnabled !== 'boolean'
     || typeof config.editEnabled !== 'boolean'
-    || typeof config.imageAssistEnabled !== 'boolean') {
-    throw new Error('desktop-assist: guideEnabled, editEnabled, and imageAssistEnabled must be booleans')
+    || typeof config.imageAssistEnabled !== 'boolean'
+    || typeof config.voiceInputEnabled !== 'boolean'
+    || typeof config.globalPttHotkeyEnabled !== 'boolean'
+    || typeof config.spokenFeedbackEnabled !== 'boolean'
+    || typeof config.multiTurnEnabled !== 'boolean'
+    || typeof config.uiActionsEnabled !== 'boolean') {
+    throw new Error('desktop-assist: policy capability flags must be booleans')
   }
+
+  assertBoundedInteger('uiActionVerifyTimeoutMs', config.uiActionVerifyTimeoutMs, 100, 15_000)
+  assertBoundedInteger('maxPttDurationMs', config.maxPttDurationMs, 1_000, 120_000)
+  assertBoundedInteger('barTranscribeTimeoutMs', config.barTranscribeTimeoutMs, 1_000, 60_000)
+  assertBoundedInteger('transcriptPreviewMs', config.transcriptPreviewMs, 200, 10_000)
+  assertBoundedInteger('idleFollowupTimeoutMs', config.idleFollowupTimeoutMs, 5_000, 1_800_000)
 
   const positiveFields: ReadonlyArray<readonly [string, number]> = [
     ['confirmationTimeoutMs', config.confirmationTimeoutMs],
@@ -345,6 +544,15 @@ export function resolveAssistPolicyConfig(
   if (config.imageAssistEnabled && !config.guideEnabled) {
     throw new Error('desktop-assist: imageAssistEnabled requires guideEnabled to be true')
   }
+  if (config.uiActionsEnabled && !config.multiTurnEnabled) {
+    throw new Error('desktop-assist: uiActionsEnabled requires multiTurnEnabled to be true')
+  }
+  if (config.uiActionsEnabled && !config.editEnabled) {
+    throw new Error('desktop-assist: uiActionsEnabled requires editEnabled to be true')
+  }
+  if (config.uiActionsEnabled && config.uiActionAllowlist.length === 0) {
+    throw new Error('desktop-assist: uiActionsEnabled requires a non-empty uiActionAllowlist')
+  }
 
   for (const entry of config.editAllowlist) {
     if (entry.bundleId.trim() === '' || entry.signingTeam.trim() === ''
@@ -389,8 +597,8 @@ export function deriveVerifiedRoute(
   if (selector.baseURL !== undefined || selector.headers !== undefined || selector.adapterId !== undefined) {
     throw new Error('desktop-assist: untrusted selector must not override baseURL, headers, or adapterId')
   }
-  if (selector.editAllowlist !== undefined) {
-    throw new Error('desktop-assist: untrusted selector must not supply or expand editAllowlist')
+  if (selector.editAllowlist !== undefined || selector.uiActionAllowlist !== undefined) {
+    throw new Error('desktop-assist: untrusted selector must not supply or expand editAllowlist or uiActionAllowlist')
   }
   if (selector.guideEnabled === true && !policy.guideEnabled) {
     throw new Error('desktop-assist: untrusted selector cannot enable guideEnabled')
@@ -400,6 +608,21 @@ export function deriveVerifiedRoute(
   }
   if (selector.imageAssistEnabled === true && !policy.imageAssistEnabled) {
     throw new Error('desktop-assist: untrusted selector cannot enable imageAssistEnabled')
+  }
+  if (selector.voiceInputEnabled === true && !policy.voiceInputEnabled) {
+    throw new Error('desktop-assist: untrusted selector cannot enable voiceInputEnabled')
+  }
+  if (selector.globalPttHotkeyEnabled === true && !policy.globalPttHotkeyEnabled) {
+    throw new Error('desktop-assist: untrusted selector cannot enable globalPttHotkeyEnabled')
+  }
+  if (selector.spokenFeedbackEnabled === true && !policy.spokenFeedbackEnabled) {
+    throw new Error('desktop-assist: untrusted selector cannot enable spokenFeedbackEnabled')
+  }
+  if (selector.multiTurnEnabled === true && !policy.multiTurnEnabled) {
+    throw new Error('desktop-assist: untrusted selector cannot enable multiTurnEnabled')
+  }
+  if (selector.uiActionsEnabled === true && !policy.uiActionsEnabled) {
+    throw new Error('desktop-assist: untrusted selector cannot enable uiActionsEnabled')
   }
 
   const wantedProvider = selector.providerId ?? ASSIST_APPROVED_PROVIDER_ID
@@ -540,6 +763,29 @@ function routeEntryKey(route: ApprovedCatalogRoute): string {
  * @param requested - optional narrowing preferences from a lower-trust layer.
  * @returns validated immutable policy guaranteed to be `<= sealedCeiling`.
  */
+function uiActionEntryKey(entry: UiActionAllowlistEntry): string {
+  return JSON.stringify([
+    entry.bundleId,
+    entry.signingTeam,
+    entry.minVersion,
+    entry.maxVersion,
+    entry.action,
+    entry.controlRole,
+    entry.expectedEffect ?? '',
+    entry.expectedTargetIdentifier ?? '',
+    entry.match.controlIdentifier ?? '',
+    entry.match.exactStaticLabels ?? [],
+  ])
+}
+
+/**
+ * Intersect a caller-supplied policy preference (e.g. from writable profile config or Host IPC)
+ * against the immutable sealed policy ceiling. Narrowing is permitted (turning enabled modes off,
+ * selecting a subset of allowlist/routes, or tightening limits); widening is NEVER permitted.
+ * @param sealedCeiling - immutable policy loaded from sealed `.app` or read-only admin policy.
+ * @param requested - optional narrowing preferences from a lower-trust layer.
+ * @returns validated immutable policy guaranteed to be `<= sealedCeiling`.
+ */
 export function intersectAssistPolicyWithSealedCeiling(
   sealedCeiling: DesktopAssistPolicyConfig,
   requested: Partial<DesktopAssistPolicyConfig> = {},
@@ -547,11 +793,22 @@ export function intersectAssistPolicyWithSealedCeiling(
   const guideEnabled = sealedCeiling.guideEnabled && requested.guideEnabled !== false
   const editEnabled = guideEnabled && sealedCeiling.editEnabled && requested.editEnabled !== false
   const imageAssistEnabled = guideEnabled && sealedCeiling.imageAssistEnabled && requested.imageAssistEnabled !== false
+  const voiceInputEnabled = sealedCeiling.voiceInputEnabled && requested.voiceInputEnabled !== false
+  const globalPttHotkeyEnabled = voiceInputEnabled
+    && sealedCeiling.globalPttHotkeyEnabled
+    && requested.globalPttHotkeyEnabled !== false
+  const spokenFeedbackEnabled = sealedCeiling.spokenFeedbackEnabled && requested.spokenFeedbackEnabled !== false
+  const multiTurnEnabled = sealedCeiling.multiTurnEnabled && requested.multiTurnEnabled !== false
 
   const sealedAllowKeys = new Set(sealedCeiling.editAllowlist.map(allowlistEntryKey))
   const narrowedAllowlist = requested.editAllowlist === undefined
     ? sealedCeiling.editAllowlist
     : requested.editAllowlist.filter(entry => sealedAllowKeys.has(allowlistEntryKey(entry)))
+
+  const sealedUiAllowKeys = new Set(sealedCeiling.uiActionAllowlist.map(uiActionEntryKey))
+  const narrowedUiAllowlist = requested.uiActionAllowlist === undefined
+    ? sealedCeiling.uiActionAllowlist
+    : requested.uiActionAllowlist.filter(entry => sealedUiAllowKeys.has(uiActionEntryKey(entry)))
 
   const sealedRouteKeys = new Set(sealedCeiling.approvedRoutes.map(routeEntryKey))
   const candidateRoutes = requested.approvedRoutes === undefined
@@ -565,18 +822,35 @@ export function intersectAssistPolicyWithSealedCeiling(
     })
   const effectiveRoutes = candidateRoutes.length > 0 ? candidateRoutes : sealedCeiling.approvedRoutes
 
-  const clampMin = (ceilingVal: number, reqVal: number | undefined): number => {
-    if (reqVal === undefined || !Number.isInteger(reqVal) || reqVal < 1) return ceilingVal
+  const clampMin = (ceilingVal: number, reqVal: number | undefined, minAllowed = 1): number => {
+    if (reqVal === undefined || !Number.isInteger(reqVal) || reqVal < minAllowed) return ceilingVal
     return Math.min(ceilingVal, reqVal)
   }
 
   const effectiveEditEnabled = editEnabled && narrowedAllowlist.length > 0
+  const effectiveUiActionsEnabled = effectiveEditEnabled
+    && multiTurnEnabled
+    && sealedCeiling.uiActionsEnabled
+    && requested.uiActionsEnabled !== false
+    && narrowedUiAllowlist.length > 0
+
   return resolveAssistPolicyConfig({
     guideEnabled,
     editEnabled: effectiveEditEnabled,
     imageAssistEnabled,
+    voiceInputEnabled,
+    globalPttHotkeyEnabled,
+    spokenFeedbackEnabled,
+    multiTurnEnabled,
+    uiActionsEnabled: effectiveUiActionsEnabled,
     editAllowlist: narrowedAllowlist,
+    uiActionAllowlist: narrowedUiAllowlist,
     approvedRoutes: effectiveRoutes,
+    uiActionVerifyTimeoutMs: clampMin(sealedCeiling.uiActionVerifyTimeoutMs, requested.uiActionVerifyTimeoutMs, 100),
+    maxPttDurationMs: clampMin(sealedCeiling.maxPttDurationMs, requested.maxPttDurationMs, 1_000),
+    barTranscribeTimeoutMs: clampMin(sealedCeiling.barTranscribeTimeoutMs, requested.barTranscribeTimeoutMs, 1_000),
+    transcriptPreviewMs: clampMin(sealedCeiling.transcriptPreviewMs, requested.transcriptPreviewMs, 200),
+    idleFollowupTimeoutMs: clampMin(sealedCeiling.idleFollowupTimeoutMs, requested.idleFollowupTimeoutMs, 5_000),
     confirmationTimeoutMs: clampMin(sealedCeiling.confirmationTimeoutMs, requested.confirmationTimeoutMs),
     launchTicketTtlMs: clampMin(sealedCeiling.launchTicketTtlMs, requested.launchTicketTtlMs),
     pausedLeaseTimeoutMs: clampMin(sealedCeiling.pausedLeaseTimeoutMs, requested.pausedLeaseTimeoutMs),

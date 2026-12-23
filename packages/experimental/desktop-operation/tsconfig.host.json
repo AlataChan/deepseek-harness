@@ -19,6 +19,7 @@
     "src/assist-service.ts",
     "src/assist-supervisor.ts",
     "src/assist-teardown.ts",
+    "src/assist-voice-host.ts",
     "src/assist-worker.ts",
     "src/copy.ts",
     "src/index.ts",
@@ -114,6 +115,12 @@
     },
     {
       "path": "../../typert/protocol"
+    },
+    {
+      "path": "../speech-to-text"
+    },
+    {
+      "path": "../speech-to-text-sensevoice"
     }
   ]
 }

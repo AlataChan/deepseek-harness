@@ -11,6 +11,14 @@ import { mountDesktopAssistUi } from './mount.ts'
 
 export { createAssistInputActionsRegistry, inject, mountDesktopAssistUi, registerAssistUi } from './mount.ts'
 export {
+  AssistVoiceRecordError,
+  createAssistVoiceRecorder,
+  encodeMono16kWav,
+  encodeWavToBase64,
+  type AssistVoiceRecordErrorKind,
+  type AssistVoiceRecorder,
+} from './assist-voice-audio.ts'
+export {
   createAssistSource,
   useAssistSource,
   type AssistSource,

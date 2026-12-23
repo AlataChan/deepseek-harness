@@ -81,23 +81,38 @@ function getMainViewSessionRow(ctx: ClientContext): { readonly id: string; reado
  * @returns Owner-scoped bind/current/clear controller.
  */
 export function createAssistInputActionsRegistry(): {
-  readonly bind: (actions: InputActions | undefined) => () => void
+  readonly bind: (actions: InputActions | undefined, readDraft?: () => string) => () => void
   readonly current: () => InputActions | undefined
+  readonly readDraft: () => string
   readonly clear: () => void
 } {
-  const owners = new Map<symbol, InputActions>()
+  const owners = new Map<symbol, { readonly actions?: InputActions; readonly readDraft?: () => string }>()
   return {
-    bind(actions) {
-      if (actions === undefined) return () => {}
+    bind(actions, readDraft) {
+      if (actions === undefined && readDraft === undefined) return () => {}
       const token = Symbol('desktop-assist-input-actions')
-      owners.set(token, actions)
+      owners.set(token, {
+        ...(actions === undefined ? {} : { actions }),
+        ...(readDraft === undefined ? {} : { readDraft }),
+      })
       return () => {
         owners.delete(token)
       }
     },
     current() {
       let latest: InputActions | undefined
-      for (const actions of owners.values()) latest = actions
+      for (const entry of owners.values()) {
+        if (entry.actions !== undefined) latest = entry.actions
+      }
+      return latest
+    },
+    readDraft() {
+      let latest = ''
+      for (const entry of owners.values()) {
+        if (entry.readDraft !== undefined) {
+          latest = entry.readDraft()
+        }
+      }
       return latest
     },
     clear() {
@@ -128,7 +143,10 @@ export function registerAssistUi(
     disposeLocale,
   ]
 
-  const bindInputActions = (actions: InputActions | undefined): (() => void) => inputActions.bind(actions)
+  const bindInputActions = (
+    actions: InputActions | undefined,
+    readDraft?: () => string,
+  ): (() => void) => inputActions.bind(actions, readDraft)
 
   try {
     const t = ctx.locale.bind(NS)
@@ -168,7 +186,7 @@ export function registerAssistUi(
         locale: NS,
         inject: () => ({
           source,
-          readComposerDraft: () => '',
+          readComposerDraft: () => inputActions.readDraft(),
           getUiLocale: () => (ctx.locale.getSnapshot().active.startsWith('en') ? 'en' : 'zh'),
           onOpenSessionHistory: (sessionId: string) => { openWorkspaceSession(ctx, sessionId) },
         }),

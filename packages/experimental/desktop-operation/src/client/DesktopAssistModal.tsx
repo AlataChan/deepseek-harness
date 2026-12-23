@@ -28,11 +28,18 @@ import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
   AssistClientRecoveryCheckValue,
   DesktopAssistPrivacyPane,
+  DesktopAssistPttShortcut,
   DesktopAssistQuickAppTarget,
   DesktopAssistRunningAppCandidate,
+  DesktopAssistVoicePhase,
   DesktopAssistWindowCandidate,
 } from '../assist-remote-types.ts'
 import { useAssistSource, type AssistSource } from './assist-source.ts'
+import {
+  AssistVoiceRecordError,
+  createAssistVoiceRecorder,
+  type AssistVoiceRecorder,
+} from './assist-voice-audio.ts'
 import { NS, type DesktopAssistKey } from './locales.ts'
 import css from './DesktopAssistModal.module.css'
 
@@ -42,6 +49,7 @@ export interface DesktopAssistModalInjected {
   readonly readComposerDraft: () => string
   readonly getUiLocale: () => 'en' | 'zh'
   readonly onOpenSessionHistory?: (sessionId: string) => void
+  readonly createVoiceRecorder?: () => AssistVoiceRecorder
 }
 
 /** Combined props for {@link DesktopAssistModal}. */
@@ -102,11 +110,20 @@ function formatRecoveryCheckOutcome(
  * @param props - Shared store, composer draft reader, locale getter, and translator.
  * @returns Portal dialog or `null` when closed.
  */
+function isActiveVoicePrepPhase(phase: DesktopAssistVoicePhase | undefined): boolean {
+  return phase === 'checking'
+    || phase === 'downloading'
+    || phase === 'loading'
+    || phase === 'waking'
+    || phase === 'cancelling'
+}
+
 export function DesktopAssistModal({
   source,
   readComposerDraft,
   getUiLocale,
   onOpenSessionHistory,
+  createVoiceRecorder = createAssistVoiceRecorder,
   t,
 }: DesktopAssistModalProps) {
   const state = useAssistSource(source, snap => snap)
@@ -115,6 +132,7 @@ export function DesktopAssistModal({
   const notesInputId = useId()
   const contactInputId = useId()
   const taskInputId = useId()
+  const shortcutSelectId = useId()
 
   /* Practice two-window state (100% local, zero permissions, zero helper, zero model). */
   const [practiceMode, setPracticeMode] = useState<PracticeMode>('guide')
@@ -138,6 +156,14 @@ export function DesktopAssistModal({
   const [launchNotice, setLaunchNotice] = useState<{ readonly ok: boolean; readonly text: string } | null>(null)
   const [checkingRecoveryId, setCheckingRecoveryId] = useState<string | null>(null)
   const [recoveryResults, setRecoveryResults] = useState<Readonly<Record<string, AssistClientRecoveryCheckValue>>>({})
+  const [voiceRecording, setVoiceRecording] = useState(false)
+  const [voiceNotice, setVoiceNotice] = useState<{
+    readonly kind: 'error' | 'permission'
+    readonly text: string
+  } | null>(null)
+  const recorderRef = useRef<AssistVoiceRecorder | null>(null)
+  const recordTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const recordMaxSecRef = useRef<number>(60)
 
   const clearEditTimer = (): void => {
     if (editTimerRef.current !== null) {
@@ -146,15 +172,34 @@ export function DesktopAssistModal({
     }
   }
 
+  const clearRecordTimer = (): void => {
+    if (recordTimerRef.current !== null) {
+      clearTimeout(recordTimerRef.current)
+      recordTimerRef.current = null
+    }
+  }
+
+  const cancelActiveVoiceRecording = (): void => {
+    clearRecordTimer()
+    const active = recorderRef.current
+    recorderRef.current = null
+    setVoiceRecording(false)
+    if (active !== null) {
+      void active.cancel().catch(() => undefined)
+    }
+  }
+
   useEffect(() => {
     if (!state.modalOpen) {
       clearEditTimer()
+      cancelActiveVoiceRecording()
       return undefined
     }
     const draft = readComposerDraft().trim()
     setTaskText(prev => (prev.length > 0 ? prev : draft))
     setLaunchNotice(null)
     setPreviewMessage(null)
+    setVoiceNotice(null)
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
         event.preventDefault()
@@ -165,6 +210,7 @@ export function DesktopAssistModal({
     return () => {
       window.removeEventListener('keydown', onKeyDown)
       clearEditTimer()
+      cancelActiveVoiceRecording()
     }
   }, [source, state.modalOpen, readComposerDraft])
 
@@ -188,6 +234,17 @@ export function DesktopAssistModal({
       }
     }
   }, [state.snapshot, selectedPid, taskText])
+
+  /* Poll local SenseVoice preparation status strictly while open on Real tab and preparing. */
+  useEffect(() => {
+    if (!state.modalOpen || state.activeTab !== 'real' || !isActiveVoicePrepPhase(state.voiceStatus?.phase)) {
+      return undefined
+    }
+    const timer = setInterval(() => {
+      void source.refreshVoiceStatus()
+    }, 600)
+    return () => { clearInterval(timer) }
+  }, [source, state.modalOpen, state.activeTab, state.voiceStatus?.phase])
 
   /* Poll active run status while modal is open on Real tab and a run is active. */
   useEffect(() => {
@@ -349,6 +406,69 @@ export function DesktopAssistModal({
     }
   }
 
+  const handleStopVoiceRecording = async (): Promise<void> => {
+    clearRecordTimer()
+    const active = recorderRef.current
+    recorderRef.current = null
+    setVoiceRecording(false)
+    /* v8 ignore next -- guard against duplicate stop while recorder is already cleared */
+    if (active === null) return
+    const maxSec = recordMaxSecRef.current
+    try {
+      const audioBase64 = await active.stop(maxSec)
+      const res = await source.transcribeSetupAudio(audioBase64, getUiLocale())
+      if (!res.ok) {
+        setVoiceNotice({ kind: 'error', text: t('voice.recordFailed', { detail: res.reason ?? res.code ?? '' }) })
+        return
+      }
+      const spoken = (res.text ?? '').trim()
+      if (spoken.length === 0) {
+        setVoiceNotice({ kind: 'error', text: t('voice.emptyTranscript') })
+        return
+      }
+      setVoiceNotice(null)
+      setTaskText(prev => (prev.trim().length > 0 ? `${prev.trim()} ${spoken}` : spoken))
+    } catch (error: unknown) {
+      if (error instanceof AssistVoiceRecordError && error.kind === 'empty') {
+        setVoiceNotice({ kind: 'error', text: t('voice.emptyTranscript') })
+      } else {
+        const detail = error instanceof Error ? error.message : String(error)
+        setVoiceNotice({ kind: 'error', text: t('voice.recordFailed', { detail }) })
+      }
+    }
+  }
+
+  const handleStartVoiceRecording = async (maxDurationMs: number): Promise<void> => {
+    setVoiceNotice(null)
+    recordMaxSecRef.current = Math.max(1, Math.round(maxDurationMs / 1_000))
+    const recorder = createVoiceRecorder()
+    recorderRef.current = recorder
+    try {
+      await recorder.start((err) => {
+        if (recorderRef.current !== recorder) return
+        clearRecordTimer()
+        recorderRef.current = null
+        setVoiceRecording(false)
+        setVoiceNotice({ kind: 'error', text: t('voice.recordFailed', { detail: err.kind }) })
+      })
+      setVoiceRecording(true)
+      recordTimerRef.current = setTimeout(() => {
+        void handleStopVoiceRecording()
+      }, maxDurationMs)
+    } catch (error: unknown) {
+      recorderRef.current = null
+      setVoiceRecording(false)
+      if (error instanceof AssistVoiceRecordError && error.kind === 'permission') {
+        setVoiceNotice({ kind: 'permission', text: t('voice.micDeniedNotice') })
+      } else if (error instanceof AssistVoiceRecordError && (error.kind === 'unavailable' || error.kind === 'insecure')) {
+        setVoiceNotice({ kind: 'error', text: t('voice.micUnavailableNotice') })
+      } else {
+        const detail = error instanceof Error ? error.message : String(error)
+        setVoiceNotice({ kind: 'error', text: t('voice.recordFailed', { detail }) })
+      }
+    }
+  }
+
   const handleStartRealTask = async (): Promise<void> => {
     setLaunchNotice(null)
     const trimmed = taskText.trim()
@@ -373,6 +493,7 @@ export function DesktopAssistModal({
       ...(selectedWindowId === null ? {} : { startingWindowId: selectedWindowId }),
       preferTextOnly,
       locale: getUiLocale(),
+      ...(state.voiceStatus?.globalPttHotkeyEnabled === true ? { pttShortcut: state.pttShortcut } : {}),
     })
     if (res.ok) {
       setLaunchNotice({ ok: true, text: t('prepare.startedSuccess') })
@@ -402,6 +523,7 @@ export function DesktopAssistModal({
   const quickAppIntentMatched = hasQuickAppIntent(taskText)
   const perms = snapshot?.permissions
   const missingAnyRequiredPerm = perms !== undefined && (!perms.accessibility || !perms.inputMonitoring)
+  const activeVoiceStatus = state.voiceStatus?.voiceInputEnabled === true ? state.voiceStatus : null
 
   const permissionRow = (
     pane: DesktopAssistPrivacyPane,
@@ -775,6 +897,12 @@ export function DesktopAssistModal({
                 {permissionRow('accessibility', 'perms.accessibility', 'perms.accessibilityDesc', perms?.accessibility)}
                 {permissionRow('input-monitoring', 'perms.inputMonitoring', 'perms.inputMonitoringDesc', perms?.inputMonitoring)}
                 {permissionRow('screen-recording', 'perms.screenRecording', 'perms.screenRecordingDesc', perms?.screenRecording)}
+                {(perms?.microphone !== undefined || state.voiceStatus?.voiceInputEnabled === true) && permissionRow(
+                  'microphone',
+                  'perms.microphone',
+                  'perms.microphoneDesc',
+                  perms?.microphone === 'authorized' ? true : perms?.microphone === 'denied' || perms?.microphone === 'restricted' ? false : undefined,
+                )}
 
                 {(missingAnyRequiredPerm || snapshot?.responsibleBuild.sealedBundleDetected === true) && (
                   <div className={css.dragBox} data-assist-drag-guide="">
@@ -953,6 +1081,158 @@ export function DesktopAssistModal({
                 </div>
 
                 <label htmlFor={taskInputId} className={css.label}>{t('prepare.taskLabel')}</label>
+                {activeVoiceStatus !== null && (
+                  <div className={css.voiceBox} data-assist-voice-panel="">
+                    <span className={css.sectionTitle}>{t('voice.sectionTitle')}</span>
+                    {(activeVoiceStatus.phase === 'unprepared'
+                      || activeVoiceStatus.phase === 'cancelled'
+                      || activeVoiceStatus.phase === 'failed') && (
+                      <>
+                        <p className={css.note}>{t('voice.unpreparedHint')}</p>
+                        {activeVoiceStatus.phase === 'failed' && activeVoiceStatus.errorMessage !== undefined && (
+                          <p className={css.errorNote}>
+                            {t('voice.failedHint', { detail: activeVoiceStatus.errorMessage })}
+                          </p>
+                        )}
+                        <div className={css.rowActions}>
+                          {activeVoiceStatus.downloadSources.includes('https://hf-mirror.com') && (
+                            <button
+                              type="button"
+                              className={`${css.pillBtn} ${css.pillBtnPrimary}`}
+                              data-assist-voice-prepare="hf-mirror"
+                              disabled={state.voiceActionPending}
+                              onClick={() => { void source.prepareVoiceModel('https://hf-mirror.com') }}
+                            >
+                              {t('voice.prepareMirrorButton')}
+                            </button>
+                          )}
+                          {activeVoiceStatus.downloadSources.includes('https://huggingface.co') && (
+                            <button
+                              type="button"
+                              className={css.pillBtn}
+                              data-assist-voice-prepare="huggingface"
+                              disabled={state.voiceActionPending}
+                              onClick={() => { void source.prepareVoiceModel('https://huggingface.co') }}
+                            >
+                              {t('voice.prepareOfficialButton')}
+                            </button>
+                          )}
+                          {activeVoiceStatus.downloadSources.length === 0 && (
+                            <button
+                              type="button"
+                              className={`${css.pillBtn} ${css.pillBtnPrimary}`}
+                              data-assist-voice-prepare="default"
+                              disabled={state.voiceActionPending}
+                              onClick={() => { void source.prepareVoiceModel() }}
+                            >
+                              {t('voice.prepareDefaultButton')}
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    {isActiveVoicePrepPhase(activeVoiceStatus.phase) && (
+                      <div className={css.rowActions} data-assist-voice-progress="">
+                        <span className={css.note}>
+                          {activeVoiceStatus.phase === 'downloading'
+                            && activeVoiceStatus.activeResource !== undefined
+                            && activeVoiceStatus.completedBytes !== undefined
+                            ? t('voice.downloadingProgress', {
+                              resource: activeVoiceStatus.activeResource,
+                              mb: (activeVoiceStatus.completedBytes / (1024 * 1024)).toFixed(1),
+                            })
+                            : t('voice.preparingStatus')}
+                        </span>
+                        <button
+                          type="button"
+                          className={css.pillBtn}
+                          data-assist-voice-cancel-prepare=""
+                          disabled={state.voiceActionPending || activeVoiceStatus.phase === 'cancelling'}
+                          onClick={() => { void source.cancelVoicePreparation() }}
+                        >
+                          {t('voice.cancelPrepareButton')}
+                        </button>
+                      </div>
+                    )}
+
+                    {(activeVoiceStatus.phase === 'standby' || activeVoiceStatus.phase === 'ready') && (
+                      <div className={css.rowActions} data-assist-voice-ready="">
+                        {!voiceRecording ? (
+                          <button
+                            type="button"
+                            className={css.pillBtn}
+                            data-assist-voice-record=""
+                            disabled={state.voiceTranscribing}
+                            onClick={() => {
+                              void handleStartVoiceRecording(activeVoiceStatus.maxPttDurationMs)
+                            }}
+                          >
+                            {state.voiceTranscribing ? t('voice.transcribingStatus') : t('voice.recordButton')}
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className={`${css.pillBtn} ${css.pillBtnPrimary}`}
+                              data-assist-voice-stop-record=""
+                              onClick={() => { void handleStopVoiceRecording() }}
+                            >
+                              {t('voice.stopRecordButton')}
+                            </button>
+                            <button
+                              type="button"
+                              className={css.pillBtn}
+                              data-assist-voice-cancel-record=""
+                              onClick={() => { cancelActiveVoiceRecording() }}
+                            >
+                              {t('voice.cancelRecordButton')}
+                            </button>
+                            <span className={css.note}>{t('voice.recordingStatus')}</span>
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {voiceNotice !== null && (
+                      <div className={css.rowActions} data-assist-voice-notice="">
+                        <p className={css.errorNote}>{voiceNotice.text}</p>
+                        {voiceNotice.kind === 'permission' && (
+                          <button
+                            type="button"
+                            className={css.pillBtn}
+                            data-assist-voice-mic-settings=""
+                            onClick={() => { handleOpenSettings('microphone') }}
+                          >
+                            {t('voice.openMicSettings')}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {activeVoiceStatus.globalPttHotkeyEnabled && (
+                      <div className={css.voiceShortcutRow} data-assist-voice-shortcut="">
+                        <label htmlFor={shortcutSelectId} className={css.label}>
+                          {t('voice.shortcutLabel')}
+                        </label>
+                        <select
+                          id={shortcutSelectId}
+                          className={css.select}
+                          value={state.pttShortcut}
+                          onChange={(e) => {
+                            source.setPttShortcut(e.target.value as DesktopAssistPttShortcut)
+                          }}
+                        >
+                          <option value="none">{t('voice.shortcutNone')}</option>
+                          <option value="Ctrl+Alt+Space">{t('voice.shortcutCtrlAltSpace')}</option>
+                          <option value="Shift+Alt+Space">{t('voice.shortcutShiftAltSpace')}</option>
+                          <option value="Alt+Space">{t('voice.shortcutAltSpace')}</option>
+                        </select>
+                        <p className={css.note}>{t('voice.shortcutHint')}</p>
+                      </div>
+                    )}
+                  </div>
+                )}
                 <textarea
                   id={taskInputId}
                   className={css.textarea}

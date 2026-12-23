@@ -16,11 +16,15 @@ import type {
   AssistClientRecoverySummary,
   DesktopAssistPrepareQuickAppResult,
   DesktopAssistPrivacyPane,
+  DesktopAssistPttShortcut,
   DesktopAssistQuickAppTarget,
   DesktopAssistSetupSnapshot,
   DesktopAssistSimpleActionResult,
   DesktopAssistStartTaskInput,
   DesktopAssistStartTaskResult,
+  DesktopAssistTranscribeAudioInput,
+  DesktopAssistTranscribeAudioResult,
+  DesktopAssistVoiceStatus,
 } from '../assist-remote-types.ts'
 
 /** Typed client view of the Host `desktopAssist` Typert Remote namespace. */
@@ -42,6 +46,15 @@ export interface DesktopAssistRemoteClient {
     input: DesktopAssistStartTaskInput,
   ) => Promise<RemoteResult<DesktopAssistStartTaskResult>>
   readonly stopActiveTask: () => Promise<RemoteResult<DesktopAssistSimpleActionResult>>
+  readonly getVoiceStatus?: () => Promise<RemoteResult<DesktopAssistVoiceStatus>>
+  readonly prepareVoiceModel?: (
+    input: { readonly downloadSource?: string | undefined },
+  ) => Promise<RemoteResult<DesktopAssistSimpleActionResult>>
+  readonly cancelVoicePreparation?: () => Promise<RemoteResult<DesktopAssistSimpleActionResult>>
+  readonly transcribeSetupAudio?: (
+    input: DesktopAssistTranscribeAudioInput,
+    signal?: AbortSignal,
+  ) => Promise<RemoteResult<DesktopAssistTranscribeAudioResult>>
 }
 
 /** Optional subset of `ctx.remote.session` used for read-only recovery inspection. */
@@ -69,6 +82,10 @@ export interface DesktopAssistUiState {
   error: string | null
   orphanedRecoveryStatus: 'idle' | 'loading' | 'ok' | 'unavailable'
   orphanedRecoveryActions: readonly AssistClientRecoverySummary[]
+  voiceStatus: DesktopAssistVoiceStatus | null
+  voiceActionPending: boolean
+  voiceTranscribing: boolean
+  pttShortcut: DesktopAssistPttShortcut
 }
 
 /** Controller shared across Home entry, Composer trigger, Modal, and Tool cards. */
@@ -79,6 +96,15 @@ export interface AssistSource {
   readonly closeModal: () => void
   readonly setActiveTab: (tab: DesktopAssistModalTab) => void
   readonly refreshSetup: (probeApps?: boolean) => Promise<DesktopAssistSetupSnapshot | null>
+  readonly refreshVoiceStatus: () => Promise<DesktopAssistVoiceStatus | null>
+  readonly prepareVoiceModel: (downloadSource?: string) => Promise<DesktopAssistSimpleActionResult>
+  readonly cancelVoicePreparation: () => Promise<DesktopAssistSimpleActionResult>
+  readonly transcribeSetupAudio: (
+    audioBase64: string,
+    language?: string,
+    signal?: AbortSignal,
+  ) => Promise<DesktopAssistTranscribeAudioResult>
+  readonly setPttShortcut: (shortcut: DesktopAssistPttShortcut) => void
   readonly prepareQuickApp: (target: DesktopAssistQuickAppTarget) => Promise<DesktopAssistPrepareQuickAppResult>
   readonly highlightWindow: (pid: number, windowId: number) => Promise<DesktopAssistSimpleActionResult>
   readonly openPrivacySettings: (pane: DesktopAssistPrivacyPane) => Promise<DesktopAssistSimpleActionResult>
@@ -107,6 +133,10 @@ const INITIAL_STATE: DesktopAssistUiState = {
   error: null,
   orphanedRecoveryStatus: 'idle',
   orphanedRecoveryActions: [],
+  voiceStatus: null,
+  voiceActionPending: false,
+  voiceTranscribing: false,
+  pttShortcut: 'none',
 }
 
 function formatErrorDetail(error: unknown): string {
@@ -196,6 +226,7 @@ export function createAssistSource(
     setState({ activeTab: tab, error: null })
     if (tab === 'real') {
       void refreshSetup(true)
+      void refreshVoiceStatus()
     } else if (tab === 'recovery') {
       void refreshOrphanedRecovery()
     }
@@ -206,6 +237,7 @@ export function createAssistSource(
     setState({ modalOpen: true, activeTab: nextTab, error: null })
     if (nextTab === 'real') {
       void refreshSetup(true)
+      void refreshVoiceStatus()
     } else if (nextTab === 'recovery') {
       void refreshOrphanedRecovery()
     }
@@ -213,6 +245,84 @@ export function createAssistSource(
 
   const closeModal = (): void => {
     setState({ modalOpen: false, error: null })
+  }
+
+  const refreshVoiceStatus = async (): Promise<DesktopAssistVoiceStatus | null> => {
+    if (isDisposed() || remote?.getVoiceStatus === undefined) return null
+    try {
+      const res = await remote.getVoiceStatus()
+      if (isDisposed() || !res.ok) return null
+      setState({ voiceStatus: res.value })
+      return res.value
+    } catch {
+      return null
+    }
+  }
+
+  const prepareVoiceModel = async (downloadSource?: string): Promise<DesktopAssistSimpleActionResult> => {
+    if (remote?.prepareVoiceModel === undefined) return { ok: false, detail: 'remote_unavailable' }
+    setState({ voiceActionPending: true, error: null })
+    try {
+      const res = await remote.prepareVoiceModel(
+        downloadSource === undefined ? {} : { downloadSource },
+      )
+      setState({ voiceActionPending: false })
+      if (!res.ok) {
+        setState({ error: res.error.message })
+        return { ok: false, detail: res.error.message }
+      }
+      if (res.value.ok) {
+        void refreshVoiceStatus()
+      }
+      return res.value
+    } catch (error: unknown) {
+      const msg = formatErrorDetail(error)
+      setState({ voiceActionPending: false, error: msg })
+      return { ok: false, detail: msg }
+    }
+  }
+
+  const cancelVoicePreparation = async (): Promise<DesktopAssistSimpleActionResult> => {
+    if (remote?.cancelVoicePreparation === undefined) return { ok: false, detail: 'remote_unavailable' }
+    setState({ voiceActionPending: true })
+    try {
+      const res = await remote.cancelVoicePreparation()
+      setState({ voiceActionPending: false })
+      void refreshVoiceStatus()
+      return res.ok ? res.value : { ok: false, detail: res.error.message }
+    } catch (error: unknown) {
+      setState({ voiceActionPending: false })
+      return { ok: false, detail: formatErrorDetail(error) }
+    }
+  }
+
+  const transcribeSetupAudio = async (
+    audioBase64: string,
+    language?: string,
+    signal?: AbortSignal,
+  ): Promise<DesktopAssistTranscribeAudioResult> => {
+    if (remote?.transcribeSetupAudio === undefined) {
+      return { ok: false, code: 'UNAVAILABLE', reason: 'Voice transcription remote unavailable' }
+    }
+    setState({ voiceTranscribing: true, error: null })
+    try {
+      const res = await remote.transcribeSetupAudio(
+        language === undefined ? { audioBase64 } : { audioBase64, language },
+        signal,
+      )
+      setState({ voiceTranscribing: false })
+      if (!res.ok) {
+        return { ok: false, code: res.error.code, reason: res.error.message }
+      }
+      return res.value
+    } catch (error: unknown) {
+      setState({ voiceTranscribing: false })
+      return { ok: false, code: 'TRANSCRIPTION_FAILED', reason: formatErrorDetail(error) }
+    }
+  }
+
+  const setPttShortcut = (shortcut: DesktopAssistPttShortcut): void => {
+    setState({ pttShortcut: shortcut })
   }
 
   const highlightWindow = async (pid: number, windowId: number): Promise<DesktopAssistSimpleActionResult> => {
@@ -342,6 +452,11 @@ export function createAssistSource(
     closeModal,
     setActiveTab,
     refreshSetup,
+    refreshVoiceStatus,
+    prepareVoiceModel,
+    cancelVoicePreparation,
+    transcribeSetupAudio,
+    setPttShortcut,
     prepareQuickApp,
     highlightWindow,
     openPrivacySettings,

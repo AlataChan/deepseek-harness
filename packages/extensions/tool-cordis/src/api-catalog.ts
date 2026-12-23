@@ -2568,9 +2568,33 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Whether the highlight preview succeeded.',
       },
       {
+        signature: 'getVoiceStatus(): DesktopAssistVoiceStatus',
+        description: 'Read local SenseVoice readiness and download status without initiating downloads.',
+        parameters: [],
+        returns: 'Structured {@link DesktopAssistVoiceStatus}.',
+      },
+      {
+        signature: 'prepareVoiceModel(input: { readonly downloadSource?: string | undefined }): DesktopAssistSimpleActionResult',
+        description: 'Start or join one Host-owned local SenseVoice download/preparation task.',
+        parameters: [{ name: 'input', description: 'Optional advertised download source origin (`HF-Mirror` or `Hugging Face`).' }],
+        returns: 'Whether preparation started cleanly.',
+      },
+      {
+        signature: 'async cancelVoicePreparation(): Promise<DesktopAssistSimpleActionResult>',
+        description: 'Cancel any in-flight local SenseVoice model preparation.',
+        parameters: [],
+        returns: 'Whether cancellation settled cleanly.',
+      },
+      {
+        signature: 'async transcribeSetupAudio( input: DesktopAssistTranscribeAudioInput, signal: AbortSignal, ): Promise<DesktopAssistTranscribeAudioResult>',
+        description: 'Transcribe one canonical 16 kHz mono PCM16 WAV setup-modal recording locally in memory.',
+        parameters: [{ name: 'input', description: 'Canonical base64 WAV payload and optional language hint.' }, { name: 'signal', description: 'Caller cancellation signal.' }],
+        returns: 'Recognized plain text and measured durations, or a typed refusal code.',
+      },
+      {
         signature: 'openPrivacySettings(pane: DesktopAssistPrivacyPane): DesktopAssistSimpleActionResult',
-        description: 'Open one exact macOS System Settings Privacy & Security pane from the closed 3-member enum.',
-        parameters: [{ name: 'pane', description: 'Privacy pane target (`accessibility`, `input-monitoring`, or `screen-recording`).' }],
+        description: 'Open one exact macOS System Settings Privacy & Security pane from the closed 4-member enum.',
+        parameters: [{ name: 'pane', description: 'Privacy pane target (`accessibility`, `input-monitoring`, `screen-recording`, or `microphone`).' }],
         returns: 'Whether `/usr/bin/open` launched cleanly.',
       },
       {
@@ -2645,6 +2669,30 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Immediately revoke and tear down any active desktop assistance run owned by this Host.',
         parameters: [],
         returns: 'Teardown outcome.',
+      },
+      {
+        signature: '@Remote getVoiceStatus(): Promise<DesktopAssistVoiceStatus>',
+        description: 'Read local SenseVoice voice-input readiness and download progress without initiating downloads.',
+        parameters: [],
+        returns: 'Structured local voice readiness status.',
+      },
+      {
+        signature: '@Remote prepareVoiceModel(input: { readonly downloadSource?: string | undefined }): Promise<DesktopAssistSimpleActionResult>',
+        description: 'Start or join one Host-owned local SenseVoice model preparation download (`HF-Mirror` or `Hugging Face`).',
+        parameters: [{ name: 'input', description: 'Optional advertised download source origin.' }],
+        returns: 'Whether preparation started cleanly.',
+      },
+      {
+        signature: '@Remote async cancelVoicePreparation(): Promise<DesktopAssistSimpleActionResult>',
+        description: 'Cancel any in-flight local SenseVoice model preparation download.',
+        parameters: [],
+        returns: 'Whether cancellation settled cleanly.',
+      },
+      {
+        signature: '@Remote async transcribeSetupAudio( input: DesktopAssistTranscribeAudioInput, signal: AbortSignal, ): Promise<DesktopAssistTranscribeAudioResult>',
+        description: 'Transcribe one canonical 16 kHz mono PCM16 WAV setup-modal recording locally in memory.',
+        parameters: [{ name: 'input', description: 'Canonical base64 WAV payload and optional language hint.' }, { name: 'signal', description: 'Client cancellation signal.' }],
+        returns: 'Recognized plain text and measured durations, or a typed refusal code.',
       },
     ],
   },
@@ -10352,11 +10400,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DesktopAssistPermissionState',
-    declaration: 'export interface DesktopAssistPermissionState {\n    readonly accessibility: boolean;\n    readonly inputMonitoring: boolean;\n    readonly screenRecording: boolean;\n}',
+    declaration: 'export interface DesktopAssistPermissionState {\n    readonly accessibility: boolean;\n    readonly inputMonitoring: boolean;\n    readonly screenRecording: boolean;\n    readonly microphone?: \'authorized\' | \'denied\' | \'not-determined\' | \'restricted\' | undefined;\n}',
   },
   {
     name: 'DesktopAssistPolicyConfig',
-    declaration: 'export interface DesktopAssistPolicyConfig {\n    readonly guideEnabled: boolean;\n    readonly editEnabled: boolean;\n    readonly imageAssistEnabled: boolean;\n    readonly editAllowlist: readonly EditAllowlistEntry[];\n    readonly confirmationTimeoutMs: number;\n    readonly launchTicketTtlMs: number;\n    readonly pausedLeaseTimeoutMs: number;\n    readonly inputQuietMs: number;\n    readonly axMessagingTimeoutMs: number;\n    readonly readbackTimeoutMs: number;\n    readonly actionBusyTimeoutMs: number;\n    readonly helperHandshakeTimeoutMs: number;\n    readonly helperHeartbeatMs: number;\n    readonly helperHeartbeatMissLimit: number;\n    readonly helperShutdownGraceMs: number;\n    readonly replacementReconcileAttemptMs: number;\n    readonly maxObservationNodes: number;\n    readonly maxObservationBytes: number;\n    readonly maxCropPixels: number;\n    readonly maxCropBytes: number;\n    readonly approvedRoutes: readonly ApprovedCatalogRoute[];\n}',
+    declaration: 'export interface DesktopAssistPolicyConfig {\n    readonly guideEnabled: boolean;\n    readonly editEnabled: boolean;\n    readonly imageAssistEnabled: boolean;\n    readonly voiceInputEnabled: boolean;\n    readonly globalPttHotkeyEnabled: boolean;\n    readonly spokenFeedbackEnabled: boolean;\n    readonly multiTurnEnabled: boolean;\n    readonly uiActionsEnabled: boolean;\n    readonly editAllowlist: readonly EditAllowlistEntry[];\n    readonly uiActionAllowlist: readonly UiActionAllowlistEntry[];\n    readonly uiActionVerifyTimeoutMs: number;\n    readonly maxPttDurationMs: number;\n    readonly barTranscribeTimeoutMs: number;\n    readonly transcriptPreviewMs: number;\n    readonly idleFollowupTimeoutMs: number;\n    readonly confirmationTimeoutMs: number;\n    readonly launchTicketTtlMs: number;\n    readonly pausedLeaseTimeoutMs: number;\n    readonly inputQuietMs: number;\n    readonly axMessagingTimeoutMs: number;\n    readonly readbackTimeoutMs: number;\n    readonly actionBusyTimeoutMs: number;\n    readonly helperHandshakeTimeoutMs: number;\n    readonly helperHeartbeatMs: number;\n    readonly helperHeartbeatMissLimit: number;\n    readonly helperShutdownGraceMs: number;\n    readonly replacementReconcileAttemptMs: number;\n    readonly maxObservationNodes: number;\n    readonly maxObservationBytes: number;\n    readonly maxCropPixels: number;\n    readonly maxCropBytes: number;\n    readonly approvedRoutes: readonly ApprovedCatalogRoute[];\n}',
   },
   {
     name: 'DesktopAssistPrepareQuickAppResult',
@@ -10364,7 +10412,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DesktopAssistPrivacyPane',
-    declaration: 'export type DesktopAssistPrivacyPane = \'accessibility\' | \'input-monitoring\' | \'screen-recording\';',
+    declaration: 'export type DesktopAssistPrivacyPane = \'accessibility\' | \'input-monitoring\' | \'screen-recording\' | \'microphone\';',
+  },
+  {
+    name: 'DesktopAssistPttShortcut',
+    declaration: 'export type DesktopAssistPttShortcut = \'none\' | \'Alt+Space\' | \'Ctrl+Alt+Space\' | \'Shift+Alt+Space\';',
   },
   {
     name: 'DesktopAssistQuickAppTarget',
@@ -10404,7 +10456,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DesktopAssistSetupSnapshot',
-    declaration: 'export interface DesktopAssistSetupSnapshot {\n    readonly platformSupported: boolean;\n    readonly platform: string;\n    readonly arch: string;\n    readonly guideEnabled: boolean;\n    readonly editEnabled: boolean;\n    readonly imageAssistEnabled: boolean;\n    readonly canLaunchGuide: boolean;\n    readonly canLaunchEdit: boolean;\n    readonly approvedRoutes: readonly DesktopAssistApprovedRouteView[];\n    readonly permissions?: DesktopAssistPermissionState | undefined;\n    readonly responsibleBuild: DesktopAssistResponsibleBuildInfo;\n    readonly runningApps: readonly DesktopAssistRunningAppCandidate[];\n    readonly activeRun?: DesktopAssistActiveRunView | undefined;\n    readonly lastCompletedRun?: DesktopAssistCompletedRunView | undefined;\n    readonly blockers: readonly string[];\n}',
+    declaration: 'export interface DesktopAssistSetupSnapshot {\n    readonly platformSupported: boolean;\n    readonly platform: string;\n    readonly arch: string;\n    readonly guideEnabled: boolean;\n    readonly editEnabled: boolean;\n    readonly imageAssistEnabled: boolean;\n    readonly voiceInputEnabled?: boolean | undefined;\n    readonly globalPttHotkeyEnabled?: boolean | undefined;\n    readonly canLaunchGuide: boolean;\n    readonly canLaunchEdit: boolean;\n    readonly approvedRoutes: readonly DesktopAssistApprovedRouteView[];\n    readonly permissions?: DesktopAssistPermissionState | undefined;\n    readonly responsibleBuild: DesktopAssistResponsibleBuildInfo;\n    readonly runningApps: readonly DesktopAssistRunningAppCandidate[];\n    readonly activeRun?: DesktopAssistActiveRunView | undefined;\n    readonly lastCompletedRun?: DesktopAssistCompletedRunView | undefined;\n    readonly blockers: readonly string[];\n}',
   },
   {
     name: 'DesktopAssistShellLivenessKind',
@@ -10416,7 +10468,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DesktopAssistStartTaskInput',
-    declaration: 'export interface DesktopAssistStartTaskInput {\n    readonly mode: \'guide\' | \'edit\';\n    readonly taskText: string;\n    readonly targetPid: number;\n    readonly targetBundleId: string;\n    readonly targetSigningTeam: string;\n    readonly targetVersion: string;\n    readonly appDisplayName: string;\n    readonly startingWindowId?: number | undefined;\n    readonly allowedDocuments?: readonly string[] | undefined;\n    readonly preferTextOnly: boolean;\n    readonly locale: \'en\' | \'zh\';\n}',
+    declaration: 'export interface DesktopAssistStartTaskInput {\n    readonly mode: \'guide\' | \'edit\';\n    readonly taskText: string;\n    readonly targetPid: number;\n    readonly targetBundleId: string;\n    readonly targetSigningTeam: string;\n    readonly targetVersion: string;\n    readonly appDisplayName: string;\n    readonly startingWindowId?: number | undefined;\n    readonly allowedDocuments?: readonly string[] | undefined;\n    readonly preferTextOnly: boolean;\n    readonly locale: \'en\' | \'zh\';\n    readonly pttShortcut?: DesktopAssistPttShortcut | undefined;\n}',
   },
   {
     name: 'DesktopAssistStartTaskResult',
@@ -10429,6 +10481,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DesktopAssistTerminalResult',
     declaration: 'export interface DesktopAssistTerminalResult {\n    readonly sessionId?: string;\n    readonly outcome: string;\n    readonly verifiedEdits: number;\n    readonly summary: string;\n    readonly error?: string;\n}',
+  },
+  {
+    name: 'DesktopAssistTranscribeAudioInput',
+    declaration: 'export interface DesktopAssistTranscribeAudioInput {\n    readonly audioBase64: string;\n    readonly language?: string | undefined;\n}',
+  },
+  {
+    name: 'DesktopAssistTranscribeAudioResult',
+    declaration: 'export interface DesktopAssistTranscribeAudioResult {\n    readonly ok: boolean;\n    readonly text?: string | undefined;\n    readonly audioSeconds?: number | undefined;\n    readonly inferenceSeconds?: number | undefined;\n    readonly code?: string | undefined;\n    readonly reason?: string | undefined;\n}',
+  },
+  {
+    name: 'DesktopAssistVoicePhase',
+    declaration: 'export type DesktopAssistVoicePhase = \'disabled\' | \'unavailable\' | \'unprepared\' | \'checking\' | \'downloading\' | \'loading\' | \'waking\' | \'cancelling\' | \'cancelled\' | \'failed\' | \'standby\' | \'ready\';',
+  },
+  {
+    name: 'DesktopAssistVoiceStatus',
+    declaration: 'export interface DesktopAssistVoiceStatus {\n    readonly voiceInputEnabled: boolean;\n    readonly globalPttHotkeyEnabled: boolean;\n    readonly maxPttDurationMs: number;\n    readonly providerSource: \'shared-speech-service\' | \'scoped-sensevoice\' | \'unavailable\';\n    readonly phase: DesktopAssistVoicePhase;\n    readonly downloadSources: readonly string[];\n    readonly activeResource?: string | undefined;\n    readonly completedBytes?: number | undefined;\n    readonly totalBytes?: number | undefined;\n    readonly errorMessage?: string | undefined;\n}',
   },
   {
     name: 'DesktopAssistWindowBounds',
@@ -15301,6 +15369,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'TypertTypeModel',
     declaration: 'export interface TypertTypeModel {\n    readonly name: string;\n    readonly declaration: string;\n}',
+  },
+  {
+    name: 'UiActionAllowlistEntry',
+    declaration: 'export interface UiActionAllowlistEntry {\n    readonly bundleId: string;\n    readonly signingTeam: string;\n    readonly minVersion: string;\n    readonly maxVersion: string;\n    readonly action: \'press\' | \'toggle\' | \'select\';\n    readonly controlRole: UiActionControlRole;\n    readonly expectedEffect?: UiActionExpectedEffect | undefined;\n    readonly expectedTargetIdentifier?: string | undefined;\n    readonly match: UiActionMatchRule;\n}',
+  },
+  {
+    name: 'UiActionControlRole',
+    declaration: 'export type UiActionControlRole = \'AXButton\' | \'AXDisclosureTriangle\' | \'AXCheckBox\' | \'AXRadioButton\' | \'AXTabGroup\' | \'AXRow\' | \'AXOutlineRow\';',
+  },
+  {
+    name: 'UiActionExpectedEffect',
+    declaration: 'export type UiActionExpectedEffect = \'disclosure-expanded-flip\' | \'in-scope-window-opened\' | \'target-control-appeared\' | \'target-control-disappeared\';',
+  },
+  {
+    name: 'UiActionMatchRule',
+    declaration: 'export interface UiActionMatchRule {\n    readonly controlIdentifier?: string | undefined;\n    readonly exactStaticLabels?: readonly string[] | undefined;\n}',
   },
   {
     name: 'UiElement',

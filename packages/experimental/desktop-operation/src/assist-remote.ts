@@ -18,6 +18,9 @@ import type {
   DesktopAssistSimpleActionResult,
   DesktopAssistStartTaskInput,
   DesktopAssistStartTaskResult,
+  DesktopAssistTranscribeAudioInput,
+  DesktopAssistTranscribeAudioResult,
+  DesktopAssistVoiceStatus,
 } from './assist-remote-types.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -129,5 +132,49 @@ export class DesktopAssistRemote extends TypertRemoteService {
   @Remote
   async stopActiveTask(): Promise<DesktopAssistSimpleActionResult> {
     return await this.service.stopActiveRun()
+  }
+
+  /**
+   * Read local SenseVoice voice-input readiness and download progress without initiating downloads.
+   * @returns Structured local voice readiness status.
+   */
+  @Remote
+  getVoiceStatus(): Promise<DesktopAssistVoiceStatus> {
+    return Promise.resolve(this.service.getVoiceStatus())
+  }
+
+  /**
+   * Start or join one Host-owned local SenseVoice model preparation download (`HF-Mirror` or `Hugging Face`).
+   * @param input - Optional advertised download source origin.
+   * @returns Whether preparation started cleanly.
+   */
+  @Remote
+  prepareVoiceModel(input: {
+    readonly downloadSource?: string | undefined
+  }): Promise<DesktopAssistSimpleActionResult> {
+    return Promise.resolve(this.service.prepareVoiceModel(input))
+  }
+
+  /**
+   * Cancel any in-flight local SenseVoice model preparation download.
+   * @returns Whether cancellation settled cleanly.
+   */
+  @Remote
+  async cancelVoicePreparation(): Promise<DesktopAssistSimpleActionResult> {
+    return await this.service.cancelVoicePreparation()
+  }
+
+  /**
+   * Transcribe one canonical 16 kHz mono PCM16 WAV setup-modal recording locally in memory.
+   * @param input - Canonical base64 WAV payload and optional language hint.
+   * @param signal - Client cancellation signal.
+   * @returns Recognized plain text and measured durations, or a typed refusal code.
+   */
+  @Remote
+  async transcribeSetupAudio(
+    input: DesktopAssistTranscribeAudioInput,
+    signal: AbortSignal,
+  ): Promise<DesktopAssistTranscribeAudioResult> {
+    return await this.service.transcribeSetupAudio(input, signal)
   }
 }

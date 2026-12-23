@@ -5,7 +5,7 @@
  * @module @deepseek-ai/dsh-experimental-desktop-operation/client/DesktopAssistEntries
  */
 
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { IconInspectOutlineRegular, MenuItemButton, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-experimental-desktop-ask-data/client'
@@ -17,9 +17,15 @@ import css from './DesktopAssistEntries.module.css'
 /** Injected controller shared by both entry buttons. */
 export interface DesktopAssistEntryInjected {
   readonly source: AssistSource
-  readonly bindInputActions: (actions: InputActions | undefined) => (() => void) | void
+  readonly bindInputActions: (
+    actions: InputActions | undefined,
+    readDraft?: () => string,
+  ) => (() => void) | void
   readonly isViewingAssistHistory: () => boolean
 }
+
+const fallbackUseInput = <T,>(selector: (state: { readonly draft: string } | undefined) => T): T =>
+  selector(undefined)
 
 /** Props for {@link DesktopAssistCapabilitiesRow}. */
 export type DesktopAssistCapabilitiesRowProps =
@@ -39,10 +45,15 @@ export type DesktopAssistComposerButtonProps =
  * @returns Capability card button or overflow menu item.
  */
 export function DesktopAssistCapabilitiesRow({
-  close, presentation, source, inputActions, bindInputActions, t,
+  close, presentation, source, inputActions, useInput, bindInputActions, t,
 }: DesktopAssistCapabilitiesRowProps) {
+  const selectInput = useInput ?? fallbackUseInput
+  const currentDraft = selectInput(s => s?.draft ?? '') ?? ''
+  const draftRef = useRef(currentDraft)
+  draftRef.current = currentDraft
+
   useEffect(() => {
-    const release = bindInputActions(inputActions)
+    const release = bindInputActions(inputActions, () => draftRef.current)
     return () => { release?.() }
   }, [bindInputActions, inputActions])
 
@@ -88,12 +99,16 @@ export function DesktopAssistCapabilitiesRow({
  * @returns Compact toolbar button opening the Desktop Assistance modal.
  */
 export function DesktopAssistComposerButton({
-  source, inputActions, bindInputActions, isViewingAssistHistory, t,
+  source, inputActions, useInput, bindInputActions, isViewingAssistHistory, t,
 }: DesktopAssistComposerButtonProps) {
   const activeRun = useAssistSource(source, snap => snap.snapshot?.activeRun)
+  const selectInput = useInput ?? fallbackUseInput
+  const currentDraft = selectInput(s => s?.draft ?? '') ?? ''
+  const draftRef = useRef(currentDraft)
+  draftRef.current = currentDraft
 
   useEffect(() => {
-    const release = bindInputActions(inputActions)
+    const release = bindInputActions(inputActions, () => draftRef.current)
     return () => { release?.() }
   }, [bindInputActions, inputActions])
 

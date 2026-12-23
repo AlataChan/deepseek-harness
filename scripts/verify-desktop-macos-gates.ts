@@ -76,6 +76,7 @@ export const ASSIST_SMOKE_REQUIRED_CASE_IDS = [
   'supervisor-corrupt-teardown-refusal',
   'supervisor-untrusted-helper-path-refusal',
   'setpgid-exec-negative-fd-and-path-refusal',
+  'seeded-speech-sensevoice-resolution-and-coexistence',
 ] as const
 
 /** Additional interactive/TCC/hardware case IDs required for full P0 `--assist-only` qualification. */

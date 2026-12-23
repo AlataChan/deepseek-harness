@@ -181,8 +181,35 @@ inspectSetup(options?: { readonly includeProbe?: boolean }): DesktopAssistSetupS
 highlightTargetWindow(input: { readonly pid: number readonly windowId: number readonly durationMs?: number | undefined }): DesktopAssistSimpleActionResult
 
 /**
- * Open one exact macOS System Settings Privacy & Security pane from the closed 3-member enum.
- * @param pane - Privacy pane target (`accessibility`, `input-monitoring`, or `screen-recording`).
+ * Read local SenseVoice readiness and download status without initiating downloads.
+ * @returns Structured {@link DesktopAssistVoiceStatus}.
+ */
+getVoiceStatus(): DesktopAssistVoiceStatus
+
+/**
+ * Start or join one Host-owned local SenseVoice download/preparation task.
+ * @param input - Optional advertised download source origin (`HF-Mirror` or `Hugging Face`).
+ * @returns Whether preparation started cleanly.
+ */
+prepareVoiceModel(input: { readonly downloadSource?: string | undefined }): DesktopAssistSimpleActionResult
+
+/**
+ * Cancel any in-flight local SenseVoice model preparation.
+ * @returns Whether cancellation settled cleanly.
+ */
+async cancelVoicePreparation(): Promise<DesktopAssistSimpleActionResult>
+
+/**
+ * Transcribe one canonical 16 kHz mono PCM16 WAV setup-modal recording locally in memory.
+ * @param input - Canonical base64 WAV payload and optional language hint.
+ * @param signal - Caller cancellation signal.
+ * @returns Recognized plain text and measured durations, or a typed refusal code.
+ */
+async transcribeSetupAudio( input: DesktopAssistTranscribeAudioInput, signal: AbortSignal, ): Promise<DesktopAssistTranscribeAudioResult>
+
+/**
+ * Open one exact macOS System Settings Privacy & Security pane from the closed 4-member enum.
+ * @param pane - Privacy pane target (`accessibility`, `input-monitoring`, `screen-recording`, or `microphone`).
  * @returns Whether `/usr/bin/open` launched cleanly.
  */
 openPrivacySettings(pane: DesktopAssistPrivacyPane): DesktopAssistSimpleActionResult
@@ -279,6 +306,33 @@ Host Typert Remote namespace (`desktopAssist`) mounted alongside `ctx.desktopAss
  * @returns Teardown outcome.
  */
 @Remote async stopActiveTask(): Promise<DesktopAssistSimpleActionResult>
+
+/**
+ * Read local SenseVoice voice-input readiness and download progress without initiating downloads.
+ * @returns Structured local voice readiness status.
+ */
+@Remote getVoiceStatus(): Promise<DesktopAssistVoiceStatus>
+
+/**
+ * Start or join one Host-owned local SenseVoice model preparation download (`HF-Mirror` or `Hugging Face`).
+ * @param input - Optional advertised download source origin.
+ * @returns Whether preparation started cleanly.
+ */
+@Remote prepareVoiceModel(input: { readonly downloadSource?: string | undefined }): Promise<DesktopAssistSimpleActionResult>
+
+/**
+ * Cancel any in-flight local SenseVoice model preparation download.
+ * @returns Whether cancellation settled cleanly.
+ */
+@Remote async cancelVoicePreparation(): Promise<DesktopAssistSimpleActionResult>
+
+/**
+ * Transcribe one canonical 16 kHz mono PCM16 WAV setup-modal recording locally in memory.
+ * @param input - Canonical base64 WAV payload and optional language hint.
+ * @param signal - Client cancellation signal.
+ * @returns Recognized plain text and measured durations, or a typed refusal code.
+ */
+@Remote async transcribeSetupAudio( input: DesktopAssistTranscribeAudioInput, signal: AbortSignal, ): Promise<DesktopAssistTranscribeAudioResult>
 ```
 
 Source: [`packages/experimental/desktop-operation/src/assist-remote.ts`](../../packages/experimental/desktop-operation/src/assist-remote.ts)

@@ -9,6 +9,8 @@ import { SenseVoiceWorker } from './recognizer.ts'
 import { languages } from './input.ts'
 
 export { Config } from './config.ts'
+export { SenseVoiceWorker } from './recognizer.ts'
+export { languages as senseVoiceLanguages } from './input.ts'
 export const name = 'experimental-speech-to-text-sensevoice'
 export const inject = ['speechToText', 'subprocess']
 

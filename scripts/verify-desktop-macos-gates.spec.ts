@@ -268,14 +268,14 @@ describe('excluded-baseline and download-prep payload absence checks (audit25 fi
 })
 
 describe('strict --assist-smoke and --assist-only parser & execution gates (audit25 finding 6 & audit24 finding 5)', () => {
-  it('accepts valid 14-case smoke output (non-qualifying) and 20-case full qualification output', () => {
+  it('accepts valid 15-case smoke output (non-qualifying) and 21-case full qualification output', () => {
     const smokeOut = `boot logs\n${ASSIST_SMOKE_SUMMARY_PREFIX}${JSON.stringify(makeGreenSummary('smoke'))}\n`
     const smoke = validateInstalledAssistOutput('smoke', 0, smokeOut)
     expect(smoke.ok).toBe(true)
     expect(smoke.suite).toBe('smoke')
     expect(smoke.qualifiedForP0).toBe(false)
-    expect(smoke.executed).toBe(14)
-    expect(smoke.passed).toBe(14)
+    expect(smoke.executed).toBe(ASSIST_SMOKE_REQUIRED_CASE_IDS.length)
+    expect(smoke.passed).toBe(ASSIST_SMOKE_REQUIRED_CASE_IDS.length)
     expect(() => { assertAssistP0Qualified(smoke) }).toThrow(/cannot qualify desktop assistance for P0/i)
 
     const qualOut = `${ASSIST_QUALIFICATION_SUMMARY_PREFIX}${JSON.stringify(makeGreenSummary('qualification'))}\n`
@@ -283,8 +283,8 @@ describe('strict --assist-smoke and --assist-only parser & execution gates (audi
     expect(qual.ok).toBe(true)
     expect(qual.suite).toBe('qualification')
     expect(qual.qualifiedForP0).toBe(true)
-    expect(qual.executed).toBe(20)
-    expect(qual.passed).toBe(20)
+    expect(qual.executed).toBe(ASSIST_QUALIFICATION_REQUIRED_CASE_IDS.length)
+    expect(qual.passed).toBe(ASSIST_QUALIFICATION_REQUIRED_CASE_IDS.length)
     expect(() => { assertAssistP0Qualified(qual) }).not.toThrow()
   })
 
@@ -300,14 +300,14 @@ describe('strict --assist-smoke and --assist-only parser & execution gates (audi
        ok=false, executed=14, passed=14, failed=0, requiredSkipped=6 with exit 0. */
     const audit25Rejected = {
       ok: false,
-      executed: 14,
-      passed: 14,
+      executed: ASSIST_SMOKE_REQUIRED_CASE_IDS.length,
+      passed: ASSIST_SMOKE_REQUIRED_CASE_IDS.length,
       failed: 0,
       skipped: 6,
       requiredSkipped: 6,
       cases: [
         ...makeCases(ASSIST_SMOKE_REQUIRED_CASE_IDS),
-        ...ASSIST_QUALIFICATION_REQUIRED_CASE_IDS.slice(14).map(id => ({ id, required: true, status: 'skipped' })),
+        ...ASSIST_QUALIFICATION_REQUIRED_CASE_IDS.slice(ASSIST_SMOKE_REQUIRED_CASE_IDS.length).map(id => ({ id, required: true, status: 'skipped' })),
       ],
     }
     expect(() => validateInstalledAssistOutput('qualification', 0, `${ASSIST_QUALIFICATION_SUMMARY_PREFIX}${JSON.stringify(audit25Rejected)}\n`)).toThrow(/ok=false/)
@@ -326,7 +326,14 @@ describe('strict --assist-smoke and --assist-only parser & execution gates (audi
     expect(() => validateInstalledAssistOutput('smoke', 0, `${ASSIST_SMOKE_SUMMARY_PREFIX}${JSON.stringify(baselineFailure)}\n`)).toThrow(/ok=false/)
 
     /* Counts-only JSON (no cases array) MUST fail. */
-    const countsOnly = { ok: true, executed: 14, passed: 14, failed: 0, skipped: 0, requiredSkipped: 0 }
+    const countsOnly = {
+      ok: true,
+      executed: ASSIST_SMOKE_REQUIRED_CASE_IDS.length,
+      passed: ASSIST_SMOKE_REQUIRED_CASE_IDS.length,
+      failed: 0,
+      skipped: 0,
+      requiredSkipped: 0,
+    }
     expect(() => validateInstalledAssistOutput('smoke', 0, `${ASSIST_SMOKE_SUMMARY_PREFIX}${JSON.stringify(countsOnly)}\n`)).toThrow(/cases array/)
 
     /* Duplicate case ID padded to 14 MUST fail. */
@@ -385,8 +392,8 @@ describe('strict --assist-smoke and --assist-only parser & execution gates (audi
     writeFileSync(audit25BadScript, `
       const summary = {
         ok: false,
-        executed: 14,
-        passed: 14,
+        executed: ${String(ASSIST_SMOKE_REQUIRED_CASE_IDS.length)},
+        passed: ${String(ASSIST_SMOKE_REQUIRED_CASE_IDS.length)},
         failed: 0,
         skipped: 6,
         requiredSkipped: 6,
@@ -404,7 +411,7 @@ describe('strict --assist-smoke and --assist-only parser & execution gates (audi
       verifierScript: greenScript,
     })
     expect(okRes.qualifiedForP0).toBe(false)
-    expect(okRes.passed).toBe(14)
+    expect(okRes.passed).toBe(ASSIST_SMOKE_REQUIRED_CASE_IDS.length)
 
     expect(() => runInstalledAssistGate({
       app,
@@ -1537,7 +1544,7 @@ describe('local internal operator-readiness opt-in, fixture policy validation, a
     expect(receipt.promotableToDmg).toBe(false)
     expect(receipt.qualifiedForP0).toBe(false)
     expect(receipt.assistSmokeVerified).toBe(true)
-    expect(receipt.assistSmokeCaseCount).toBe(14)
+    expect(receipt.assistSmokeCaseCount).toBe(ASSIST_SMOKE_REQUIRED_CASE_IDS.length)
     expect(verifyOperatorReadinessReceipt(fixture.app, {
       phase: 'prepare',
       mode: 'internal',
@@ -1848,7 +1855,7 @@ describe('local internal operator-readiness opt-in, fixture policy validation, a
         runSpawn: greenAllRunner,
       })
       expect(smoke.qualifiedForP0).toBe(false)
-      expect(smoke.passed).toBe(14)
+      expect(smoke.passed).toBe(ASSIST_SMOKE_REQUIRED_CASE_IDS.length)
     }
 
     /* Clean ordinary control still passes qualification gate. */

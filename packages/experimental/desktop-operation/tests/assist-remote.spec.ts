@@ -834,4 +834,31 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
       rmSync(tempDraftDir, { recursive: true, force: true })
     }
   })
+
+  it('forwards DesktopAssistRemote voice status, preparation, cancellation, and transcription methods', async () => {
+    const svc = new DesktopAssistService({}, [], makeHostOps())
+    const ctx = new Context()
+    const fiber = ctx.plugin(DesktopAssistRemote, { service: svc })
+    await fiber.await()
+    const remote = ctx.get('desktopAssistRemote')!
+
+    const status = await remote.getVoiceStatus()
+    expect(status.voiceInputEnabled).toBe(false)
+    expect(status.phase).toBe('disabled')
+
+    const prep = await remote.prepareVoiceModel({ downloadSource: 'https://hf-mirror.com' })
+    expect(prep).toEqual({ ok: false, detail: 'VOICE_DISABLED' })
+
+    const cancel = await remote.cancelVoicePreparation()
+    expect(cancel).toEqual({ ok: false, detail: 'VOICE_DISABLED' })
+
+    const tr = await remote.transcribeSetupAudio(
+      { audioBase64: 'AAAA', language: 'zh' },
+      new AbortController().signal,
+    )
+    expect(tr.ok).toBe(false)
+    expect(tr.code).toBe('VOICE_DISABLED')
+
+    await fiber.dispose()
+  })
 })

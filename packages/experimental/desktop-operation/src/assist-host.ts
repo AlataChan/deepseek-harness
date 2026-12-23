@@ -87,8 +87,15 @@ import type {
   DesktopAssistSimpleActionResult,
   DesktopAssistStartTaskInput,
   DesktopAssistStartTaskResult,
+  DesktopAssistTranscribeAudioInput,
+  DesktopAssistTranscribeAudioResult,
+  DesktopAssistVoiceStatus,
   DesktopAssistWindowCandidate,
 } from './assist-remote-types.ts'
+import {
+  DesktopAssistVoiceController,
+  type ScopedSenseVoiceWorkerLike,
+} from './assist-voice-host.ts'
 import { lockFilePath, resolveCanonicalAssistAppDataDirectory } from './state-directory.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -448,6 +455,8 @@ export interface DesktopAssistHostOps {
   readonly draftDir?: () => string
   /** Optional seam overriding polling sleep duration inside `prepareQuickApp`. */
   readonly sleepMs?: (ms: number) => Promise<void>
+  /** Optional seam creating a plugin-scoped SenseVoice worker in tests. */
+  readonly createScopedVoiceWorker?: (ctx: Context, dataRoot: string) => ScopedSenseVoiceWorkerLike
   /** Test-only immutable sealed policy ceiling override (production `index.ts` NEVER sets this). */
   readonly sealedPolicy?: DesktopAssistPolicyConfig
 }
@@ -1412,6 +1421,8 @@ export class DesktopAssistService {
   private startupReconcile: Promise<void> | undefined
   private pendingRetryTimer: ReturnType<typeof setTimeout> | undefined
   private readonly historyChangeListeners = new Set<() => void>()
+  private mountedCtx: Context | undefined
+  private readonly voiceController: DesktopAssistVoiceController
   private disposed = false
 
   constructor(
@@ -1423,6 +1434,14 @@ export class DesktopAssistService {
     const sealed = deriveSealedAppBundlePaths(ops.execPath())
     const sealedCeiling = ops.sealedPolicy ?? loadSealedAssistPolicy(sealed?.manifestPath)
     this.policy = intersectAssistPolicyWithSealedCeiling(sealedCeiling, policyInput)
+    this.voiceController = new DesktopAssistVoiceController({
+      policy: this.policy,
+      getContext: () => this.mountedCtx,
+      dshHome: () => this.ops.dshHome(),
+      ...(this.ops.createScopedVoiceWorker === undefined
+        ? {}
+        : { createScopedWorker: this.ops.createScopedVoiceWorker }),
+    })
   }
 
   /**
@@ -1433,6 +1452,7 @@ export class DesktopAssistService {
    * @param ctx - Cordis plugin context hosting `agentPresets`.
    */
   mountOnContext(ctx: Context): void {
+    this.mountedCtx = ctx
     const dshHome = this.ops.dshHome()
     const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
 
@@ -1523,6 +1543,8 @@ export class DesktopAssistService {
         }
         try { await this.retryRetainedPartialCleanup() } catch { /* best-effort */ }
       }
+      try { await this.voiceController.dispose() } catch { /* best-effort voice worker teardown */ }
+      this.mountedCtx = undefined
     }, 'desktop-operation.assist-host')
   }
 
@@ -4063,6 +4085,8 @@ export class DesktopAssistService {
       guideEnabled: this.policy.guideEnabled,
       editEnabled: this.policy.editEnabled,
       imageAssistEnabled: this.policy.imageAssistEnabled,
+      voiceInputEnabled: this.policy.voiceInputEnabled,
+      globalPttHotkeyEnabled: this.policy.globalPttHotkeyEnabled,
       canLaunchGuide: readiness.canLaunchGuide,
       canLaunchEdit: readiness.canLaunchEdit,
       approvedRoutes: this.policy.approvedRoutes.map(r => ({
@@ -4115,8 +4139,46 @@ export class DesktopAssistService {
   }
 
   /**
-   * Open one exact macOS System Settings Privacy & Security pane from the closed 3-member enum.
-   * @param pane - Privacy pane target (`accessibility`, `input-monitoring`, or `screen-recording`).
+   * Read local SenseVoice readiness and download status without initiating downloads.
+   * @returns Structured {@link DesktopAssistVoiceStatus}.
+   */
+  getVoiceStatus(): DesktopAssistVoiceStatus {
+    return this.voiceController.getStatus()
+  }
+
+  /**
+   * Start or join one Host-owned local SenseVoice download/preparation task.
+   * @param input - Optional advertised download source origin (`HF-Mirror` or `Hugging Face`).
+   * @returns Whether preparation started cleanly.
+   */
+  prepareVoiceModel(input: { readonly downloadSource?: string | undefined }): DesktopAssistSimpleActionResult {
+    return this.voiceController.prepareModel(input)
+  }
+
+  /**
+   * Cancel any in-flight local SenseVoice model preparation.
+   * @returns Whether cancellation settled cleanly.
+   */
+  async cancelVoicePreparation(): Promise<DesktopAssistSimpleActionResult> {
+    return await this.voiceController.cancelPreparation()
+  }
+
+  /**
+   * Transcribe one canonical 16 kHz mono PCM16 WAV setup-modal recording locally in memory.
+   * @param input - Canonical base64 WAV payload and optional language hint.
+   * @param signal - Caller cancellation signal.
+   * @returns Recognized plain text and measured durations, or a typed refusal code.
+   */
+  async transcribeSetupAudio(
+    input: DesktopAssistTranscribeAudioInput,
+    signal: AbortSignal,
+  ): Promise<DesktopAssistTranscribeAudioResult> {
+    return await this.voiceController.transcribeAudio(input, signal)
+  }
+
+  /**
+   * Open one exact macOS System Settings Privacy & Security pane from the closed 4-member enum.
+   * @param pane - Privacy pane target (`accessibility`, `input-monitoring`, `screen-recording`, or `microphone`).
    * @returns Whether `/usr/bin/open` launched cleanly.
    */
   openPrivacySettings(pane: DesktopAssistPrivacyPane): DesktopAssistSimpleActionResult {
@@ -4948,6 +5010,7 @@ const PRIVACY_PANE_URLS: Readonly<Record<DesktopAssistPrivacyPane, string>> = {
   accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
   'input-monitoring': 'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent',
   'screen-recording': 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+  microphone: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
 }
 
 /* v8 ignore start -- OS subprocess wrappers covered via injectable DesktopAssistHostOps seams */
@@ -5169,12 +5232,19 @@ function parseHelperProbeStdout(stdout: string): {
       const permsObj = typeof obj.permissions === 'object' && obj.permissions !== null && !Array.isArray(obj.permissions)
         ? obj.permissions as Record<string, unknown>
         : undefined
+      const micStatus = permsObj?.microphone === 'authorized'
+        || permsObj?.microphone === 'denied'
+        || permsObj?.microphone === 'not-determined'
+        || permsObj?.microphone === 'restricted'
+        ? permsObj.microphone
+        : undefined
       const permissions: DesktopAssistPermissionState | undefined = permsObj === undefined
         ? undefined
         : {
           accessibility: permsObj.accessibility === true,
           inputMonitoring: permsObj.inputMonitoring === true,
           screenRecording: permsObj.screenRecording === true,
+          ...(micStatus === undefined ? {} : { microphone: micStatus }),
         }
       const windows: RawProbeWindowRow[] = []
       if (Array.isArray(obj.windows)) {

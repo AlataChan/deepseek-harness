@@ -23,13 +23,17 @@ import type {
   AssistClientRecoveryOutcome,
   AssistClientRecoveryReadValue,
   DesktopAssistPrepareQuickAppResult,
+  DesktopAssistPttShortcut,
   DesktopAssistQuickAppTarget,
   DesktopAssistSetupSnapshot,
   DesktopAssistSimpleActionResult,
   DesktopAssistStartTaskResult,
+  DesktopAssistTranscribeAudioResult,
+  DesktopAssistVoiceStatus,
 } from '../src/assist-remote-types.ts'
 import {
   apply,
+  AssistVoiceRecordError,
   createAssistInputActionsRegistry,
   createAssistSource,
   DesktopAssistCapabilitiesRow,
@@ -43,6 +47,7 @@ import {
   registerAssistUi,
   zh,
   type AssistSource,
+  type AssistVoiceRecorder,
   type DesktopAssistCapabilitiesRowProps,
   type DesktopAssistComposerButtonProps,
   type DesktopAssistRemoteClient,
@@ -1650,5 +1655,467 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     })
     expect(pollCalls.some(c => c.probeApps === false)).toBe(true)
     vi.useRealTimers()
+  })
+
+  it('carries over live composer drafts via useInput and registry without clearing composer state', () => {
+    const reg = createAssistInputActionsRegistry()
+    expect(reg.readDraft()).toBe('')
+    const fakeActions = { setDraft: vi.fn() } as never as InputActions
+    const disposeOnlyActions = reg.bind(fakeActions)
+    expect(reg.readDraft()).toBe('')
+    disposeOnlyActions()
+    const disposeOnlyDraft = reg.bind(undefined, () => 'draft-only')
+    expect(reg.current()).toBeUndefined()
+    expect(reg.readDraft()).toBe('draft-only')
+    const disposeFull = reg.bind(fakeActions, () => '打开备忘录写周报')
+    expect(reg.current()).toBe(fakeActions)
+    expect(reg.readDraft()).toBe('打开备忘录写周报')
+    disposeFull()
+    expect(reg.readDraft()).toBe('draft-only')
+    disposeOnlyDraft()
+    expect(reg.readDraft()).toBe('')
+
+    /* Also verify DesktopAssistCapabilitiesRow and DesktopAssistComposerButton bind live useInput draft. */
+    const source = createAssistSource(makeRemote().remote)
+    let boundReader: (() => string) | undefined
+    const bindSpy = vi.fn((_actions: InputActions | undefined, readDraft?: () => string) => {
+      boundReader = readDraft
+      return () => {}
+    })
+    const useInputMock = <T,>(sel: (s: { readonly draft: string }) => T): T => sel({ draft: '来自主输入框的草稿' })
+    render(
+      <DesktopAssistCapabilitiesRow
+        {...({
+          close: () => {},
+          presentation: 'card',
+          source,
+          useInput: useInputMock,
+          bindInputActions: bindSpy,
+          isViewingAssistHistory: () => false,
+          t: tZh,
+        } as never as DesktopAssistCapabilitiesRowProps)}
+      />,
+    )
+    expect(boundReader?.()).toBe('来自主输入框的草稿')
+
+    const useInputMock2 = <T,>(sel: (s: { readonly draft: string }) => T): T => sel({ draft: 'composer-live-draft' })
+    render(
+      <DesktopAssistComposerButton
+        {...({
+          source,
+          useInput: useInputMock2,
+          bindInputActions: bindSpy,
+          isViewingAssistHistory: () => false,
+          t: tZh,
+        } as never as DesktopAssistComposerButtonProps)}
+      />,
+    )
+    expect(boundReader?.()).toBe('composer-live-draft')
+
+    /* Cover MaybeSnapshotSelectorHook returning undefined on both entries. */
+    const undefinedUseInput = (): undefined => undefined
+    render(
+      <DesktopAssistCapabilitiesRow
+        {...({
+          close: () => {},
+          presentation: 'card',
+          source,
+          useInput: undefinedUseInput,
+          bindInputActions: bindSpy,
+          isViewingAssistHistory: () => false,
+          t: tZh,
+        } as never as DesktopAssistCapabilitiesRowProps)}
+      />,
+    )
+    expect(boundReader?.()).toBe('')
+    render(
+      <DesktopAssistComposerButton
+        {...({
+          source,
+          useInput: undefinedUseInput,
+          bindInputActions: bindSpy,
+          isViewingAssistHistory: () => false,
+          t: tZh,
+        } as never as DesktopAssistComposerButtonProps)}
+      />,
+    )
+    expect(boundReader?.()).toBe('')
+  })
+
+  it('covers Stage P2a modal SenseVoice readiness, download mirrors, cancel, PTT recording, denied mic, and shortcut selector', async () => {
+    let voicePhase: DesktopAssistVoiceStatus = {
+      voiceInputEnabled: true,
+      globalPttHotkeyEnabled: true,
+      maxPttDurationMs: 60_000,
+      providerSource: 'scoped-sensevoice',
+      phase: 'failed',
+      downloadSources: ['https://hf-mirror.com', 'https://huggingface.co'],
+      errorMessage: 'timeout',
+    }
+    const preparedSources: Array<string | undefined> = []
+    const cancelledPrep = vi.fn(async () => ok({ ok: true, detail: 'cancelled' }))
+    const openSettingsCalls: string[] = []
+    const startCalls: Array<{ pttShortcut?: DesktopAssistPttShortcut | undefined; taskText: string }> = []
+    let transcribeImpl: (audioBase64: string, lang?: string) => Promise<RemoteResult<DesktopAssistTranscribeAudioResult>> = async () =>
+      ok({ ok: true, text: '打开备忘录写会议纪要', audioSeconds: 1.0, inferenceSeconds: 0.2 })
+
+    const voiceRemote: DesktopAssistRemoteClient = {
+      ...makeRemote({
+        getSetupSnapshot: async () => ok(makeSnapshot({
+          guideEnabled: true,
+          editEnabled: true,
+          voiceInputEnabled: true,
+          globalPttHotkeyEnabled: true,
+          canLaunchGuide: true,
+          canLaunchEdit: true,
+          permissions: { accessibility: true, inputMonitoring: true, screenRecording: true, microphone: 'denied' },
+          runningApps: [{
+            pid: 505,
+            appName: 'Notes',
+            bundleId: 'com.apple.Notes',
+            signingTeam: 'APPLE',
+            version: '4.11',
+            titlesSuppressed: false,
+            ambiguousTitles: false,
+            windows: [{ windowId: 11, title: 'Notes', order: 0, bounds: { x: 0, y: 0, width: 800, height: 600 } }],
+          }],
+        })),
+        openPrivacySettings: async ({ pane }) => {
+          openSettingsCalls.push(pane)
+          return ok({ ok: true, detail: pane })
+        },
+        startTask: async (input) => {
+          startCalls.push({ pttShortcut: input.pttShortcut, taskText: input.taskText })
+          return ok({ ok: true, runId: 'r-voice', sessionId: 's-voice' })
+        },
+      }).remote,
+      getVoiceStatus: async () => ok(voicePhase),
+      prepareVoiceModel: async ({ downloadSource }) => {
+        preparedSources.push(downloadSource)
+        voicePhase = {
+          ...voicePhase,
+          phase: 'downloading',
+          activeResource: 'model.int8.onnx',
+          completedBytes: 2 * 1024 * 1024,
+          totalBytes: 10 * 1024 * 1024,
+        }
+        return ok({ ok: true, detail: 'scoped-sensevoice' })
+      },
+      cancelVoicePreparation: cancelledPrep,
+      transcribeSetupAudio: async input => await transcribeImpl(input.audioBase64, input.language),
+    }
+
+    const source = createAssistSource(voiceRemote, makeRecoveryClient())
+    let recorderFactory: () => AssistVoiceRecorder = () => ({
+      start: async () => {},
+      stop: async () => 'UklGRg==',
+      cancel: async () => {},
+    })
+
+    source.openModal('real')
+    const { rerender } = render(
+      <DesktopAssistModal
+        source={source}
+        readComposerDraft={() => ''}
+        getUiLocale={() => 'zh'}
+        createVoiceRecorder={() => recorderFactory()}
+        t={tZh}
+      />,
+    )
+
+    /* Failed status renders HF-Mirror + Hugging Face buttons and microphone permission row. */
+    await waitFor(() => {
+      expect(document.querySelector('[data-assist-voice-prepare="hf-mirror"]')).toBeTruthy()
+      expect(document.querySelector('[data-assist-perm-row="microphone"]')).toBeTruthy()
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-prepare="huggingface"]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(preparedSources).toEqual(['https://huggingface.co'])
+      expect(document.querySelector('[data-assist-voice-progress]')).toBeTruthy()
+    })
+
+    /* Cancel download preparation. */
+    fireEvent.click(document.querySelector('[data-assist-voice-cancel-prepare]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(cancelledPrep).toHaveBeenCalledTimes(1)
+    })
+
+    /* Cover HF-Mirror click + default-source prepare button + checking phase without bytes. */
+    voicePhase = { ...voicePhase, phase: 'unprepared', downloadSources: ['https://hf-mirror.com'] }
+    await act(async () => { await source.refreshVoiceStatus() })
+    fireEvent.click(document.querySelector('[data-assist-voice-prepare="hf-mirror"]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(preparedSources).toContain('https://hf-mirror.com')
+    })
+
+    voicePhase = { ...voicePhase, phase: 'cancelled', downloadSources: [] }
+    await act(async () => { await source.refreshVoiceStatus() })
+    fireEvent.click(document.querySelector('[data-assist-voice-prepare="default"]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(preparedSources).toContain(undefined)
+    })
+
+    voicePhase = { ...voicePhase, phase: 'checking', activeResource: undefined, completedBytes: undefined }
+    await act(async () => { await source.refreshVoiceStatus() })
+    expect(document.querySelector('[data-assist-voice-progress]')?.textContent).toContain(zh['voice.preparingStatus'])
+
+    /* Ready phase: test mic denial, errors, runtime error, cancel, empty, and success paths. */
+    voicePhase = { ...voicePhase, phase: 'ready', downloadSources: ['https://hf-mirror.com'] }
+    await act(async () => { await source.refreshVoiceStatus() })
+
+    recorderFactory = () => ({
+      start: async () => { throw new AssistVoiceRecordError('permission') },
+      stop: async () => '',
+      cancel: async () => {},
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(document.querySelector('[data-assist-voice-mic-settings]')).toBeTruthy()
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-mic-settings]') as HTMLButtonElement)
+    expect(openSettingsCalls).toContain('microphone')
+
+    recorderFactory = () => ({
+      start: async () => { throw new AssistVoiceRecordError('unavailable') },
+      stop: async () => '',
+      cancel: async () => {},
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(screen.getByText(zh['voice.micUnavailableNotice'])).toBeTruthy()
+    })
+
+    recorderFactory = () => ({
+      start: async () => { throw new AssistVoiceRecordError('insecure') },
+      stop: async () => '',
+      cancel: async () => {},
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(screen.getByText(zh['voice.micUnavailableNotice'])).toBeTruthy()
+    })
+
+    recorderFactory = () => ({
+      start: async () => { throw new Error('device busy error') },
+      stop: async () => '',
+      cancel: async () => {},
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(document.querySelector('[data-assist-voice-notice]')?.textContent).toContain('device busy error')
+    })
+
+    recorderFactory = () => ({
+      start: async () => { throw 'raw-start-err' },
+      stop: async () => '',
+      cancel: async () => {},
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(document.querySelector('[data-assist-voice-notice]')?.textContent).toContain('raw-start-err')
+    })
+
+    /* Runtime error callback during active recording + stale callback ignored. */
+    let capturedOnErr: ((e: AssistVoiceRecordError) => void) | undefined
+    recorderFactory = () => ({
+      start: async (onErr) => { capturedOnErr = onErr },
+      stop: async () => 'UklGRg==',
+      cancel: async () => {},
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(document.querySelector('[data-assist-voice-cancel-record]')).toBeTruthy()
+    })
+    act(() => { capturedOnErr?.(new AssistVoiceRecordError('interrupted')) })
+    act(() => { capturedOnErr?.(new AssistVoiceRecordError('interrupted')) })
+    await waitFor(() => {
+      expect(document.querySelector('[data-assist-voice-notice]')?.textContent).toContain('interrupted')
+    })
+
+    /* Cancel active recording button (including rejecting cancel swallowed cleanly). */
+    const cancelSpy = vi.fn(async () => { throw new Error('cancel ignore') })
+    recorderFactory = () => ({
+      start: async () => {},
+      stop: async () => 'UklGRg==',
+      cancel: cancelSpy,
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(document.querySelector('[data-assist-voice-cancel-record]')).toBeTruthy()
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-cancel-record]') as HTMLButtonElement)
+    await act(async () => { await Promise.resolve() })
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+
+    /* Stop recording errors (empty error, non-Error throw, remote fail, empty transcript). */
+    recorderFactory = () => ({
+      start: async () => {},
+      stop: async () => { throw new AssistVoiceRecordError('empty') },
+      cancel: async () => {},
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-stop-record]')).toBeTruthy() })
+    fireEvent.click(document.querySelector('[data-assist-voice-stop-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(screen.getByText(zh['voice.emptyTranscript'])).toBeTruthy() })
+
+    recorderFactory = () => ({
+      start: async () => {},
+      stop: async () => { throw new Error('decode failed') },
+      cancel: async () => {},
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-stop-record]')).toBeTruthy() })
+    fireEvent.click(document.querySelector('[data-assist-voice-stop-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-notice]')?.textContent).toContain('decode failed') })
+
+    recorderFactory = () => ({
+      start: async () => {},
+      stop: async () => { throw 'raw-stop-err' },
+      cancel: async () => {},
+    })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-stop-record]')).toBeTruthy() })
+    fireEvent.click(document.querySelector('[data-assist-voice-stop-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-notice]')?.textContent).toContain('raw-stop-err') })
+
+    recorderFactory = () => ({
+      start: async () => {},
+      stop: async () => 'UklGRg==',
+      cancel: async () => {},
+    })
+    transcribeImpl = async () => ok({ ok: false, code: 'CODE_ONLY' })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-stop-record]')).toBeTruthy() })
+    fireEvent.click(document.querySelector('[data-assist-voice-stop-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-notice]')?.textContent).toContain('CODE_ONLY') })
+
+    transcribeImpl = async () => ok({ ok: false })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-stop-record]')).toBeTruthy() })
+    fireEvent.click(document.querySelector('[data-assist-voice-stop-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-notice]')).toBeTruthy() })
+
+    transcribeImpl = async () => ok({ ok: true })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-stop-record]')).toBeTruthy() })
+    fireEvent.click(document.querySelector('[data-assist-voice-stop-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(screen.getByText(zh['voice.emptyTranscript'])).toBeTruthy() })
+
+    transcribeImpl = async () => ok({ ok: false, code: 'INVALID_AUDIO', reason: 'bad wav' })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-stop-record]')).toBeTruthy() })
+    fireEvent.click(document.querySelector('[data-assist-voice-stop-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-notice]')?.textContent).toContain('bad wav') })
+
+    transcribeImpl = async () => ok({ ok: true, text: '   ' })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-stop-record]')).toBeTruthy() })
+    fireEvent.click(document.querySelector('[data-assist-voice-stop-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(screen.getByText(zh['voice.emptyTranscript'])).toBeTruthy() })
+
+    /* Successful transcription populates task box, second utterance appends, shortcut forwards into startTask! */
+    transcribeImpl = async () => ok({ ok: true, text: '打开备忘录写会议纪要', audioSeconds: 1.2, inferenceSeconds: 0.2 })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-stop-record]')).toBeTruthy() })
+    fireEvent.click(document.querySelector('[data-assist-voice-stop-record]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect((screen.getByLabelText(zh['prepare.taskLabel']) as HTMLTextAreaElement).value).toBe('打开备忘录写会议纪要')
+    })
+
+    transcribeImpl = async () => ok({ ok: true, text: '补充预算评审', audioSeconds: 0.7, inferenceSeconds: 0.1 })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await waitFor(() => { expect(document.querySelector('[data-assist-voice-stop-record]')).toBeTruthy() })
+    fireEvent.click(document.querySelector('[data-assist-voice-stop-record]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect((screen.getByLabelText(zh['prepare.taskLabel']) as HTMLTextAreaElement).value).toBe('打开备忘录写会议纪要 补充预算评审')
+    })
+
+    /* Select Ctrl+Alt+Space shortcut and launch. */
+    const shortcutSelect = document.querySelector('[data-assist-voice-shortcut] select') as HTMLSelectElement
+    fireEvent.change(shortcutSelect, { target: { value: 'Ctrl+Alt+Space' } })
+    fireEvent.click(document.querySelector('[data-assist-start-button]') as HTMLButtonElement)
+    await waitFor(() => {
+      expect(startCalls[0]?.pttShortcut).toBe('Ctrl+Alt+Space')
+    })
+
+    /* Cover polling interval during active preparation & auto-stop timer on maxPttDurationMs. */
+    vi.useFakeTimers()
+    voicePhase = { ...voicePhase, phase: 'downloading', activeResource: 'model.int8.onnx', completedBytes: 1024 }
+    await act(async () => { await source.refreshVoiceStatus() })
+    rerender(
+      <DesktopAssistModal
+        source={source}
+        readComposerDraft={() => ''}
+        getUiLocale={() => 'zh'}
+        createVoiceRecorder={() => recorderFactory()}
+        t={tZh}
+      />,
+    )
+    await act(async () => { vi.advanceTimersByTime(650) })
+
+    voicePhase = { ...voicePhase, phase: 'standby', maxPttDurationMs: 1_000 }
+    await act(async () => { await source.refreshVoiceStatus() })
+    fireEvent.click(document.querySelector('[data-assist-voice-record]') as HTMLButtonElement)
+    await act(async () => { await Promise.resolve() })
+    await act(async () => { vi.advanceTimersByTime(1_100) })
+    vi.useRealTimers()
+
+    /* Cover AssistSource voice error/unavailable branches directly. */
+    const noVoiceSrc = createAssistSource(makeRemote().remote)
+    expect(await noVoiceSrc.refreshVoiceStatus()).toBeNull()
+    expect(await noVoiceSrc.prepareVoiceModel()).toEqual({ ok: false, detail: 'remote_unavailable' })
+    expect(await noVoiceSrc.cancelVoicePreparation()).toEqual({ ok: false, detail: 'remote_unavailable' })
+    expect((await noVoiceSrc.transcribeSetupAudio('AA==')).code).toBe('UNAVAILABLE')
+
+    const errVoiceSrc = createAssistSource({
+      ...makeRemote().remote,
+      getVoiceStatus: async () => fail('voice down'),
+      prepareVoiceModel: async () => fail('prep rpc failed'),
+      cancelVoicePreparation: async () => fail('cancel rpc failed'),
+      transcribeSetupAudio: async () => fail('transcribe rpc failed'),
+    })
+    expect(await errVoiceSrc.refreshVoiceStatus()).toBeNull()
+    expect(await errVoiceSrc.prepareVoiceModel()).toEqual({ ok: false, detail: 'prep rpc failed' })
+    expect(await errVoiceSrc.cancelVoicePreparation()).toEqual({ ok: false, detail: 'cancel rpc failed' })
+    expect((await errVoiceSrc.transcribeSetupAudio('AA==')).reason).toBe('transcribe rpc failed')
+
+    const throwVoiceSrc = createAssistSource({
+      ...makeRemote().remote,
+      getVoiceStatus: async () => { throw new Error('net err') },
+      prepareVoiceModel: async () => { throw new Error('prep throw') },
+      cancelVoicePreparation: async () => { throw new Error('cancel throw') },
+      transcribeSetupAudio: async () => { throw new Error('tr throw') },
+    })
+    expect(await throwVoiceSrc.refreshVoiceStatus()).toBeNull()
+    expect(await throwVoiceSrc.prepareVoiceModel()).toEqual({ ok: false, detail: 'prep throw' })
+    expect(await throwVoiceSrc.cancelVoicePreparation()).toEqual({ ok: false, detail: 'cancel throw' })
+    expect((await throwVoiceSrc.transcribeSetupAudio('AA==')).reason).toBe('tr throw')
+
+    const okFalsePrepSrc = createAssistSource({
+      ...makeRemote().remote,
+      prepareVoiceModel: async () => ok({ ok: false, detail: 'VOICE_DISABLED' }),
+    })
+    expect(await okFalsePrepSrc.prepareVoiceModel()).toEqual({ ok: false, detail: 'VOICE_DISABLED' })
+
+    /* Cover microphone permission row for authorized, restricted, and not-determined states. */
+    for (const micPerm of ['authorized', 'restricted', 'not-determined'] as const) {
+      const micSource = createAssistSource(makeRemote({
+        getSetupSnapshot: async () => ok(makeSnapshot({
+          permissions: { accessibility: true, inputMonitoring: true, screenRecording: true, microphone: micPerm },
+        })),
+      }).remote)
+      micSource.openModal('real')
+      rerender(
+        <DesktopAssistModal
+          source={micSource}
+          readComposerDraft={() => ''}
+          getUiLocale={() => 'zh'}
+          t={tZh}
+        />,
+      )
+      await waitFor(() => {
+        expect(document.querySelector('[data-assist-perm-row="microphone"]')).toBeTruthy()
+      })
+    }
   })
 })

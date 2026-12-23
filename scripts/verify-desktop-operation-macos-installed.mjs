@@ -599,7 +599,7 @@ export async function verifyInstalledMacosDesktopOperation(appTarget, options = 
   }
 }
 
-/** Exact 14 deterministic noninteractive case IDs enforced by `--assist-smoke`. */
+/** Exact 15 deterministic noninteractive case IDs enforced by `--assist-smoke`. */
 export const NONINTERACTIVE_ASSIST_CASE_IDS = Object.freeze([
   'seal-and-production-manifest',
   'sealed-harness-esm-import',
@@ -615,6 +615,7 @@ export const NONINTERACTIVE_ASSIST_CASE_IDS = Object.freeze([
   'supervisor-corrupt-teardown-refusal',
   'supervisor-untrusted-helper-path-refusal',
   'setpgid-exec-negative-fd-and-path-refusal',
+  'seeded-speech-sensevoice-resolution-and-coexistence',
 ])
 
 /** Exact 6 interactive/hardware line-266 case IDs added by full `--assist-only`. */
@@ -1721,6 +1722,98 @@ process.stdout.write(JSON.stringify({
       setpgidOk
         ? 'installed helper --setpgid-exec rejected nonexistent keep-fd and non-supervisor exec targets with exit 6'
         : `unexpected --setpgid-exec statuses: badFd=${String(setpgidRes.status)} badPath=${String(setpgidBadPathRes.status)}`,
+    )
+
+    /* 10b. Verify offline resolution of speech-to-text, speech-to-text-sensevoice (SenseVoiceWorker),
+            and sherpa-onnx-node from installed harness/node_modules plus collision-free coexistence
+            between desktop-operation's DesktopAssistService and voice-input-bundle's ctx.speechToText. */
+    const speechCoexistDriver = join(scratchRoot, 'speech-coexist-driver.mjs')
+    const speechHome = join(scratchRoot, 'speech-home')
+    mkdirSync(speechHome, { recursive: true })
+    writeFileSync(
+      speechCoexistDriver,
+      `
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import { join } from 'node:path'
+
+const [harnessNm, homeDir] = process.argv.slice(2)
+const req = createRequire(join(harnessNm, 'package.json'))
+const sherpaPath = req.resolve('sherpa-onnx-node')
+const sttMod = await import(pathToFileURL(req.resolve('@deepseek-ai/dsh-experimental-speech-to-text')).href)
+const svMod = await import(pathToFileURL(req.resolve('@deepseek-ai/dsh-experimental-speech-to-text-sensevoice')).href)
+const cordisMod = await import(pathToFileURL(req.resolve('@deepseek-ai/cordis')).href)
+const opMod = await import(pathToFileURL(join(harnessNm, '@deepseek-ai/dsh-experimental-desktop-operation/lib/index.js')).href)
+const hostMod = await import(pathToFileURL(join(harnessNm, '@deepseek-ai/dsh-experimental-desktop-operation/lib/types/assist-host.js')).href)
+const cfgMod = await import(pathToFileURL(join(harnessNm, '@deepseek-ai/dsh-experimental-desktop-operation/lib/types/assist-config.js')).href)
+const tdMod = await import(pathToFileURL(join(harnessNm, '@deepseek-ai/dsh-experimental-desktop-operation/lib/types/assist-teardown.js')).href)
+
+const hasWorker = typeof svMod.SenseVoiceWorker === 'function'
+const ctx = new cordisMod.Context()
+ctx.provide('agentPresets', {
+  registerReservedPresetGuard: () => () => {},
+  registerReadOnlyHistoryPolicy: () => () => {},
+})
+ctx.provide('subprocess', { spawn: () => { throw new Error('offline-no-spawn') } })
+ctx.provide('speechToText', {
+  snapshot: () => ({
+    providers: [{
+      id: 'sensevoice-local',
+      name: 'SenseVoiceSmall (INT8)',
+      location: 'host-local',
+      languages: ['auto'],
+      downloadSources: ['https://hf-mirror.com'],
+      preparation: { phase: 'unprepared' },
+    }],
+    selection: { providerId: 'sensevoice-local', language: 'auto' },
+  }),
+  prepare: () => {},
+  cancelPreparation: async () => {},
+  resolve: (r) => ({ audio: r.audio, language: r.language ?? 'auto', provider: { info: { id: 'sensevoice-local', name: 'SenseVoice', location: 'host-local', languages: ['auto'] }, transcribe: async () => ({ text: '', audioSeconds: 0, inferenceSeconds: 0 }) } }),
+  transcribe: async () => ({ text: '', audioSeconds: 0, inferenceSeconds: 0 }),
+})
+const svc = new hostMod.DesktopAssistService({}, [], {
+  execPath: () => process.execPath,
+  env: () => ({}),
+  dshHome: () => homeDir,
+  platform: () => 'darwin',
+  arch: () => 'arm64',
+  teardownOps: tdMod.posixFsTeardownOps,
+  verifyCarrierAncestry: () => true,
+  sealedPolicy: cfgMod.resolveAssistPolicyConfig({ voiceInputEnabled: true }),
+})
+svc.mountOnContext(ctx)
+const status = svc.getVoiceStatus()
+await ctx.stop()
+process.stdout.write(JSON.stringify({
+  ok: Boolean(sherpaPath) && Boolean(sttMod) && hasWorker && Boolean(opMod) && status.providerSource === 'shared-speech-service',
+  hasWorker,
+  providerSource: status.providerSource,
+  phase: status.phase,
+}) + '\\n')
+`,
+    )
+    const speechRes = spawnSync(
+      nodeBin,
+      [speechCoexistDriver, harnessNm, speechHome],
+      { encoding: 'utf8', timeout: 15_000, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } },
+    )
+    let speechOk = false
+    let speechDetail = `status=${String(speechRes.status)}: ${speechRes.stderr || speechRes.stdout}`
+    if (speechRes.status === 0) {
+      try {
+        const parsed = JSON.parse(speechRes.stdout.trim())
+        speechOk = parsed.ok === true
+        speechDetail = speechOk
+          ? `installed harness resolved speech-to-text, SenseVoiceWorker, and sherpa-onnx-node offline with providerSource=${String(parsed.providerSource)}`
+          : `speech coexistence probe returned unexpected payload: ${speechRes.stdout.trim()}`
+      } catch { /* invalid JSON */ }
+    }
+    recordCase(
+      'seeded-speech-sensevoice-resolution-and-coexistence',
+      true,
+      speechOk ? 'passed' : 'failed',
+      speechDetail,
     )
   } finally {
     rmSync(scratchRoot, { recursive: true, force: true })
