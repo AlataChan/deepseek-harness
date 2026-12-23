@@ -507,7 +507,7 @@ for _ in 0..<100 {
   let payload = String(data: payloadData, encoding: .utf8)!
   group.enter()
   field.onWriteEvent = { _, _, _, _, _, _ in abaApplied += 1; group.leave() }
-  field.onConditionalRefused = { _, _, _, _ in abaRefused += 1; group.leave() }
+  field.onConditionalRefused = { _, _, _, _, _, _ in abaRefused += 1; group.leave() }
   field.accessibilitySetValue(payload, forAttribute: InstrumentedTextField.conditionalAttr)
   /* Simulate user typing and deliberately clearing back to empty string (manualEditVersion 0 -> 1 -> 2)! */
   field.stringValue = "UserDraft"
@@ -543,7 +543,7 @@ do {
     "newValue": "NoRev",
   ])
   let payload = String(data: payloadData, encoding: .utf8)!
-  field.onConditionalRefused = { _, _, _, _ in missingRevRefused += 1 }
+  field.onConditionalRefused = { _, _, _, _, _, _ in missingRevRefused += 1 }
   field.accessibilitySetValue(payload, forAttribute: InstrumentedTextField.conditionalAttr)
 }
 

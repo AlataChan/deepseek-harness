@@ -1049,7 +1049,20 @@ rl.on('line', (line) => {
     mkdirSync(join(mountedHarness, 'node_modules/@deepseek-ai/dsh-llm-deepseek'), { recursive: true })
     writeFileSync(join(mountedHarness, 'node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-supervisor.js'), 'export const a = 1\n')
     writeFileSync(join(mountedHarness, 'node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js'), 'export const b = 1\n')
-    writeFileSync(join(mountedRes, 'node'), `#!/bin/sh\nif [ "$1" = "-p" ]; then echo arm64; exit 0; fi\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 })
+    writeFileSync(
+      join(mountedRes, 'node'),
+      `#!/bin/sh
+if [ "$1" = "-p" ]; then echo arm64; exit 0; fi
+case "$*" in
+  *verify-assist-installed-resolution.mjs*)
+    if [ -n "\${TRACE:-}" ]; then printf 'res-node:%s\\n' "$*" >> "$TRACE"; fi
+    exit 0
+    ;;
+esac
+exec "${process.execPath}" "$@"
+`,
+      { mode: 0o755 },
+    )
     writeFileSync(join(mountedApp, 'Contents/Helpers/octopus-assist-helper'), '#!/bin/sh\nif [ "$1" = "--self-test-capture-mask" ]; then echo \'{"ok":true}\'; exit 0; fi\nexit 1\n')
     chmodSync(join(mountedApp, 'Contents/Helpers/octopus-assist-helper'), 0o755)
     writeFileSync(join(mountedApp, 'Contents/Helpers/octopus-assist-diagnostic-fixture'), '#!/bin/sh\necho \'{"ok":true,"executed":2,"passed":2,"failed":0}\'\nexit 0\n')
@@ -1097,6 +1110,7 @@ exit "$FAIL"
     expect(pubCalls).toContain('sign-desktop-macos.ts --verify-bundle')
     expect(pubCalls).toContain('public SYNTH77777')
     expect(pubCalls).toContain('sign-desktop-macos.ts --verify-assist')
+    expect(pubCalls).toContain('verify-assist-installed-resolution.mjs --app')
 
     /* 2. Excluded-baseline shell branch passes clean fixture and fails stale fixture (using real verify-desktop-macos-gates.ts). */
     const runBaseline = (targetApp: string) => spawnSync('bash', ['-c', `
