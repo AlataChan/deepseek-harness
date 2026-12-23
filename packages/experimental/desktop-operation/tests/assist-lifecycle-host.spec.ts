@@ -177,7 +177,7 @@ function makeEnabledPolicy(overrides: Partial<DesktopAssistPolicyConfig> = {}): 
       allowLoopbackHttp: true,
     }],
     helperHandshakeTimeoutMs: 3000,
-    helperHeartbeatMs: 250,
+    helperHeartbeatMs: 1000,
     helperHeartbeatMissLimit: 3,
     helperShutdownGraceMs: 120,
     confirmationTimeoutMs: 3000,
@@ -2683,6 +2683,8 @@ const seedTask = (dshHome, sessionId) => {
 ctrl.on('end', () => { __cleanExit(0) })
 ctrl.on('close', () => { __cleanExit(0) })
 
+let postHandshakePending = false
+
 rl.on('line', (line) => {
   if (!line.trim()) return
   __recordControl(line)
@@ -2721,26 +2723,25 @@ rl.on('line', (line) => {
       observerDegradedOrStopped: true,
       editBlocked: true,
     })
+    postHandshakePending = mode !== 'stall'
     emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
-    if (mode !== 'stall') {
-      setTimeout(() => {
-        emit({
-          type: 'observation_sanitized',
-          runId: 'spoofed-run',
-          sessionId: 'spoofed-session',
-          monotonicNs: '200',
-          controlGeneration: 1,
-          titlesSuppressed: true,
-          maskedCropEmitted: false,
-          ambiguousTitleRefusal: false,
-        })
-        emit({
-          type: 'shell_liveness_telemetry',
-          kind: 'downstream_heartbeat',
-          monotonicNs: '210',
-        })
-      }, 30)
-    }
+  } else if (msg.type === 'shell_pong' && postHandshakePending) {
+    postHandshakePending = false
+    emit({
+      type: 'observation_sanitized',
+      runId: 'spoofed-run',
+      sessionId: 'spoofed-session',
+      monotonicNs: '200',
+      controlGeneration: 1,
+      titlesSuppressed: true,
+      maskedCropEmitted: false,
+      ambiguousTitleRefusal: false,
+    })
+    emit({
+      type: 'shell_liveness_telemetry',
+      kind: 'downstream_heartbeat',
+      monotonicNs: '210',
+    })
   } else if (msg.type === 'stop') {
     __cleanExit(0)
   }
@@ -2758,8 +2759,9 @@ rl.on('line', (line) => {
       w.close()
       const bundle = await createFakeSealedBundle(dir, telHelperScript)
       const events: Array<Record<string, unknown>> = []
+      const shell = createFakeShellChannel()
       const svc = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
-        shellLivenessChannel: createFakeShellChannel(),
+        shellLivenessChannel: shell,
         teardownOps: makeSimulatedTeardownOps(dir).ops,
       }))
       const out = await svc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, {
@@ -2773,6 +2775,7 @@ rl.on('line', (line) => {
       expect(out.ok, offCase.label).toBe(true)
       if (out.ok) {
         expect((await out.handshakeReady).ok, offCase.label).toBe(true)
+        shell.emitPong()
         await new Promise(r => setTimeout(r, 80))
         expect((await out.stop()).confirmed, offCase.label).toBe(true)
         await out.exited
@@ -2791,8 +2794,9 @@ rl.on('line', (line) => {
     wOn.close()
     const bundleOn = await createFakeSealedBundle(dirOn, telHelperScript)
     const eventsOn: Array<Record<string, unknown>> = []
+    const shellOn = createFakeShellChannel()
     const svcOn = new DesktopAssistService({}, [], makeHostOps(bundleOn.nodePath, dirOn, appDataOn, {
-      shellLivenessChannel: createFakeShellChannel(),
+      shellLivenessChannel: shellOn,
       teardownOps: makeSimulatedTeardownOps(dirOn).ops,
     }))
     const outOn = await svcOn.launchTask(makeLaunchRequest(bundleOn.fixtureDocPath, {
@@ -2805,6 +2809,7 @@ rl.on('line', (line) => {
     if (outOn.ok) {
       const hs = await outOn.handshakeReady
       expect(hs.ok).toBe(true)
+      shellOn.emitPong()
       await expect.poll(() => eventsOn.some(e => e.type === 'shell_liveness_telemetry'), { timeout: 2_000 }).toBe(true)
       expect((await outOn.stop()).confirmed).toBe(true)
       await outOn.exited

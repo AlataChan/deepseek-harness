@@ -1123,7 +1123,7 @@ describe('DesktopAssistService.launchTask native uint64 event & relay protocol m
     child.emitStatus({ type: 'step_guidance', label: 123, instruction: null })
     child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: '110', revocationSeq: 0 })
     child.emitStatus({ type: 'control_event', action: 'observer_pause', monotonicNs: '120', revocationSeq: 1 })
-    child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: '130', revocationSeq: 1 })
+    child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: '130', revocationSeq: 2 })
 
     // 4. worker_result with explicit error string (arrives before any stop)
     child.emitStatus({
@@ -1235,8 +1235,8 @@ describe('DesktopAssistService.launchTask native uint64 event & relay protocol m
     })
     child.emitStatus({ type: 'edit_outcome', ok: false })
     child.emitStatus({ type: 'control_event', action: 'takeover', monotonicNs: '9007199254740999', revocationSeq: 1 })
-    child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: '9007199254741010', revocationSeq: 1 })
-    child.emitStatus({ type: 'control_event', action: 'observer_pause', monotonicNs: '18446744073709551615', revocationSeq: 2 })
+    child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: '9007199254741010', revocationSeq: 2 })
+    child.emitStatus({ type: 'control_event', action: 'observer_pause', monotonicNs: '18446744073709551615', revocationSeq: 3 })
     child.emitStatus({
       type: 'worker_result',
       sessionId: boundSessionId,
@@ -1263,8 +1263,8 @@ describe('DesktopAssistService.launchTask native uint64 event & relay protocol m
       },
       { type: 'edit_outcome', ok: false, controlIdentifier: '', detail: '' },
       { type: 'control_event', action: 'takeover', monotonicNs: '9007199254740999', revocationSeq: 1 },
-      { type: 'control_event', action: 'resume', monotonicNs: '9007199254741010', revocationSeq: 1 },
-      { type: 'control_event', action: 'observer_pause', monotonicNs: '18446744073709551615', revocationSeq: 2 },
+      { type: 'control_event', action: 'resume', monotonicNs: '9007199254741010', revocationSeq: 2 },
+      { type: 'control_event', action: 'observer_pause', monotonicNs: '18446744073709551615', revocationSeq: 3 },
       {
         type: 'worker_result',
         sessionId: boundSessionId,

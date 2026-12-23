@@ -253,6 +253,7 @@ describe('Stage 0 artifact inspector', () => {
       appDataDirectory: '',
       assetDirectory: '',
       statusTimeoutMs: 5000,
+      assist: {},
     })
   })
 

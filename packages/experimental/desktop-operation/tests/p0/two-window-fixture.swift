@@ -98,6 +98,60 @@ final class SpySecureTextField: NSSecureTextField {
 final class InstrumentedTextField: NSTextField {
   static let conditionalAttr = NSAccessibility.Attribute(rawValue: "AXOctopusConditionalValue")
   static let editRevisionAttr = NSAccessibility.Attribute(rawValue: "AXOctopusEditRevision")
+
+  final class Cell: NSTextFieldCell {
+    override func accessibilityAttributeNames() -> [NSAccessibility.Attribute] {
+      var names = super.accessibilityAttributeNames()
+      if !names.contains(InstrumentedTextField.conditionalAttr) {
+        names.append(InstrumentedTextField.conditionalAttr)
+      }
+      if !names.contains(InstrumentedTextField.editRevisionAttr) {
+        names.append(InstrumentedTextField.editRevisionAttr)
+      }
+      return names
+    }
+
+    override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
+      if attribute == InstrumentedTextField.editRevisionAttr,
+         let owner = controlView as? InstrumentedTextField {
+        return owner.accessibilityAttributeValue(attribute)
+      }
+      return super.accessibilityAttributeValue(attribute)
+    }
+
+    override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
+      if attribute == InstrumentedTextField.conditionalAttr {
+        return true
+      }
+      if attribute == InstrumentedTextField.editRevisionAttr {
+        return false
+      }
+      return super.accessibilityIsAttributeSettable(attribute)
+    }
+
+    override func accessibilitySetValue(_ value: Any?, forAttribute attribute: NSAccessibility.Attribute) {
+      if attribute == InstrumentedTextField.conditionalAttr,
+         let owner = controlView as? InstrumentedTextField {
+        owner.accessibilitySetValue(value, forAttribute: attribute)
+        return
+      }
+      super.accessibilitySetValue(value, forAttribute: attribute)
+    }
+
+    override func setAccessibilityValue(_ accessibilityValue: Any?) {
+      if let owner = controlView as? InstrumentedTextField {
+        owner.setAccessibilityValue(accessibilityValue)
+        return
+      }
+      super.setAccessibilityValue(accessibilityValue)
+    }
+  }
+
+  override class var cellClass: AnyClass? {
+    get { Cell.self }
+    set {}
+  }
+
   var fieldKey: String = ""
   var incarnation: Int = 1
   var delayMs: Int = 0
