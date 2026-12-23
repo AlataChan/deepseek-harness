@@ -76,6 +76,7 @@ describe('AssistantDirectory', () => {
     } as AssistantDirectoryProps} />)
     fireEvent.click(screen.getByText(zh.newAssistant))
     fireEvent.change(screen.getByLabelText(zh.name), { target: { value: testProfile.name } })
+    fireEvent.change(screen.getByLabelText(zh.responsibility), { target: { value: testProfile.responsibility } })
     fireEvent.click(screen.getByText(zh.save))
     expect(await screen.findByText(testProfile.name)).toBeTruthy()
   })
@@ -100,6 +101,7 @@ describe('AssistantDirectory', () => {
     } as AssistantDirectoryProps} />)
     fireEvent.click(screen.getByText(zh.newAssistant))
     fireEvent.change(screen.getByLabelText(zh.name), { target: { value: testProfile.name } })
+    fireEvent.change(screen.getByLabelText(zh.responsibility), { target: { value: testProfile.responsibility } })
     fireEvent.click(screen.getByText(zh.save))
     expect((await screen.findByRole('alert')).textContent).toContain('storage write failed')
     expect((screen.getByLabelText(zh.name) as HTMLInputElement).value).toBe(testProfile.name)
@@ -175,6 +177,7 @@ describe('AssistantDirectory', () => {
 
     // Click new assistant button
     fireEvent.click(screen.getByText(zh.newAssistant))
+    fireEvent.click(screen.getByTestId('toggle-create-instructions'))
 
     const nameInput = screen.getByLabelText(zh.name)
     const respInput = screen.getByLabelText(zh.responsibility)
@@ -571,6 +574,7 @@ describe('Directory loading priority, deferred secondary fetches, and failure re
     // Creating a new profile settles cleanly even while institution inspection stays pending.
     fireEvent.click(screen.getByText(zh.newAssistant))
     fireEvent.change(screen.getByLabelText(zh.name), { target: { value: '新增员工' } })
+    fireEvent.change(screen.getByLabelText(zh.responsibility), { target: { value: '负责项目支持' } })
     fireEvent.click(screen.getByText(zh.save))
     expect(await screen.findByText('新增员工')).toBeTruthy()
     releaseInspections()

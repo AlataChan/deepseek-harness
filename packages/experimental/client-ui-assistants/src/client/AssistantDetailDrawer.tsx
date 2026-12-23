@@ -1,5 +1,5 @@
-import { AvatarPicker, EntityAvatar, DEFAULT_AVATAR } from './EntityAvatar.tsx'
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect } from 'react'
+import { isBehindModal } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ModelSelection } from '@deepseek-ai/dsh-agent'
 import type {
   AssistantConversation,
@@ -12,24 +12,33 @@ import type {
   UpdateAssistantProfileOptions,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { AssistantModelOption, ModelCatalogStatus } from './models.ts'
-import { modelRouteValue, parseModelRoute } from './models.ts'
-import { ModelSelect } from './ModelSelect.tsx'
-import { MemoryPanel } from './MemoryPanel.tsx'
 import type { AssistantLocaleKey } from './locales.ts'
+import { EmployeeSettingsPanel, type EmployeeSettingsVariant } from './EmployeeSettingsPanel.tsx'
 import css from './AssistantDetailDrawer.module.css'
 
-/** Injected properties for the assistant detail drawer. */
+/** Injected properties for the assistant detail drawer and directory settings sheet. */
 export interface AssistantDetailDrawerProps {
   isOpen: boolean
   onClose: () => void
+  /** Entry layout variant; defaults to `chat` when a conversation is provided, otherwise `directory`. */
+  variant?: EmployeeSettingsVariant | undefined
   profile: AssistantProfile
   conversation?: AssistantConversation | undefined
   availableModels?: readonly AssistantModelOption[] | undefined
   modelsStatus?: ModelCatalogStatus | undefined
   onRetryModels?: (() => void) | undefined
+  onStartChat?: ((profileId: AssistantProfileId) => Promise<void> | void) | undefined
   onSetModelOverride?: ((model: ModelSelection) => Promise<void>) | undefined
   onClearModelOverride?: (() => Promise<void>) | undefined
-  onUpdateProfile?: ((id: AssistantProfileId, options: UpdateAssistantProfileOptions) => Promise<void>) | undefined
+  onUpdateProfile?:
+    | ((
+      id: AssistantProfileId,
+      options: UpdateAssistantProfileOptions,
+      expectedRevision?: number,
+    ) => Promise<AssistantProfile | undefined | void>)
+    | undefined
+  loadProfile?: ((id: AssistantProfileId) => Promise<AssistantProfile | undefined>) | undefined
+  onProfileSynced?: ((profile: AssistantProfile) => void) | undefined
   loadMemories?: ((scope: MemoryScope, options?: ListMemoryOptions) => Promise<readonly MemoryEntry[]>) | undefined
   onSaveMemory?: ((scope: MemoryScope, text: string) => Promise<void>) | undefined
   onUpdateMemory?: ((id: MemoryEntryId, text: string, expectedRevision: number) => Promise<void>) | undefined
@@ -42,304 +51,84 @@ export interface AssistantDetailDrawerProps {
 }
 
 /**
- * Assistant detail and configuration drawer: profile facts plus the default
- * model editor, and the conversation-scoped model override when a
- * conversation is supplied.
- * @param props - profile, conversation, and model handlers.
- * @returns rendered drawer component or null when closed.
+ * Overlay container hosting {@link EmployeeSettingsPanel} with entry-specific width,
+ * Escape/backdrop dismissal (IME-safe), back navigation, and platform titlebar clearance.
+ * @param props - profile, optional conversation, and entry handlers.
+ * @returns rendered dialog surface or null when closed.
  */
 export function AssistantDetailDrawer(props: AssistantDetailDrawerProps) {
-  if (!props.isOpen) return null
-  return <AssistantDetailDrawerContent key={`${props.profile.id}:${props.conversation?.id ?? ''}`} {...props} />
-}
-
-function AssistantDetailDrawerContent({
-  isOpen,
-  onClose,
-  profile,
-  conversation,
-  availableModels = [],
-  modelsStatus = 'ready',
-  onRetryModels,
-  onSetModelOverride,
-  onClearModelOverride,
-  onUpdateProfile,
-  loadMemories,
-  onSaveMemory,
-  onUpdateMemory,
-  onRemoveMemory,
-  onArchiveMemory,
-  onUnarchiveMemory,
-  renderActions,
-  t,
-}: AssistantDetailDrawerProps) {
-  const [selectedModelKey, setSelectedModelKey] = useState(() => modelRouteValue(conversation?.modelOverride))
-  const [profileModelKey, setProfileModelKey] = useState(() => modelRouteValue(profile.defaultModel))
-  const [avatarSaving, setAvatarSaving] = useState(false)
-  const avatarBusy = useRef(false)
-  const saveAvatar = async (value: string) => {
-    if (!onUpdateProfile || avatarBusy.current) return
-    avatarBusy.current = true
-    setAvatarSaving(true)
-    setModelError(null)
-    try {
-      await onUpdateProfile(profile.id, { avatar: value })
-    } catch {
-      if (mounted.current) setModelError('operationFailed')
-    } finally {
-      avatarBusy.current = false
-      if (mounted.current) setAvatarSaving(false)
-    }
-  }
-  const [memories, setMemories] = useState<readonly MemoryEntry[]>([])
-  const [memoryLoadFailed, setMemoryLoadFailed] = useState(false)
-  const [modelError, setModelError] = useState<AssistantLocaleKey | null>(null)
-  const modelBusy = useRef(false)
-  const mounted = useRef(true)
-  const loadSequence = useRef(0)
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-      loadSequence.current++
-    }
-  }, [])
-  useEffect(() => {
-    setSelectedModelKey(modelRouteValue(conversation?.modelOverride))
-  }, [conversation?.modelOverride?.provider, conversation?.modelOverride?.model])
-  useEffect(() => {
-    setProfileModelKey(modelRouteValue(profile.defaultModel))
-  }, [profile.defaultModel?.provider, profile.defaultModel?.model])
-
-  const refreshMemories = useCallback(async () => {
-    if (!loadMemories) return
-    const sequence = ++loadSequence.current
-    try {
-      const mems = await loadMemories({ kind: 'profile', profileId: profile.id }, { includeArchived: true })
-      if (mounted.current && sequence === loadSequence.current) {
-        setMemories(mems)
-        setMemoryLoadFailed(false)
-      }
-    } catch (_error) {
-      if (mounted.current && sequence === loadSequence.current) setMemoryLoadFailed(true)
-    }
-  }, [loadMemories, profile.id])
+  const { isOpen, onClose, variant: explicitVariant, profile, conversation, t } = props
+  const variant: EmployeeSettingsVariant = explicitVariant ?? (conversation ? 'chat' : 'directory')
 
   useEffect(() => {
-    if (isOpen) void refreshMemories()
-  }, [isOpen, refreshMemories])
-
-  const validSelection = (value: string) => {
-    const selection = parseModelRoute(value)
-    if (!selection || !availableModels.some(model => model.provider === selection.provider && model.id === selection.model)) {
-      setModelError('invalidModelSelection')
-      return undefined
+    if (!isOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      if (event.isComposing) return
+      if (isBehindModal(event.target instanceof HTMLElement ? event.target : null)) return
+      if (document.querySelector('[data-shortcut-modal]')) return
+      event.preventDefault()
+      onClose()
     }
-    return selection
-  }
+    window.addEventListener('keydown', onKeyDown)
+    return () => { window.removeEventListener('keydown', onKeyDown) }
+  }, [isOpen, onClose])
 
-  const handleProfileModelChange = async (value: string) => {
-    if (!onUpdateProfile || modelBusy.current) return
-    const selection = validSelection(value)
-    if (!selection) return
-    modelBusy.current = true
-    setModelError(null)
-    try {
-      await onUpdateProfile(profile.id, { defaultModel: selection })
-      if (mounted.current) setProfileModelKey(value)
-    } catch (_error) {
-      if (mounted.current) setModelError('operationFailed')
-    } finally {
-      modelBusy.current = false
-    }
-  }
-
-  const handleModelChange = async (value: string) => {
-    if (modelBusy.current) return
-    const selection = value === '' ? undefined : validSelection(value)
-    if (value !== '' && !selection) return
-    if ((value === '' && !onClearModelOverride) || (selection && !onSetModelOverride)) return
-    modelBusy.current = true
-    setModelError(null)
-    try {
-      if (selection) await onSetModelOverride?.(selection)
-      else await onClearModelOverride?.()
-      if (mounted.current) setSelectedModelKey(value)
-    } catch (_error) {
-      if (mounted.current) setModelError('operationFailed')
-    } finally {
-      modelBusy.current = false
-    }
-  }
+  if (!isOpen) return null
 
   return (
     <div className={css.overlay} onClick={onClose} role="dialog" aria-modal="true">
       <div
-        className={css.drawer}
-        onClick={(e) => {
-          e.stopPropagation()
-        }}
+        className={variant === 'directory' ? css.directorySheet : css.drawer}
+        onClick={(event) => { event.stopPropagation() }}
       >
         <header className={css.header}>
-          <h2 className={css.title}>{t('drawerTitle')}</h2>
-          <button type="button" className={css.closeButton} onClick={onClose} aria-label={t('cancel')}>
+          <div className={css.headerLeft}>
+            {variant === 'directory' && (
+              <button
+                type="button"
+                className={css.backButton}
+                data-testid="directory-settings-back"
+                onClick={onClose}
+              >
+                {t('backToDirectory')}
+              </button>
+            )}
+            <h2 className={css.title}>{t('drawerTitle')}</h2>
+          </div>
+          <button
+            type="button"
+            className={css.closeButton}
+            onClick={onClose}
+            aria-label={t('cancel')}
+          >
             ✕
           </button>
         </header>
 
-        <div className={css.content}>
-          <EntityAvatar name={profile.name} identity={profile.id} avatar={profile.avatar} />
-          {onUpdateProfile && (
-            <AvatarPicker
-              name={profile.name}
-              identity={profile.id}
-              value={profile.avatar ?? DEFAULT_AVATAR}
-              disabled={avatarSaving}
-              onChange={(value) => {
-                void saveAvatar(value)
-              }}
-              t={t}
-            />
-          )}
-          {modelError && <div role="alert">{t(modelError)}</div>}
-          {memoryLoadFailed && <div role="alert">{t('memoriesLoadFailed')}</div>}
-          <div className={css.section}>
-            <span className={css.label}>{t('name')}</span>
-            <p className={css.text}>{profile.name}</p>
-          </div>
-
-          {renderActions && (
-            <div className={css.section} data-testid="assistant-detail-actions-slot">
-              {renderActions()}
-            </div>
-          )}
-
-          {profile.responsibility && (
-            <div className={css.section}>
-              <span className={css.label}>{t('responsibility')}</span>
-              <p className={css.text}>{profile.responsibility}</p>
-            </div>
-          )}
-
-          {profile.instructions && (
-            <div className={css.section}>
-              <span className={css.label}>{t('instructions')}</span>
-              <p className={css.text}>{profile.instructions}</p>
-            </div>
-          )}
-
-          {(onUpdateProfile !== undefined || (conversation !== undefined && onSetModelOverride !== undefined))
-            && modelsStatus !== 'ready' && (
-            <div className={css.section}>
-              <span className={css.text}>
-                {modelsStatus === 'loading' ? t('selectorLoading') : t('modelsLoadFailed')}
-              </span>
-              {modelsStatus === 'error' && onRetryModels && (
-                <button
-                  type="button"
-                  data-testid="retry-models-button"
-                  onClick={onRetryModels}
-                >
-                  {t('selectorRetry')}
-                </button>
-              )}
-            </div>
-          )}
-
-          {(profile.defaultModel !== undefined || onUpdateProfile !== undefined) && (
-            <div className={css.section}>
-              <span className={css.label}>{t('defaultModel')}</span>
-              {onUpdateProfile ? (
-                <ModelSelect
-                  className={css.select}
-                  testId="profile-model-select"
-                  options={availableModels}
-                  catalogStatus={modelsStatus}
-                  value={profileModelKey}
-                  onChange={(value) => {
-                    void handleProfileModelChange(value)
-                  }}
-                  t={t}
-                  unsetLabel={t('defaultModelUnset')}
-                />
-              ) : (
-                profile.defaultModel && (
-                  <p className={css.text}>
-                    {profile.defaultModel.provider} / {profile.defaultModel.model}
-                  </p>
-                )
-              )}
-            </div>
-          )}
-
-          {conversation && onSetModelOverride && (
-            <div className={css.section}>
-              <span className={css.label}>{t('conversationModel')}</span>
-              <ModelSelect
-                className={css.select}
-                options={availableModels}
-                catalogStatus={modelsStatus}
-                value={selectedModelKey}
-                onChange={(value) => {
-                  void handleModelChange(value)
-                }}
-                t={t}
-                unsetLabel={t('inheritProfileModel')}
-                keepUnset
-              />
-            </div>
-          )}
-
-          {loadMemories && (
-            <div className={css.section}>
-              <MemoryPanel
-                scope={{ kind: 'profile', profileId: profile.id }}
-                memories={memories}
-                onSaveMemory={
-                  onSaveMemory
-                    ? async (text) => {
-                      await onSaveMemory({ kind: 'profile', profileId: profile.id }, text)
-                      await refreshMemories()
-                    }
-                    : undefined
-                }
-                onUpdateMemory={
-                  onUpdateMemory
-                    ? async (id, text, rev) => {
-                      await onUpdateMemory(id, text, rev)
-                      await refreshMemories()
-                    }
-                    : undefined
-                }
-                onRemoveMemory={
-                  onRemoveMemory
-                    ? async (id, rev) => {
-                      await onRemoveMemory(id, rev)
-                      await refreshMemories()
-                    }
-                    : undefined
-                }
-                onArchiveMemory={
-                  onArchiveMemory
-                    ? async (id, rev) => {
-                      await onArchiveMemory(id, rev)
-                      await refreshMemories()
-                    }
-                    : undefined
-                }
-                onUnarchiveMemory={
-                  onUnarchiveMemory
-                    ? async (id, rev) => {
-                      await onUnarchiveMemory(id, rev)
-                      await refreshMemories()
-                    }
-                    : undefined
-                }
-                t={t}
-              />
-            </div>
-          )}
-        </div>
+        <EmployeeSettingsPanel
+          key={`${profile.id}:${conversation?.id ?? ''}`}
+          variant={variant}
+          profile={profile}
+          conversation={conversation}
+          availableModels={props.availableModels}
+          modelsStatus={props.modelsStatus}
+          onRetryModels={props.onRetryModels}
+          onStartChat={props.onStartChat}
+          onSetModelOverride={props.onSetModelOverride}
+          onClearModelOverride={props.onClearModelOverride}
+          onUpdateProfile={props.onUpdateProfile}
+          loadProfile={props.loadProfile}
+          onProfileSynced={props.onProfileSynced}
+          loadMemories={props.loadMemories}
+          onSaveMemory={props.onSaveMemory}
+          onUpdateMemory={props.onUpdateMemory}
+          onRemoveMemory={props.onRemoveMemory}
+          onArchiveMemory={props.onArchiveMemory}
+          onUnarchiveMemory={props.onUnarchiveMemory}
+          renderActions={props.renderActions}
+          t={t}
+        />
       </div>
     </div>
   )

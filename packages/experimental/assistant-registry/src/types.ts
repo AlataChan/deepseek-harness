@@ -5,6 +5,35 @@
 
 import { type Branded, brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-typert-protocol'
+
+/** Stable structured error code emitted for optimistic-concurrency revision conflicts. */
+export const REVISION_CONFLICT_CODE = 'assistants/revision-conflict' as const
+
+/** Structured payload accompanying a revision conflict error. */
+export interface RevisionConflictDetails {
+  readonly entityKind: string
+  readonly entityId: string
+  readonly expectedRevision: number
+  readonly actualRevision: number
+}
+
+/**
+ * Check whether a thrown value carries {@link REVISION_CONFLICT_CODE}.
+ * Browser-safe structural check shared by Host services and Web UI clients.
+ * @param error - thrown value to inspect.
+ * @returns true when the error represents an optimistic-concurrency revision conflict.
+ */
+export function isRevisionConflictCode(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  return (error as { code?: unknown }).code === REVISION_CONFLICT_CODE
+}
+
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface RemoteErrorDetailsMap {
+    'assistants/revision-conflict': RevisionConflictDetails
+  }
+}
 
 /** Model selection specification for an assistant profile or conversation. */
 export interface AssistantModelSelection {

@@ -31,7 +31,9 @@ export interface AssistantConversationHeaderInjected {
   onSetModelOverride?:
     ((id: AssistantConversationId, model: AssistantModelSelection) => Promise<AssistantConversation | undefined>) | undefined
   onClearModelOverride?: ((id: AssistantConversationId) => Promise<AssistantConversation | undefined>) | undefined
-  onUpdateProfile?: ((id: AssistantProfileId, options: UpdateAssistantProfileOptions) => Promise<AssistantProfile | undefined>) | undefined
+  onUpdateProfile?:
+    ((id: AssistantProfileId, options: UpdateAssistantProfileOptions, expectedRevision?: number) => Promise<AssistantProfile | undefined>)
+    | undefined
   loadMemories?: ((scope: MemoryScope, options?: ListMemoryOptions) => Promise<readonly MemoryEntry[]>) | undefined
   onSaveMemory?: ((scope: MemoryScope, text: string) => Promise<void>) | undefined
   onUpdateMemory?: ((id: MemoryEntryId, text: string, expectedRevision: number) => Promise<void>) | undefined
@@ -76,6 +78,7 @@ export function AssistantConversationHeader({
   const changes = bindingChanges ?? noBindingChanges
   const bindingRevision = useSyncExternalStore(changes.subscribe, changes.getSnapshot)
   const generation = useRef(0)
+  const lastSessionIdRef = useRef<SessionId>(sessionId)
   const modelsGeneration = useRef(0)
   const activeModelAbort = useRef<AbortController | null>(null)
   const mounted = useRef(true)
@@ -90,10 +93,14 @@ export function AssistantConversationHeader({
   useEffect(() => {
     const lifetime = new AbortController()
     const isCurrent = () => !lifetime.signal.aborted
+    const sessionChanged = lastSessionIdRef.current !== sessionId
     generation.current++
-    setProfile(undefined)
-    setConversation(undefined)
-    setIsDrawerOpen(false)
+    if (sessionChanged) {
+      lastSessionIdRef.current = sessionId
+      setProfile(undefined)
+      setConversation(undefined)
+      setIsDrawerOpen(false)
+    }
     setActionFailed(false)
     void (async () => {
       const loadedConversation = await loadConversation(sessionId)
@@ -177,11 +184,16 @@ export function AssistantConversationHeader({
     if (updated && request === generation.current) setConversation(updated)
   }
 
-  const handleUpdateProfile = async (id: AssistantProfileId, options: UpdateAssistantProfileOptions) => {
-    if (!onUpdateProfile) return
+  const handleUpdateProfile = async (
+    id: AssistantProfileId,
+    options: UpdateAssistantProfileOptions,
+    expectedRevision?: number,
+  ): Promise<AssistantProfile | undefined> => {
+    if (!onUpdateProfile) return undefined
     const request = generation.current
-    const updated = await onUpdateProfile(id, options)
+    const updated = await onUpdateProfile(id, options, expectedRevision)
     if (updated && request === generation.current) setProfile(updated)
+    return updated
   }
 
   return (
@@ -217,6 +229,7 @@ export function AssistantConversationHeader({
       </button>
 
       <AssistantDetailDrawer
+        variant="chat"
         isOpen={isDrawerOpen}
         onClose={() => {
           setIsDrawerOpen(false)
@@ -229,6 +242,8 @@ export function AssistantConversationHeader({
         onSetModelOverride={onSetModelOverride ? handleSetModelOverride : undefined}
         onClearModelOverride={onClearModelOverride ? handleClearModelOverride : undefined}
         onUpdateProfile={onUpdateProfile ? handleUpdateProfile : undefined}
+        loadProfile={loadProfile}
+        onProfileSynced={(latest) => { setProfile(latest) }}
         loadMemories={loadMemories}
         onSaveMemory={onSaveMemory}
         onUpdateMemory={onUpdateMemory}

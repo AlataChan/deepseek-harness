@@ -14,6 +14,36 @@ export interface AssistantWorkspaceRequest {
   readonly busy: boolean
 }
 
+/** Launch origin controlling workspace confirmation and blank-session reuse. */
+export type AssistantLaunchSource = 'composer' | 'directory' | 'new-topic'
+
+/** Options for launching or binding an assistant conversation. */
+export interface AssistantLaunchOptions {
+  readonly newTopic?: boolean | undefined
+  readonly source?: AssistantLaunchSource | undefined
+}
+
+/** Structural read-only snapshot of live composer input state inspected before directory reuse. */
+interface LiveComposerInputSnapshot {
+  readonly draft?: unknown
+  readonly attachmentIds?: unknown
+  readonly occurrences?: unknown
+  readonly queue?: unknown
+  readonly phase?: unknown
+  readonly claim?: unknown
+}
+
+/** Optional conversation input service surface inspected without taking a hard dependency. */
+interface ConversationInputInspector {
+  readonly input?: {
+    readonly for?: (actx: Context) => {
+      readonly state?: {
+        readonly getSnapshot?: () => LiveComposerInputSnapshot | undefined
+      }
+    }
+  }
+}
+
 /** Creates workspace-owned Sessions and binds their assistant before navigation. */
 export class AssistantConversationLauncher {
   private request: AssistantWorkspaceRequest | null = null
@@ -22,6 +52,7 @@ export class AssistantConversationLauncher {
   private active: Promise<void> | undefined
   private activeProfile: AssistantProfileId | undefined
   private activeNewTopic = false
+  private activeSource: AssistantLaunchSource = 'composer'
   private disposed = false
   private revision = 0
 
@@ -68,19 +99,30 @@ export class AssistantConversationLauncher {
    * Bind a pristine selected Session, or create a fresh Session in the chosen Workspace.
    * Repeated clicks share this operation; another assistant cannot replace a pending selection.
    * @param profileId - selected assistant.
-   * @param newTopic - force a fresh Session even when the current Session is blank.
+   * @param newTopicOrOptions - force a fresh Session or provide explicit launch source options.
    * @returns completion after binding and navigation, or workspace-choice cancellation.
    */
-  start(profileId: AssistantProfileId, newTopic = false): Promise<void> {
+  start(profileId: AssistantProfileId, newTopicOrOptions: boolean | AssistantLaunchOptions = false): Promise<void> {
+    const newTopic = typeof newTopicOrOptions === 'boolean'
+      ? newTopicOrOptions
+      : newTopicOrOptions.newTopic === true || newTopicOrOptions.source === 'new-topic'
+    const source: AssistantLaunchSource = typeof newTopicOrOptions === 'boolean'
+      ? (newTopic ? 'new-topic' : 'composer')
+      : (newTopicOrOptions.source ?? (newTopic ? 'new-topic' : 'composer'))
+
     if (this.disposed) return Promise.reject(new Error('Assistant navigation disposed'))
-    if (this.active) return this.activeProfile === profileId && this.activeNewTopic === newTopic
-      ? this.active : Promise.reject(new Error('Another assistant selection is pending'))
+    if (this.active) {
+      return this.activeProfile === profileId && this.activeNewTopic === newTopic && this.activeSource === source
+        ? this.active
+        : Promise.reject(new Error('Another assistant selection is pending'))
+    }
     this.activeProfile = profileId
     this.activeNewTopic = newTopic
+    this.activeSource = source
     const navigation = this.ctx.layout.beginNavigation()
     const cancel = () => { this.choose() }
     navigation.addEventListener('abort', cancel, { once: true })
-    this.active = this.launch(profileId, newTopic, navigation).finally(() => {
+    this.active = this.launch(profileId, newTopic, source, navigation).finally(() => {
       navigation.removeEventListener('abort', cancel)
       this.active = undefined
       this.activeProfile = undefined
@@ -138,7 +180,75 @@ export class AssistantConversationLauncher {
     return !this.disposed && !navigation.aborted
   }
 
-  private async launch(profileId: AssistantProfileId, newTopic: boolean, navigation: AbortSignal): Promise<void> {
+  /**
+   * Verify that a blank session holds neither persisted draft content (text, references, quotes)
+   * nor live composer text, references, quotes, queued messages, or runtime-only attachments.
+   * Returns false whenever state is non-empty OR cannot be verified.
+   */
+  private isSessionDraftAndAttachmentsVerifiedEmpty(sessionId: SessionId, sessions: ISessions): boolean {
+    if (typeof localStorage === 'undefined') return false
+    try {
+      const raw = localStorage.getItem(`dsh.conversation.${sessionId}`)
+      if (raw !== null) {
+        const stored: unknown = JSON.parse(raw)
+        if (typeof stored !== 'object' || stored === null) return false
+        if ('draft' in stored) {
+          const draft = (stored as { draft?: unknown }).draft
+          if (draft === undefined || draft === null || draft === '') {
+            // Persisted draft is explicitly empty.
+          } else if (typeof draft === 'string') {
+            if (draft.length > 0) return false
+          } else if (typeof draft === 'object') {
+            const record = draft as { text?: unknown; references?: unknown; quotes?: unknown }
+            if (typeof record.text !== 'string' || record.text.length > 0) return false
+            if (record.references !== undefined && (!Array.isArray(record.references) || record.references.length > 0)) {
+              return false
+            }
+            if (record.quotes !== undefined && (!Array.isArray(record.quotes) || record.quotes.length > 0)) {
+              return false
+            }
+          } else {
+            return false
+          }
+        }
+      }
+    } catch (_storageError) {
+      // Unreadable or malformed storage leaves persisted draft state unverified.
+      return false
+    }
+
+    const sessionBindingLookup = (sessions as { binding?: (id: SessionId) => { ctx: Context } | undefined }).binding
+    const conversationService = (this.ctx as { get?: (name: string) => unknown }).get?.('conversation') as
+      | ConversationInputInspector
+      | undefined
+    if (typeof sessionBindingLookup !== 'function' || typeof conversationService?.input?.for !== 'function') {
+      return false
+    }
+
+    const binding = sessionBindingLookup.call(sessions, sessionId)
+    if (binding !== undefined) {
+      try {
+        const snap = conversationService.input.for(binding.ctx).state?.getSnapshot?.()
+        if (!snap) return false
+        if (typeof snap.draft !== 'string' || snap.draft.length > 0) return false
+        if (!Array.isArray(snap.attachmentIds) || snap.attachmentIds.length > 0) return false
+        if (!Array.isArray(snap.occurrences) || snap.occurrences.length > 0) return false
+        if (!Array.isArray(snap.queue) || snap.queue.length > 0) return false
+        if (snap.phase !== 'plain' || snap.claim !== undefined) return false
+      } catch (_liveInputError) {
+        // If the live input shell cannot be queried cleanly, treat state as unverified.
+        return false
+      }
+    }
+    return true
+  }
+
+  private async launch(
+    profileId: AssistantProfileId,
+    newTopic: boolean,
+    source: AssistantLaunchSource,
+    navigation: AbortSignal,
+  ): Promise<void> {
     const createConversation = newTopic ? this.ops.startNewTopic : this.ops.createConversation
     if (!createConversation || !this.ops.getConversationBySession) throw new Error('Assistant binding unavailable')
     // This browser service differs from the Host Session registry sharing its name.
@@ -148,7 +258,10 @@ export class AssistantConversationLauncher {
     const selected = snapshot.ids.map(id => snapshot.byId[id]).find(row => (row?.retainedBy.mainView ?? 0) > 0)
     const registry = workspaces.list.getSnapshot()
     if (registry.phase !== 'ready' || snapshot.phase !== 'ready') throw new Error('Workspace list not ready')
-    let workspace = selected && registry.items.find(item => item.sessionIds.includes(selected.id))
+
+    let workspace = source === 'directory'
+      ? undefined
+      : (selected && registry.items.find(item => item.sessionIds.includes(selected.id)))
     if (!workspace) {
       workspace = await new Promise<WorkspaceView | undefined>((resolve) => {
         this.resolveChoice = resolve
@@ -158,13 +271,30 @@ export class AssistantConversationLauncher {
     }
     if (!workspace || !this.isCurrent(navigation)) return
 
-    let sessionId = selected?.blank && !selected.running && !selected.parentId
-      && workspace.sessionIds.includes(selected.id) ? selected.id : undefined
+    let sessionId = !newTopic && selected?.blank && !selected.running && !selected.parentId
+      && workspace.sessionIds.includes(selected.id)
+      ? selected.id
+      : undefined
+    if (sessionId !== undefined && source === 'directory' && !this.isSessionDraftAndAttachmentsVerifiedEmpty(sessionId, sessions)) {
+      sessionId = undefined
+    }
     if (sessionId !== undefined) {
-      const existing = await this.ops.getConversationBySession(sessionId)
+      const [existing, existingTeam] = await Promise.all([
+        this.ops.getConversationBySession(sessionId),
+        this.ops.getTeamBySession?.(sessionId),
+      ])
       const latest = sessions.list.getSnapshot().byId[sessionId]
-      if (!latest?.blank || latest.running || latest.parentId || (existing && existing.profileId !== profileId)) sessionId = undefined
-      else if (existing && !newTopic) {
+      const stillVerifiedEmpty = source !== 'directory' || this.isSessionDraftAndAttachmentsVerifiedEmpty(sessionId, sessions)
+      if (
+        !latest?.blank ||
+        latest.running ||
+        latest.parentId ||
+        !stillVerifiedEmpty ||
+        existingTeam !== undefined ||
+        (existing && existing.profileId !== profileId)
+      ) {
+        sessionId = undefined
+      } else if (existing && !newTopic) {
         if (this.isCurrent(navigation)) this.ctx.uiWorkspace.openSession(sessionId)
         return
       }

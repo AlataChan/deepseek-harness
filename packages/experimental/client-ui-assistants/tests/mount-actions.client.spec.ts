@@ -11,6 +11,9 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { registerUi, type AssistantClientOps } from '../src/client/mount.ts'
 import type { TeamDiscussionOps } from '../src/client/TeamDiscussion.tsx'
 import type { AssistantDirectoryInjected } from '../src/client/AssistantDirectory.tsx'
+import type { AssistantComposerSelectorInjected } from '../src/client/AssistantComposerSelector.tsx'
+import type { AssistantWorkspaceDialogInjected } from '../src/client/AssistantWorkspaceDialog.tsx'
+import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/types'
 import { zh } from '../src/client/locales.ts'
 
 const profile: AssistantProfile = { id: AssistantProfileId('profile'), name: 'Assistant', responsibility: 'Assist', revision: 1, createdAt: 1, updatedAt: 1 }
@@ -20,16 +23,24 @@ const seat: TeamSeat = { id: TeamSeatId('seat'), teamId: team.id, profileId: pro
 function injection(ops: AssistantClientOps = {}, remote?: object) {
   const ctx = new Context()
   let injected: AssistantDirectoryInjected | undefined
+  let workspaceDialog: AssistantWorkspaceDialogInjected | undefined
+  let selectorFactory: ((sessionId?: SessionId) => AssistantComposerSelectorInjected) | undefined
   const openSession = vi.fn()
   let startNewTopic: ((id: typeof profile.id) => unknown) | undefined
   ctx.slots = {
     inject: (_name: string, register: () => void) => { register() },
-    register: (options: { name: string; inject?: (sessionId?: ReturnType<typeof SessionId>) => AssistantDirectoryInjected }) => {
-      if (options.name === 'main') injected = options.inject?.()
+    register: (options: { name: string; id?: string; inject?: (sessionId?: ReturnType<typeof SessionId>) => unknown }) => {
+      if (options.name === 'main') injected = options.inject?.() as AssistantDirectoryInjected
+      if (options.name === 'shell.overlay' && options.id === 'assistants.workspace-choice') {
+        workspaceDialog = options.inject?.() as AssistantWorkspaceDialogInjected
+      }
+      if (options.name === 'conversation.input.dock' && options.id === 'assistants.selector') {
+        selectorFactory = sid => options.inject?.(sid) as AssistantComposerSelectorInjected
+      }
       if (options.name === 'conversation.session.header.actions') {
-        const candidate = options.inject?.(SessionId('lead'))
-        if (candidate && 'onStartNewTopic' in candidate && typeof candidate.onStartNewTopic === 'function') {
-          const action = candidate.onStartNewTopic as (id: AssistantProfileId) => Promise<void>
+        const candidate = options.inject?.(SessionId('lead')) as { onStartNewTopic?: (id: AssistantProfileId) => Promise<void> } | undefined
+        if (candidate && typeof candidate.onStartNewTopic === 'function') {
+          const action = candidate.onStartNewTopic
           startNewTopic = id => action(id)
         }
       }
@@ -42,20 +53,27 @@ function injection(ops: AssistantClientOps = {}, remote?: object) {
   if (remote) ctx.provide('remote', remote)
   registerUi(ctx, ops)
   if (!injected) throw new Error('Directory injection not registered')
-  return { ctx, directory: injected, openSession, startNewTopic }
+  if (!workspaceDialog) throw new Error('Workspace dialog injection not registered')
+  return { ctx, directory: injected, launcher: workspaceDialog.launcher, selectorFactory, openSession, startNewTopic }
 }
 
 function selectedWorkspace(ctx: Context, blank: boolean) {
   const sessionId = SessionId('selected-workspace-session')
   const workspaceId = 'chosen-workspace' as WorkspaceId
+  const workspace: WorkspaceView = {
+    workspaceId,
+    path: '/chosen',
+    title: 'Chosen',
+    sessionIds: [sessionId],
+    createdAt: '',
+    updatedAt: '',
+  }
   const create = vi.fn(async () => SessionId('fresh-workspace-session'))
   ctx.reflect.provide('sessions', { list: { getSnapshot: () => ({ phase: 'ready', ids: [sessionId], byId: {
     [sessionId]: { id: sessionId, blank, running: false, cwd: '/chosen', retainedBy: { mainView: 1 } },
   } }) }, create })
-  ctx.provide('workspaces', { list: { getSnapshot: () => ({ phase: 'ready', items: [
-    { workspaceId, path: '/chosen', title: 'Chosen', sessionIds: [sessionId] },
-  ] }) } })
-  return { sessionId, workspaceId, create }
+  ctx.provide('workspaces', { list: { getSnapshot: () => ({ phase: 'ready', items: [workspace] }) } })
+  return { sessionId, workspaceId, workspace, create }
 }
 
 function bindConversation(profileId: AssistantProfileId, options?: CreateAssistantConversationOptions): Promise<AssistantConversation> {
@@ -65,25 +83,38 @@ function bindConversation(profileId: AssistantProfileId, options?: CreateAssista
 }
 
 describe('Mounted assistant action wiring', () => {
-  it('binds the selected assistant to the current blank workspace session before opening it', async () => {
+  it('binds the selected assistant in place from the composer selector and confirms workspace from the directory', async () => {
     const createConversation = vi.fn(bindConversation)
     const getConversationBySession = vi.fn(async () => undefined)
-    const { ctx, directory, openSession } = injection({ createConversation, getConversationBySession })
+    const { ctx, directory, launcher, selectorFactory, openSession } = injection({ createConversation, getConversationBySession })
     const selected = selectedWorkspace(ctx, true)
     try {
-      await directory.onStartChat(profile.id)
+      // Composer selector binds the active blank workspace session in place without opening workspace dialog.
+      const selector = selectorFactory!(selected.sessionId)
+      await selector.onStartChat(profile.id)
       expect(createConversation).toHaveBeenCalledExactlyOnceWith(profile.id, { rootSessionId: selected.sessionId })
       expect(selected.create).not.toHaveBeenCalled()
       expect(openSession).toHaveBeenCalledExactlyOnceWith(selected.sessionId)
+
+      // Directory launch confirms workspace and allocates a fresh session when live input state is unverified.
+      const dirLaunch = directory.onStartChat(profile.id)
+      expect(launcher.getSnapshot()?.profileId).toBe(profile.id)
+      launcher.choose(selected.workspace)
+      await dirLaunch
+      expect(selected.create).toHaveBeenCalledExactlyOnceWith({ workspaceId: selected.workspaceId })
+      expect(createConversation).toHaveBeenLastCalledWith(profile.id, { rootSessionId: SessionId('fresh-workspace-session') })
+      expect(openSession).toHaveBeenLastCalledWith(SessionId('fresh-workspace-session'))
     } finally { await ctx.fiber.dispose() }
   })
 
   it('starts a fresh bound session in the selected workspace without rebinding existing history', async () => {
     const createConversation = vi.fn(bindConversation)
-    const { ctx, directory, openSession } = injection({ createConversation, getConversationBySession: async () => undefined })
+    const { ctx, directory, launcher, openSession } = injection({ createConversation, getConversationBySession: async () => undefined })
     const selected = selectedWorkspace(ctx, false)
     try {
-      await directory.onStartChat(profile.id)
+      const pending = directory.onStartChat(profile.id)
+      launcher.choose(selected.workspace)
+      await pending
       expect(selected.create).toHaveBeenCalledExactlyOnceWith({ workspaceId: selected.workspaceId })
       expect(createConversation).toHaveBeenCalledExactlyOnceWith(profile.id, { rootSessionId: SessionId('fresh-workspace-session') })
       expect(openSession).toHaveBeenCalledExactlyOnceWith(SessionId('fresh-workspace-session'))
@@ -91,13 +122,15 @@ describe('Mounted assistant action wiring', () => {
   })
 
   it('does not open an ordinary session when assistant binding fails', async () => {
-    const { ctx, directory, openSession } = injection({
+    const { ctx, directory, launcher, openSession } = injection({
       createConversation: async () => { throw new Error('binding failed') },
       getConversationBySession: async () => undefined,
     })
-    selectedWorkspace(ctx, true)
+    const selected = selectedWorkspace(ctx, true)
     try {
-      await expect(directory.onStartChat(profile.id)).rejects.toThrow('binding failed')
+      const pending = directory.onStartChat(profile.id)
+      launcher.choose(selected.workspace)
+      await expect(pending).rejects.toThrow('binding failed')
       expect(openSession).not.toHaveBeenCalled()
     } finally { await ctx.fiber.dispose() }
   })
@@ -148,7 +181,7 @@ describe('Mounted assistant action wiring', () => {
   it('rejects unavailable mutation capabilities instead of reporting success', async () => {
     const { ctx, directory } = injection()
     try {
-      await expect(directory.onCreateProfile({ name: 'Draft' })).rejects.toThrow(zh.operationFailed)
+      await expect(directory.onCreateProfile({ name: 'Draft', responsibility: 'Draft duty' })).rejects.toThrow(zh.operationFailed)
       await expect(directory.onCreateTeam?.({ name: 'Draft', templateOrigin: 'blank', coordinatorProfileId: profile.id })).rejects.toThrow(zh.operationFailed)
       await expect(directory.onCreateTeam?.({ name: 'Draft', templateOrigin: 'document', coordinatorProfileId: profile.id })).rejects.toThrow(zh.operationFailed)
       await expect(directory.onArchiveProfile(profile.id)).rejects.toThrow(zh.operationFailed)

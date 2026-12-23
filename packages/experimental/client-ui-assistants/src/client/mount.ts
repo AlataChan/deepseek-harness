@@ -5,7 +5,7 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ModelCatalog, ModelSelectionProjection } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { RemoteResult, TypertRemoteContribution, TypertRemoteNamespaceMap } from '@deepseek-ai/dsh-typert-protocol'
+import { RemoteError, type RemoteResult, type TypertRemoteContribution, type TypertRemoteNamespaceMap } from '@deepseek-ai/dsh-typert-protocol'
 import type {
   AssistantConversation,
   AssistantConversationId,
@@ -107,7 +107,8 @@ type OptionalDiscussionOps = {
 export interface AssistantClientOps extends OptionalDiscussionOps {
   listProfiles?: ((includeArchived?: boolean) => Promise<readonly AssistantProfile[]>) | undefined
   createProfile?: ((options: CreateAssistantProfileOptions) => Promise<AssistantProfile>) | undefined
-  updateProfile?: ((id: AssistantProfileId, options: UpdateAssistantProfileOptions) => Promise<AssistantProfile>) | undefined
+  updateProfile?:
+    ((id: AssistantProfileId, options: UpdateAssistantProfileOptions, expectedRevision?: number) => Promise<AssistantProfile>) | undefined
   deleteProfile?: ((id: AssistantProfileId, revision: number) => Promise<void>) | undefined
   deleteTeam?: ((id: TeamDefinitionId, revision: number) => Promise<void>) | undefined
   clearConversationBinding?: ((sessionId: SessionId) => Promise<void>) | undefined
@@ -233,7 +234,7 @@ interface AssistantRemoteMethods extends DiscussionRemoteMethods {
 
 function unwrapRemote<T>(result: RemoteResult<T>): T {
   if (!result.ok) {
-    throw new Error(result.error.message)
+    throw new RemoteError(result.error.code, result.error.message, result.error.details)
   }
   return result.value
 }
@@ -325,8 +326,8 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
     updateProfile:
       ops?.updateProfile ??
       (remote
-        ? async (id: AssistantProfileId, data: UpdateAssistantProfileOptions) =>
-          unwrapRemote(await remote.updateProfile(id, data, undefined))
+        ? async (id: AssistantProfileId, data: UpdateAssistantProfileOptions, expectedRevision?: number) =>
+          unwrapRemote(await remote.updateProfile(id, data, expectedRevision))
         : undefined),
     deleteProfile: ops?.deleteProfile ?? (remote?.deleteProfile
       ? async (id, revision) => { unwrapRemote(await remote.deleteProfile(id, revision)) } : undefined),
@@ -579,9 +580,13 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
   const loadConversation = async (sessionId: SessionId): Promise<AssistantConversation | undefined> =>
     activeOps.getConversationBySession ? await activeOps.getConversationBySession(sessionId) : undefined
 
-  const updateProfile = async (id: AssistantProfileId, options: UpdateAssistantProfileOptions): Promise<AssistantProfile | undefined> => {
+  const updateProfile = async (
+    id: AssistantProfileId,
+    options: UpdateAssistantProfileOptions,
+    expectedRevision?: number,
+  ): Promise<AssistantProfile | undefined> => {
     if (!activeOps.updateProfile) throw new Error(t('operationFailed'))
-    const updated = await activeOps.updateProfile(id, options)
+    const updated = await activeOps.updateProfile(id, options, expectedRevision)
     invalidateCatalog()
     return updated
   }
@@ -655,7 +660,7 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
       const profile = conversation ? await loadProfile(conversation.profileId) : undefined
       return { team, profile }
     },
-    onStartChat: id => launcher.start(id),
+    onStartChat: id => launcher.start(id, { source: 'composer' }),
     onUseOrdinary: id => launcher.useOrdinary(id),
     onOpenTeam: (teamId) => {
       teamRequest.set({ teamId, seq: ++teamRequestSeq })
@@ -667,8 +672,8 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
     invalidateCatalog()
     launcher.dispose()
   }, 'assistants: pending workspace choice')
-  const startChat = (profileId: AssistantProfileId): Promise<void> => launcher.start(profileId)
-  const startNewTopic = (profileId: AssistantProfileId): Promise<void> => launcher.start(profileId, true)
+  const startChat = (profileId: AssistantProfileId): Promise<void> => launcher.start(profileId, { source: 'directory' })
+  const startNewTopic = (profileId: AssistantProfileId): Promise<void> => launcher.start(profileId, { source: 'new-topic' })
 
   ctx.slots.inject('shell.overlay', () => ctx.slots.register({
     name: 'shell.overlay', id: 'assistants.workspace-choice', locale: NS,
@@ -775,6 +780,7 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
         },
         inject: (): AssistantDirectoryInjected => ({
           loadProfiles,
+          loadProfile,
           loadTeams,
           getCachedProfiles,
           getCachedTeams,
@@ -815,13 +821,15 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
           discussionOps,
           onCreateProfile: async (data) => {
             if (!activeOps.createProfile) throw new Error(t('operationFailed'))
-            await activeOps.createProfile({
+            const created = await activeOps.createProfile({
               name: data.name,
-              responsibility: data.responsibility ?? '',
-              instructions: data.instructions,
-              ...(data.avatar === undefined ? {} : { avatar: data.avatar }),
+              responsibility: data.responsibility,
+              ...(data.instructions !== undefined ? { instructions: data.instructions } : {}),
+              ...(data.avatar !== undefined ? { avatar: data.avatar } : {}),
+              ...(data.defaultModel !== undefined ? { defaultModel: data.defaultModel } : {}),
             })
             invalidateCatalog()
+            return created
           },
           onStartChat: startChat,
           onArchiveProfile: async (profileId) => {
@@ -944,7 +952,10 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
           const subscribePredictionEnabled = form
             ? (listener: () => void) => form.subscribe(listener)
             : undefined
-          const selection = clientSessions?.binding?.(sessionId)?.session.projections.faceOf('modelSelection')
+          const bindingLookup = (clientSessions as { binding?: ISessions['binding'] } | undefined)?.binding
+          const selection = typeof bindingLookup === 'function'
+            ? bindingLookup.call(clientSessions, sessionId)?.session.projections.faceOf('modelSelection')
+            : undefined
           const getPredictionRouteIdentity = () => {
             const next = (selection?.getSnapshot() as ModelSelectionProjection | undefined)?.next
             return JSON.stringify([next?.provider, next?.model, next?.reasoningEffort])

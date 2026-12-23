@@ -13,7 +13,7 @@ import { Context, Service, type Volatile } from '@deepseek-ai/cordis'
 import { completedPredictionContext, streamingPredictionContext } from './prediction-context.ts'
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
-import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import z from '@deepseek-ai/schemastery'
 import { SessionId, type Session, type SessionStore } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
@@ -138,7 +138,11 @@ import {
 } from './schema.ts'
 import {
   CatalogAlreadyOwnedError,
+  REVISION_CONFLICT_CODE,
   RevisionConflictError,
+  getRevisionConflictDetails,
+  isRevisionConflictError,
+  type RevisionConflictDetails,
   ProvisioningConflictError,
   AmbiguousAllocationError,
   RoundBoundsExceededError,
@@ -236,7 +240,17 @@ export {
   teamSeatSchema,
   capabilityPolicySchema,
 }
-export { CatalogAlreadyOwnedError, RevisionConflictError, ProvisioningConflictError, AmbiguousAllocationError, RoundBoundsExceededError }
+export {
+  CatalogAlreadyOwnedError,
+  REVISION_CONFLICT_CODE,
+  RevisionConflictError,
+  getRevisionConflictDetails,
+  isRevisionConflictError,
+  type RevisionConflictDetails,
+  ProvisioningConflictError,
+  AmbiguousAllocationError,
+  RoundBoundsExceededError,
+}
 export {
   GroupRoundScheduler,
   DurableRoundJournal,
@@ -441,6 +455,7 @@ export class AssistantService extends TypertRemoteService {
   private readonly persistedLeadRoutes = new Map<string, AssistantModelSelection>()
 
   private readonly lifecycleChanges = new Set<string>()
+  private readonly pendingSessionReservations = new Set<string>()
   /** Sessions whose current model/selection append comes from inherited-route sync, not an explicit pick. */
   private readonly publishingInheritedSelection = new Set<string>()
 
@@ -1648,6 +1663,22 @@ export class AssistantService extends TypertRemoteService {
     }
   }
 
+  private async rethrowRemoteConflicts<T>(op: () => Promise<T>): Promise<T> {
+    try {
+      return await op()
+    } catch (error) {
+      if (this.ctx.invocation !== undefined && error instanceof RevisionConflictError) {
+        throw new RemoteError(REVISION_CONFLICT_CODE, error.message, {
+          entityKind: error.entityKind,
+          entityId: error.entityId,
+          expectedRevision: error.expectedRevision,
+          actualRevision: error.actualRevision,
+        })
+      }
+      throw error
+    }
+  }
+
   /**
    * Create a new persistent assistant profile.
    * @param options - creation options.
@@ -1655,13 +1686,44 @@ export class AssistantService extends TypertRemoteService {
    */
   async createProfile(options: CreateAssistantProfileOptions): Promise<AssistantProfile> {
     await this.ensureCatalogReady()
-    // A profile created without an explicit model captures the application default, so its route stays
-    // stable when the application default later changes.
-    const defaultModel = options.defaultModel ?? this.appDefaultModelSelection()
-    const resolved: CreateAssistantProfileOptions = defaultModel === undefined ? options : { ...options, defaultModel }
-    if (defaultModel !== undefined) {
-      await this.validateRoute(defaultModel)
+    const name = options.name.trim()
+    const responsibility = options.responsibility.trim()
+    if (!name) {
+      throw new Error('Assistant profile name cannot be empty')
     }
+    if (!responsibility) {
+      throw new Error('Assistant profile responsibility cannot be empty')
+    }
+    const normalizedInstructions = options.instructions?.trim()
+
+    // Explicit model choices are validated strictly; omitted choices capture the app's current
+    // selection at creation when that route resolves, or stay unset without failing offline setup.
+    let defaultModel: AssistantModelSelection | undefined
+    if (options.defaultModel !== undefined) {
+      await this.validateRoute(options.defaultModel)
+      defaultModel = options.defaultModel
+    } else {
+      const candidate = this.appDefaultModelSelection()
+      if (candidate !== undefined) {
+        try {
+          await this.validateRoute(candidate)
+          defaultModel = candidate
+        } catch (_routeUnavailable) {
+          // Leave defaultModel unset when the app default route cannot resolve yet.
+          defaultModel = undefined
+        }
+      }
+    }
+
+    const { instructions: _rawInstructions, defaultModel: _rawDefaultModel, ...restOptions } = options
+    const resolved: CreateAssistantProfileOptions = {
+      ...restOptions,
+      name,
+      responsibility,
+      ...(normalizedInstructions ? { instructions: normalizedInstructions } : {}),
+      ...(defaultModel !== undefined ? { defaultModel } : {}),
+    }
+
     let profile: AssistantProfile
     if (this.catalog) {
       profile = await this.catalog.createProfile(resolved)
@@ -1673,13 +1735,13 @@ export class AssistantService extends TypertRemoteService {
       const now = Date.now()
       profile = {
         id,
-        name: options.name,
-        avatar: options.avatar,
-        responsibility: options.responsibility,
-        instructions: options.instructions,
+        name,
+        ...(options.avatar !== undefined ? { avatar: options.avatar } : {}),
+        responsibility,
+        ...(normalizedInstructions ? { instructions: normalizedInstructions } : {}),
         ...(options.capabilities !== undefined ? { capabilities: options.capabilities } : {}),
         revision: 1,
-        defaultModel,
+        ...(defaultModel !== undefined ? { defaultModel } : {}),
         createdAt: now,
         updatedAt: now,
       }
@@ -1705,6 +1767,12 @@ export class AssistantService extends TypertRemoteService {
     if (!existing) {
       throw new Error(`Assistant profile ${id} not found`)
     }
+    if (options.name !== undefined && !options.name.trim()) {
+      throw new Error('Assistant profile name cannot be empty')
+    }
+    if (options.responsibility !== undefined && !options.responsibility.trim()) {
+      throw new Error('Assistant profile responsibility cannot be empty')
+    }
     if (options.defaultModel !== undefined) {
       await this.validateRoute(options.defaultModel)
     }
@@ -1713,14 +1781,24 @@ export class AssistantService extends TypertRemoteService {
     if (this.catalog) {
       updated = await this.catalog.updateProfile(id, options, expectedRevision)
     } else {
+      if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
+        throw new RevisionConflictError('profile', id, expectedRevision, existing.revision)
+      }
+      const nextName = options.name !== undefined ? options.name.trim() : existing.name
+      const nextResponsibility = options.responsibility !== undefined
+        ? options.responsibility.trim()
+        : existing.responsibility
+      const hasInstructionsUpdate = options.instructions !== undefined
+      const normalizedInstructions = hasInstructionsUpdate ? options.instructions.trim() : existing.instructions
+      const { instructions: _previousInstructions, ...base } = existing
       updated = {
-        ...existing,
-        name: options.name ?? existing.name,
-        avatar: options.avatar !== undefined ? options.avatar : existing.avatar,
-        responsibility: options.responsibility ?? existing.responsibility,
-        instructions: options.instructions !== undefined ? options.instructions : existing.instructions,
-        capabilities: options.capabilities !== undefined ? options.capabilities : existing.capabilities,
-        defaultModel: options.defaultModel !== undefined ? options.defaultModel : existing.defaultModel,
+        ...base,
+        name: nextName,
+        ...(options.avatar !== undefined ? { avatar: options.avatar } : {}),
+        responsibility: nextResponsibility,
+        ...(normalizedInstructions ? { instructions: normalizedInstructions } : {}),
+        ...(options.capabilities !== undefined ? { capabilities: options.capabilities } : {}),
+        ...(options.defaultModel !== undefined ? { defaultModel: options.defaultModel } : {}),
         revision: existing.revision + 1,
         updatedAt: Date.now(),
       }
@@ -1849,28 +1927,30 @@ export class AssistantService extends TypertRemoteService {
    */
   @Remote('deleteProfile')
   async deleteProfile(id: AssistantProfileId, expectedRevision: number): Promise<void> {
-    await this.ensureCatalogReady()
-    if (!this.catalog) throw new Error('Permanent deletion requires the durable assistant catalog')
-    if (this.lifecycleChanges.has(id)) throw new Error('Assistant configuration is changing')
-    this.lifecycleChanges.add(id)
-    try {
-      for (const conv of this.conversations.values()) {
-        if (conv.profileId === id) this.assertSessionIdle(conv.rootSessionId)
-      }
-      const deleted = await this.catalog.deleteProfile(id, expectedRevision)
-      this.profiles.set(id, deleted)
-      for (const conv of this.conversations.values()) {
-        if (conv.profileId === id) this.reviewPredictions.cancelSession(conv.rootSessionId)
-      }
-      for (const seat of this.seats.values()) {
-        if (seat.profileId === id) {
-          for (const sessionId of seat.runtimeInstances) this.reviewPredictions.cancelSession(sessionId)
+    await this.rethrowRemoteConflicts(async () => {
+      await this.ensureCatalogReady()
+      if (!this.catalog) throw new Error('Permanent deletion requires the durable assistant catalog')
+      if (this.lifecycleChanges.has(id)) throw new Error('Assistant configuration is changing')
+      this.lifecycleChanges.add(id)
+      try {
+        for (const conv of this.conversations.values()) {
+          if (conv.profileId === id) this.assertSessionIdle(conv.rootSessionId)
         }
-      }
-      for (const [key, entry] of this.memories) {
-        if (entry.scope.kind === 'profile' && entry.scope.profileId === id) this.memories.delete(key)
-      }
-    } finally { this.lifecycleChanges.delete(id) }
+        const deleted = await this.catalog.deleteProfile(id, expectedRevision)
+        this.profiles.set(id, deleted)
+        for (const conv of this.conversations.values()) {
+          if (conv.profileId === id) this.reviewPredictions.cancelSession(conv.rootSessionId)
+        }
+        for (const seat of this.seats.values()) {
+          if (seat.profileId === id) {
+            for (const sessionId of seat.runtimeInstances) this.reviewPredictions.cancelSession(sessionId)
+          }
+        }
+        for (const [key, entry] of this.memories) {
+          if (entry.scope.kind === 'profile' && entry.scope.profileId === id) this.memories.delete(key)
+        }
+      } finally { this.lifecycleChanges.delete(id) }
+    })
   }
 
   /**
@@ -1880,30 +1960,32 @@ export class AssistantService extends TypertRemoteService {
    */
   @Remote('deleteTeam')
   async deleteTeam(id: TeamDefinitionId, expectedRevision: number): Promise<void> {
-    await this.ensureCatalogReady()
-    if (!this.catalog) throw new Error('Permanent deletion requires the durable assistant catalog')
-    if (this.lifecycleChanges.has(id)) throw new Error('Team configuration is changing')
-    this.lifecycleChanges.add(id)
-    try {
-      const team = this.getTeamSync(id)
-      if (team?.leadSessionId) this.assertSessionIdle(team.leadSessionId)
-      for (const seat of this.listSeatsSync(id)) {
-        for (const session of seat.runtimeInstances) this.assertSessionIdle(session)
-        if (seat.activeInstanceId) this.assertSessionIdle(seat.activeInstanceId)
-      }
-      for (const discussion of this.roundScheduler.listDiscussions(id)) {
-        if (this.roundScheduler.journal.getActiveRound(discussion.id)) throw new Error('Stop the active team round before deleting')
-      }
-      const deleted = await this.catalog.deleteTeam(id, expectedRevision)
-      this.teams.set(id, deleted)
-      if (team?.leadSessionId) this.reviewPredictions.cancelSession(team.leadSessionId)
-      for (const seat of this.listSeatsSync(id)) {
-        for (const sessionId of seat.runtimeInstances) this.reviewPredictions.cancelSession(sessionId)
-      }
-      for (const [key, entry] of this.memories) {
-        if (entry.scope.kind === 'team' && entry.scope.teamId === id) this.memories.delete(key)
-      }
-    } finally { this.lifecycleChanges.delete(id) }
+    await this.rethrowRemoteConflicts(async () => {
+      await this.ensureCatalogReady()
+      if (!this.catalog) throw new Error('Permanent deletion requires the durable assistant catalog')
+      if (this.lifecycleChanges.has(id)) throw new Error('Team configuration is changing')
+      this.lifecycleChanges.add(id)
+      try {
+        const team = this.getTeamSync(id)
+        if (team?.leadSessionId) this.assertSessionIdle(team.leadSessionId)
+        for (const seat of this.listSeatsSync(id)) {
+          for (const session of seat.runtimeInstances) this.assertSessionIdle(session)
+          if (seat.activeInstanceId) this.assertSessionIdle(seat.activeInstanceId)
+        }
+        for (const discussion of this.roundScheduler.listDiscussions(id)) {
+          if (this.roundScheduler.journal.getActiveRound(discussion.id)) throw new Error('Stop the active team round before deleting')
+        }
+        const deleted = await this.catalog.deleteTeam(id, expectedRevision)
+        this.teams.set(id, deleted)
+        if (team?.leadSessionId) this.reviewPredictions.cancelSession(team.leadSessionId)
+        for (const seat of this.listSeatsSync(id)) {
+          for (const sessionId of seat.runtimeInstances) this.reviewPredictions.cancelSession(sessionId)
+        }
+        for (const [key, entry] of this.memories) {
+          if (entry.scope.kind === 'team' && entry.scope.teamId === id) this.memories.delete(key)
+        }
+      } finally { this.lifecycleChanges.delete(id) }
+    })
   }
 
   /**
@@ -1993,56 +2075,81 @@ export class AssistantService extends TypertRemoteService {
       }
     }
 
-    if (opts.modelOverride !== undefined) {
-      await this.validateRoute(opts.modelOverride)
+    const sessionKey = String(rootSessionId)
+    if (this.pendingSessionReservations.has(sessionKey)) {
+      throw new Error(`Session ${rootSessionId} is already being bound`)
     }
-
-    this.assertSessionUsable(rootSessionId)
-    if (this.lifecycleChanges.has(profileId) || this.getProfileSync(profileId)?.deletedAt !== undefined) {
-      throw new Error('Assistant configuration is unavailable')
-    }
-    const boundExisting = this.conversationBySession.get(String(rootSessionId))
+    const boundExisting = this.conversationBySession.get(sessionKey)
     if (boundExisting) {
       throw new Error(`Session ${rootSessionId} is already bound to conversation ${boundExisting}`)
     }
-
-    const liveSession = this.sessions?.get(rootSessionId)
-    const checkpoint = liveSession ? Math.max(-1, liveSession.seq - 1) : -1
-
-    const id = AssistantConversationId(opts.id ?? `asst-conv-${randomUUID().slice(0, 8)}`)
-    const now = Date.now()
-    let conversation: AssistantConversation = {
-      id,
-      profileId,
-      rootSessionId,
-      ...(opts.title !== undefined ? { title: opts.title } : {}),
-      ...(opts.modelOverride !== undefined ? { modelOverride: opts.modelOverride } : {}),
-      ...(opts.capabilities !== undefined ? { capabilities: opts.capabilities } : {}),
-      modelCheckpoint: checkpoint,
-      createdAt: now,
-      updatedAt: now,
+    const catalogBound = this.catalog?.listConversations(undefined, true).find(c => String(c.rootSessionId) === sessionKey)
+    if (catalogBound) {
+      throw new Error(`Session ${rootSessionId} is already bound to conversation ${catalogBound.id}`)
     }
-
-    if (this.catalog) {
-      conversation = await this.catalog.createConversation(conversation)
+    const boundSeat = this.getSeatBySessionSync(rootSessionId)
+    if (boundSeat && boundSeat.profileId !== profileId) {
+      throw new Error(`Session ${rootSessionId} is already bound to team seat ${boundSeat.id}`)
     }
-
-    this.conversations.set(id, conversation)
-    this.conversationBySession.set(String(rootSessionId), id)
-
-    if (this.agents) {
-      const liveAgent = this.agents.get(rootSessionId)
-      if (liveAgent) {
-        this.roleInstaller.maybeInstall(liveAgent)
-        this.memoryInstaller.maybeInstall(liveAgent)
+    const boundTeamId = this.getTeamIdBySessionSync(rootSessionId)
+    if (boundTeamId) {
+      const boundTeam = this.getTeamSync(boundTeamId)
+      if (!boundTeam || boundTeam.coordinatorProfileId !== profileId) {
+        throw new Error(`Session ${rootSessionId} is already bound to team ${boundTeamId}`)
       }
     }
-    if (opts.modelOverride === undefined && this.sessionPersistence) {
-      conversation = await this.seedConversationFromPersistence(id)
-    }
-    this.syncAgentSelection(rootSessionId)
 
-    return conversation
+    this.pendingSessionReservations.add(sessionKey)
+    try {
+      if (opts.modelOverride !== undefined) {
+        await this.validateRoute(opts.modelOverride)
+      }
+
+      this.assertSessionUsable(rootSessionId)
+      if (this.lifecycleChanges.has(profileId) || this.getProfileSync(profileId)?.deletedAt !== undefined) {
+        throw new Error('Assistant configuration is unavailable')
+      }
+
+      const liveSession = this.sessions?.get(rootSessionId)
+      const checkpoint = liveSession ? Math.max(-1, liveSession.seq - 1) : -1
+
+      const id = AssistantConversationId(opts.id ?? `asst-conv-${randomUUID().slice(0, 8)}`)
+      const now = Date.now()
+      let conversation: AssistantConversation = {
+        id,
+        profileId,
+        rootSessionId,
+        ...(opts.title !== undefined ? { title: opts.title } : {}),
+        ...(opts.modelOverride !== undefined ? { modelOverride: opts.modelOverride } : {}),
+        ...(opts.capabilities !== undefined ? { capabilities: opts.capabilities } : {}),
+        modelCheckpoint: checkpoint,
+        createdAt: now,
+        updatedAt: now,
+      }
+
+      if (this.catalog) {
+        conversation = await this.catalog.createConversation(conversation)
+      }
+
+      this.conversations.set(id, conversation)
+      this.conversationBySession.set(sessionKey, id)
+
+      if (this.agents) {
+        const liveAgent = this.agents.get(rootSessionId)
+        if (liveAgent) {
+          this.roleInstaller.maybeInstall(liveAgent)
+          this.memoryInstaller.maybeInstall(liveAgent)
+        }
+      }
+      if (opts.modelOverride === undefined && this.sessionPersistence) {
+        conversation = await this.seedConversationFromPersistence(id)
+      }
+      this.syncAgentSelection(rootSessionId)
+
+      return conversation
+    } finally {
+      this.pendingSessionReservations.delete(sessionKey)
+    }
   }
 
   /**
@@ -3459,7 +3566,7 @@ export class AssistantService extends TypertRemoteService {
     options: UpdateAssistantProfileOptions,
     expectedRevision?: number,
   ): Promise<AssistantProfile> {
-    return await this.updateProfile(id, options, expectedRevision)
+    return await this.rethrowRemoteConflicts(() => this.updateProfile(id, options, expectedRevision))
   }
 
   /**
@@ -3544,6 +3651,17 @@ export class AssistantService extends TypertRemoteService {
     profileId: AssistantProfileId,
     options?: CreateAssistantConversationOptions,
   ): Promise<AssistantConversation> {
+    await this.ensureCatalogReady()
+    if (options?.rootSessionId !== undefined) {
+      const boundSeat = this.getSeatBySessionSync(options.rootSessionId)
+      if (boundSeat) {
+        throw new Error(`Session ${options.rootSessionId} is already bound to team seat ${boundSeat.id}`)
+      }
+      const boundTeamId = this.getTeamIdBySessionSync(options.rootSessionId)
+      if (boundTeamId) {
+        throw new Error(`Session ${options.rootSessionId} is already bound to team ${boundTeamId}`)
+      }
+    }
     return await this.createConversation(profileId, options)
   }
 
@@ -3555,6 +3673,17 @@ export class AssistantService extends TypertRemoteService {
    */
   @Remote('startNewTopic')
   async remoteStartNewTopic(profileId: AssistantProfileId, options?: CreateAssistantConversationOptions): Promise<AssistantConversation> {
+    await this.ensureCatalogReady()
+    if (options?.rootSessionId !== undefined) {
+      const boundSeat = this.getSeatBySessionSync(options.rootSessionId)
+      if (boundSeat) {
+        throw new Error(`Session ${options.rootSessionId} is already bound to team seat ${boundSeat.id}`)
+      }
+      const boundTeamId = this.getTeamIdBySessionSync(options.rootSessionId)
+      if (boundTeamId) {
+        throw new Error(`Session ${options.rootSessionId} is already bound to team ${boundTeamId}`)
+      }
+    }
     return await this.startNewTopic(profileId, options)
   }
 
@@ -3630,7 +3759,7 @@ export class AssistantService extends TypertRemoteService {
    */
   @Remote('updateTeam')
   async remoteUpdateTeam(id: TeamDefinitionId, expectedRevision: number, options: UpdateTeamDefinitionOptions): Promise<TeamDefinition> {
-    return await this.updateTeam(id, expectedRevision, options)
+    return await this.rethrowRemoteConflicts(() => this.updateTeam(id, expectedRevision, options))
   }
 
   /**
@@ -5192,34 +5321,36 @@ export class AssistantService extends TypertRemoteService {
    */
   @Remote('updateMemory')
   async updateMemory(id: MemoryEntryId, expectedRevision: number, text: string): Promise<MemoryEntry> {
-    await this.ensureCatalogReady()
-    const trimmed = text.trim()
-    if (!trimmed) {
-      throw new Error('Memory text cannot be empty')
-    }
-    if (trimmed.length > MEMORY_TEXT_MAX_LENGTH) {
-      throw new Error(`Memory text exceeds maximum length of ${MEMORY_TEXT_MAX_LENGTH} characters`)
-    }
-    let updated: MemoryEntry
-    if (this.catalog) {
-      updated = await this.catalog.updateMemory(id, expectedRevision, trimmed)
-    } else {
-      const existing = this.memories.get(id)
-      if (!existing) {
-        throw new Error(`Memory entry '${id}' not found`)
+    return await this.rethrowRemoteConflicts(async () => {
+      await this.ensureCatalogReady()
+      const trimmed = text.trim()
+      if (!trimmed) {
+        throw new Error('Memory text cannot be empty')
       }
-      if (existing.revision !== expectedRevision) {
-        throw new RevisionConflictError('memory', id, expectedRevision, existing.revision)
+      if (trimmed.length > MEMORY_TEXT_MAX_LENGTH) {
+        throw new Error(`Memory text exceeds maximum length of ${MEMORY_TEXT_MAX_LENGTH} characters`)
       }
-      updated = {
-        ...existing,
-        text: trimmed,
-        revision: existing.revision + 1,
-        updatedAt: Date.now(),
+      let updated: MemoryEntry
+      if (this.catalog) {
+        updated = await this.catalog.updateMemory(id, expectedRevision, trimmed)
+      } else {
+        const existing = this.memories.get(id)
+        if (!existing) {
+          throw new Error(`Memory entry '${id}' not found`)
+        }
+        if (existing.revision !== expectedRevision) {
+          throw new RevisionConflictError('memory', id, expectedRevision, existing.revision)
+        }
+        updated = {
+          ...existing,
+          text: trimmed,
+          revision: existing.revision + 1,
+          updatedAt: Date.now(),
+        }
       }
-    }
-    this.memories.set(id, updated)
-    return updated
+      this.memories.set(id, updated)
+      return updated
+    })
   }
 
   /**
@@ -5230,30 +5361,32 @@ export class AssistantService extends TypertRemoteService {
    */
   @Remote('removeMemory')
   async removeMemory(id: MemoryEntryId, expectedRevision?: number): Promise<MemoryEntry> {
-    await this.ensureCatalogReady()
-    let removed: MemoryEntry
-    if (this.catalog) {
-      removed = await this.catalog.removeMemory(id, expectedRevision)
-    } else {
-      const existing = this.memories.get(id)
-      if (!existing) {
-        throw new Error(`Memory entry '${id}' not found`)
+    return await this.rethrowRemoteConflicts(async () => {
+      await this.ensureCatalogReady()
+      let removed: MemoryEntry
+      if (this.catalog) {
+        removed = await this.catalog.removeMemory(id, expectedRevision)
+      } else {
+        const existing = this.memories.get(id)
+        if (!existing) {
+          throw new Error(`Memory entry '${id}' not found`)
+        }
+        if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
+          throw new RevisionConflictError('memory', id, expectedRevision, existing.revision)
+        }
+        if (existing.removedAt !== undefined) {
+          return existing
+        }
+        removed = {
+          ...existing,
+          removedAt: Date.now(),
+          revision: existing.revision + 1,
+          updatedAt: Date.now(),
+        }
       }
-      if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
-        throw new RevisionConflictError('memory', id, expectedRevision, existing.revision)
-      }
-      if (existing.removedAt !== undefined) {
-        return existing
-      }
-      removed = {
-        ...existing,
-        removedAt: Date.now(),
-        revision: existing.revision + 1,
-        updatedAt: Date.now(),
-      }
-    }
-    this.memories.set(id, removed)
-    return removed
+      this.memories.set(id, removed)
+      return removed
+    })
   }
 
   /**
@@ -5264,30 +5397,32 @@ export class AssistantService extends TypertRemoteService {
    */
   @Remote('archiveMemory')
   async archiveMemory(id: MemoryEntryId, expectedRevision?: number): Promise<MemoryEntry> {
-    await this.ensureCatalogReady()
-    let archived: MemoryEntry
-    if (this.catalog) {
-      archived = await this.catalog.archiveMemory(id, expectedRevision)
-    } else {
-      const existing = this.memories.get(id)
-      if (!existing) {
-        throw new Error(`Memory entry '${id}' not found`)
+    return await this.rethrowRemoteConflicts(async () => {
+      await this.ensureCatalogReady()
+      let archived: MemoryEntry
+      if (this.catalog) {
+        archived = await this.catalog.archiveMemory(id, expectedRevision)
+      } else {
+        const existing = this.memories.get(id)
+        if (!existing) {
+          throw new Error(`Memory entry '${id}' not found`)
+        }
+        if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
+          throw new RevisionConflictError('memory', id, expectedRevision, existing.revision)
+        }
+        if (existing.archivedAt !== undefined) {
+          return existing
+        }
+        archived = {
+          ...existing,
+          archivedAt: Date.now(),
+          revision: existing.revision + 1,
+          updatedAt: Date.now(),
+        }
       }
-      if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
-        throw new RevisionConflictError('memory', id, expectedRevision, existing.revision)
-      }
-      if (existing.archivedAt !== undefined) {
-        return existing
-      }
-      archived = {
-        ...existing,
-        archivedAt: Date.now(),
-        revision: existing.revision + 1,
-        updatedAt: Date.now(),
-      }
-    }
-    this.memories.set(id, archived)
-    return archived
+      this.memories.set(id, archived)
+      return archived
+    })
   }
 
   /**
@@ -5298,30 +5433,32 @@ export class AssistantService extends TypertRemoteService {
    */
   @Remote('unarchiveMemory')
   async unarchiveMemory(id: MemoryEntryId, expectedRevision?: number): Promise<MemoryEntry> {
-    await this.ensureCatalogReady()
-    let unarchived: MemoryEntry
-    if (this.catalog) {
-      unarchived = await this.catalog.unarchiveMemory(id, expectedRevision)
-    } else {
-      const existing = this.memories.get(id)
-      if (!existing) {
-        throw new Error(`Memory entry '${id}' not found`)
+    return await this.rethrowRemoteConflicts(async () => {
+      await this.ensureCatalogReady()
+      let unarchived: MemoryEntry
+      if (this.catalog) {
+        unarchived = await this.catalog.unarchiveMemory(id, expectedRevision)
+      } else {
+        const existing = this.memories.get(id)
+        if (!existing) {
+          throw new Error(`Memory entry '${id}' not found`)
+        }
+        if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
+          throw new RevisionConflictError('memory', id, expectedRevision, existing.revision)
+        }
+        if (existing.archivedAt === undefined) {
+          return existing
+        }
+        const { archivedAt: _archivedAt, ...rest } = existing
+        unarchived = {
+          ...rest,
+          revision: existing.revision + 1,
+          updatedAt: Date.now(),
+        }
       }
-      if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
-        throw new RevisionConflictError('memory', id, expectedRevision, existing.revision)
-      }
-      if (existing.archivedAt === undefined) {
-        return existing
-      }
-      const { archivedAt: _archivedAt, ...rest } = existing
-      unarchived = {
-        ...rest,
-        revision: existing.revision + 1,
-        updatedAt: Date.now(),
-      }
-    }
-    this.memories.set(id, unarchived)
-    return unarchived
+      this.memories.set(id, unarchived)
+      return unarchived
+    })
   }
 
   /**
@@ -5333,34 +5470,36 @@ export class AssistantService extends TypertRemoteService {
    */
   @Remote('grantMemory')
   async grantMemory(id: MemoryEntryId, teamId: TeamDefinitionId, expectedRevision?: number): Promise<MemoryEntry> {
-    await this.ensureCatalogReady()
-    let updated: MemoryEntry
-    if (this.catalog) {
-      updated = await this.catalog.grantMemory(id, teamId, expectedRevision)
-    } else {
-      const existing = this.memories.get(id)
-      if (!existing) {
-        throw new Error(`Memory entry '${id}' not found`)
+    return await this.rethrowRemoteConflicts(async () => {
+      await this.ensureCatalogReady()
+      let updated: MemoryEntry
+      if (this.catalog) {
+        updated = await this.catalog.grantMemory(id, teamId, expectedRevision)
+      } else {
+        const existing = this.memories.get(id)
+        if (!existing) {
+          throw new Error(`Memory entry '${id}' not found`)
+        }
+        if (existing.scope.kind !== 'profile') {
+          throw new Error(`Only profile memories can be granted to teams; entry '${id}' is a team memory`)
+        }
+        if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
+          throw new RevisionConflictError('memory', id, expectedRevision, existing.revision)
+        }
+        const currentGrants = existing.grants ?? []
+        if (currentGrants.includes(teamId)) {
+          return existing
+        }
+        updated = {
+          ...existing,
+          grants: [...currentGrants, teamId],
+          revision: existing.revision + 1,
+          updatedAt: Date.now(),
+        }
       }
-      if (existing.scope.kind !== 'profile') {
-        throw new Error(`Only profile memories can be granted to teams; entry '${id}' is a team memory`)
-      }
-      if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
-        throw new RevisionConflictError('memory', id, expectedRevision, existing.revision)
-      }
-      const currentGrants = existing.grants ?? []
-      if (currentGrants.includes(teamId)) {
-        return existing
-      }
-      updated = {
-        ...existing,
-        grants: [...currentGrants, teamId],
-        revision: existing.revision + 1,
-        updatedAt: Date.now(),
-      }
-    }
-    this.memories.set(id, updated)
-    return updated
+      this.memories.set(id, updated)
+      return updated
+    })
   }
 
   /**
@@ -5372,32 +5511,34 @@ export class AssistantService extends TypertRemoteService {
    */
   @Remote('revokeMemoryGrant')
   async revokeMemoryGrant(id: MemoryEntryId, teamId: TeamDefinitionId, expectedRevision?: number): Promise<MemoryEntry> {
-    await this.ensureCatalogReady()
-    let updated: MemoryEntry
-    if (this.catalog) {
-      updated = await this.catalog.revokeMemoryGrant(id, teamId, expectedRevision)
-    } else {
-      const existing = this.memories.get(id)
-      if (!existing) {
-        throw new Error(`Memory entry '${id}' not found`)
+    return await this.rethrowRemoteConflicts(async () => {
+      await this.ensureCatalogReady()
+      let updated: MemoryEntry
+      if (this.catalog) {
+        updated = await this.catalog.revokeMemoryGrant(id, teamId, expectedRevision)
+      } else {
+        const existing = this.memories.get(id)
+        if (!existing) {
+          throw new Error(`Memory entry '${id}' not found`)
+        }
+        if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
+          throw new RevisionConflictError('memory', id, expectedRevision, existing.revision)
+        }
+        const currentGrants = existing.grants ?? []
+        if (!currentGrants.includes(teamId)) {
+          return existing
+        }
+        const updatedGrants = currentGrants.filter(t => t !== teamId)
+        updated = {
+          ...existing,
+          ...(updatedGrants.length > 0 ? { grants: updatedGrants } : { grants: undefined }),
+          revision: existing.revision + 1,
+          updatedAt: Date.now(),
+        }
       }
-      if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
-        throw new RevisionConflictError('memory', id, expectedRevision, existing.revision)
-      }
-      const currentGrants = existing.grants ?? []
-      if (!currentGrants.includes(teamId)) {
-        return existing
-      }
-      const updatedGrants = currentGrants.filter(t => t !== teamId)
-      updated = {
-        ...existing,
-        ...(updatedGrants.length > 0 ? { grants: updatedGrants } : { grants: undefined }),
-        revision: existing.revision + 1,
-        updatedAt: Date.now(),
-      }
-    }
-    this.memories.set(id, updated)
-    return updated
+      this.memories.set(id, updated)
+      return updated
+    })
   }
 
   /**

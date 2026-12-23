@@ -193,12 +193,13 @@ export class AssistantCatalog {
     }
 
     const now = Date.now()
+    const normalizedInstructions = options.instructions?.trim()
     const profile: AssistantProfile = {
       id,
       name,
       ...options.avatar !== undefined ? { avatar: options.avatar } : {},
       responsibility,
-      ...options.instructions !== undefined ? { instructions: options.instructions } : {},
+      ...normalizedInstructions ? { instructions: normalizedInstructions } : {},
       ...options.capabilities !== undefined ? { capabilities: options.capabilities } : {},
       revision: 1,
       ...options.defaultModel !== undefined ? { defaultModel: options.defaultModel } : {},
@@ -229,13 +230,27 @@ export class AssistantCatalog {
         throw new RevisionConflictError('profile', id, expectedRevision, existing.revision)
       }
 
+      const nextName = options.name !== undefined ? options.name.trim() : existing.name
+      if (!nextName) {
+        throw new Error('Assistant profile name cannot be empty')
+      }
+      const nextResponsibility = options.responsibility !== undefined
+        ? options.responsibility.trim()
+        : existing.responsibility
+      if (!nextResponsibility) {
+        throw new Error('Assistant profile responsibility cannot be empty')
+      }
+      const hasInstructionsUpdate = options.instructions !== undefined
+      const normalizedInstructions = hasInstructionsUpdate ? options.instructions.trim() : existing.instructions
+      const { instructions: _previousInstructions, ...base } = existing
+
       const now = Date.now()
       const updated: AssistantProfile = {
-        ...existing,
-        ...options.name !== undefined ? { name: options.name.trim() } : {},
+        ...base,
+        name: nextName,
         ...options.avatar !== undefined ? { avatar: options.avatar } : {},
-        ...options.responsibility !== undefined ? { responsibility: options.responsibility.trim() } : {},
-        ...options.instructions !== undefined ? { instructions: options.instructions } : {},
+        responsibility: nextResponsibility,
+        ...normalizedInstructions ? { instructions: normalizedInstructions } : {},
         ...options.capabilities !== undefined ? { capabilities: options.capabilities } : {},
         ...options.defaultModel !== undefined ? { defaultModel: options.defaultModel } : {},
         revision: existing.revision + 1,
@@ -291,24 +306,26 @@ export class AssistantCatalog {
     id: AssistantProfileId,
     expectedRevision?: number  ,
   ): Promise<AssistantProfile> {
-    const existing = this.requireProfile(id)
-    if (existing.archivedAt === undefined) {
-      return existing
-    }
-    if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
-      throw new RevisionConflictError('profile', id, expectedRevision, existing.revision)
-    }
+    return this.serializeWrite(async () => {
+      const existing = this.requireProfile(id)
+      if (existing.archivedAt === undefined) {
+        return existing
+      }
+      if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
+        throw new RevisionConflictError('profile', id, expectedRevision, existing.revision)
+      }
 
-    const now = Date.now()
-    const { archivedAt: _archivedAt, ...rest } = existing
-    const updated: AssistantProfile = {
-      ...rest,
-      revision: existing.revision + 1,
-      updatedAt: now,
-    }
+      const now = Date.now()
+      const { archivedAt: _archivedAt, ...rest } = existing
+      const updated: AssistantProfile = {
+        ...rest,
+        revision: existing.revision + 1,
+        updatedAt: now,
+      }
 
-    await this.profilesTable.put(id, updated)
-    return updated
+      await this.profilesTable.put(id, updated)
+      return updated
+    })
   }
 
   // --- Provisioning Ledger ---
@@ -579,6 +596,30 @@ export class AssistantCatalog {
     return this.serializeWrite(async () => {
       if (this.conversationsTable.get(conversation.id)) {
         throw new Error(`Assistant conversation '${conversation.id}' already exists`)
+      }
+      const targetSession = String(conversation.rootSessionId)
+      for (const [, existing] of this.conversationsTable.entries()) {
+        if (String(existing.rootSessionId) === targetSession) {
+          throw new Error(`Session ${conversation.rootSessionId} is already bound to conversation ${existing.id}`)
+        }
+      }
+      for (const [, team] of this.teamsTable.entries()) {
+        if (
+          team.leadSessionId !== undefined &&
+          String(team.leadSessionId) === targetSession &&
+          team.coordinatorProfileId !== conversation.profileId
+        ) {
+          throw new Error(`Session ${conversation.rootSessionId} is already bound to team ${team.id}`)
+        }
+      }
+      for (const [, seat] of this.seatsTable.entries()) {
+        const matchesActive = seat.activeInstanceId !== undefined && String(seat.activeInstanceId) === targetSession
+        if (
+          (matchesActive || seat.runtimeInstances.some(inst => String(inst) === targetSession)) &&
+          seat.profileId !== conversation.profileId
+        ) {
+          throw new Error(`Session ${conversation.rootSessionId} is already bound to team seat ${seat.id}`)
+        }
       }
       await this.conversationsTable.put(conversation.id, conversation)
       return conversation

@@ -89,9 +89,14 @@ it('saves a new assistant avatar and renders the saved selection after refresh',
   )
   fireEvent.click(screen.getByText(zh.newAssistant))
   fireEvent.change(screen.getByLabelText(zh.name), { target: { value: profile.name } })
+  fireEvent.change(screen.getByLabelText(zh.responsibility), { target: { value: profile.responsibility } })
   fireEvent.click(screen.getByRole('radio', { name: zh.avatarPortraitBob }))
   fireEvent.click(screen.getByText(zh.save))
-  await waitFor(() => expect(create).toHaveBeenCalledWith({ name: profile.name, avatar: 'character:bob' }))
+  await waitFor(() => expect(create).toHaveBeenCalledWith({
+    name: profile.name,
+    responsibility: profile.responsibility,
+    avatar: 'character:bob',
+  }))
   await screen.findByText(profile.name)
   expect(document.querySelector('[data-avatar="character:bob"]')).not.toBeNull()
 })
@@ -122,13 +127,22 @@ it('uses an automatic human portrait for new assistants and persists explicitly 
   fireEvent.click(screen.getByText(zh.newAssistant))
   expect((screen.getByRole('radio', { name: zh.avatarAutomatic }) as HTMLInputElement).checked).toBe(true)
   fireEvent.change(screen.getByLabelText(zh.name), { target: { value: 'Default assistant' } })
+  fireEvent.change(screen.getByLabelText(zh.responsibility), { target: { value: 'Handle defaults' } })
   fireEvent.click(screen.getByText(zh.save))
-  await waitFor(() => expect(create).toHaveBeenCalledWith({ name: 'Default assistant' }))
+  await waitFor(() => expect(create).toHaveBeenCalledWith({
+    name: 'Default assistant',
+    responsibility: 'Handle defaults',
+  }))
   fireEvent.click(screen.getByText(zh.newAssistant))
   fireEvent.change(screen.getByLabelText(zh.name), { target: { value: 'Initials assistant' } })
+  fireEvent.change(screen.getByLabelText(zh.responsibility), { target: { value: 'Handle initials' } })
   fireEvent.click(screen.getByRole('radio', { name: zh.avatarInitials }))
   fireEvent.click(screen.getByText(zh.save))
-  await waitFor(() => expect(create).toHaveBeenCalledWith({ name: 'Initials assistant', avatar: '' }))
+  await waitFor(() => expect(create).toHaveBeenCalledWith({
+    name: 'Initials assistant',
+    responsibility: 'Handle initials',
+    avatar: '',
+  }))
 })
 it('explicitly clears a stored team preset when initials are selected', async () => {
   const save = vi.fn()

@@ -235,6 +235,7 @@ describe('mounted assistants UI reactivity', () => {
     await mountBench({ listProfiles: async () => [], listTeams: async () => [], getAvailableModels: async () => [] })
     fireEvent.click(screen.getByText(zh.newAssistant))
     fireEvent.change(screen.getByLabelText(zh.name), { target: { value: 'Keep unavailable draft' } })
+    fireEvent.change(screen.getByLabelText(zh.responsibility), { target: { value: 'Handle drafts' } })
     fireEvent.click(screen.getByText(zh.save))
     expect((await screen.findByRole('alert')).textContent).toContain(zh.operationFailed)
     expect((screen.getByLabelText(zh.name) as HTMLInputElement).value).toBe('Keep unavailable draft')
@@ -305,12 +306,12 @@ describe('mounted assistants UI reactivity', () => {
     fireEvent.change(screen.getByLabelText(zh.responsibility), { target: { value: '新职责' } })
     fireEvent.click(screen.getByText(zh.save))
 
-    expect(await screen.findByText('新助手')).toBeTruthy()
+    expect((await screen.findAllByText('新助手')).length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByRole('dialog')).toBeTruthy()
     expect(screen.queryByText(zh.empty)).toBeNull()
     expect(createProfile).toHaveBeenCalledWith({
       name: '新助手',
       responsibility: '新职责',
-      instructions: undefined,
     })
   })
 })
@@ -440,7 +441,7 @@ describe('mounted assistants operations', () => {
     await vi.waitFor(() => {
       expect(updateProfile).toHaveBeenCalledWith(testProfile.id, {
         defaultModel: { provider: 'deepseek', model: 'deepseek-reasoner' },
-      })
+      }, testProfile.revision)
     })
   })
 

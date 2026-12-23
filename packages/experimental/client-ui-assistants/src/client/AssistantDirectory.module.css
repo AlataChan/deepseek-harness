@@ -2,9 +2,10 @@
   display: flex;
   flex-direction: column;
   height: 100%;
-  padding: 24px;
-  background: var(--dsw-alias-bg-base, #ffffff);
-  color: var(--dsw-alias-label-primary, #111827);
+  padding: calc(24px + var(--dsh-frame-top-clearance, 0px)) 24px 24px calc(24px + var(--dsh-frame-leading-clearance, 0px));
+  box-sizing: border-box;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
   overflow-y: auto;
 }
 
@@ -30,7 +31,7 @@
 
 .hint {
   font-size: 13px;
-  color: var(--dsw-alias-label-secondary, #6b7280);
+  color: var(--dsw-alias-label-secondary);
   margin: 0;
 }
 
@@ -39,10 +40,10 @@
   align-items: center;
   justify-content: center;
   padding: 8px 16px;
-  background: var(--dsw-alias-state-business-primary, #10b981);
-  color: #ffffff;
+  background: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-label-primary-inverted);
   border: none;
-  border-radius: 6px;
+  border-radius: var(--dsw-radius-sm, 6px);
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
@@ -53,15 +54,56 @@
   opacity: 0.9;
 }
 
+.primaryButton:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .formCard {
-  background: var(--dsw-alias-bg-module-platform, #f9fafb);
-  border: 1px solid var(--dsw-alias-border-l2, #e5e7eb);
-  border-radius: 8px;
+  background: var(--dsw-alias-settings-card-fill);
+  border: 1px solid var(--dsw-alias-settings-card-stroke);
+  border-radius: var(--dsw-radius-md, 8px);
   padding: 16px;
   margin-bottom: 24px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.templateGroupLabel {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.templateGrid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.templateButton,
+.templateButtonActive {
+  padding: 6px 12px;
+  border-radius: var(--dsw-radius-sm, 6px);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.templateButton {
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  border: 1px solid var(--dsw-alias-border-l2);
+}
+
+.templateButton:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.templateButtonActive {
+  background: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-label-primary-inverted);
+  border: 1px solid var(--dsw-alias-state-business-primary);
 }
 
 .inputField {
@@ -73,16 +115,24 @@
 .inputField label {
   font-size: 12px;
   font-weight: 500;
-  color: var(--dsw-alias-label-secondary, #6b7280);
+  color: var(--dsw-alias-label-secondary);
 }
 
 .inputField input,
-.inputField textarea {
+.inputField textarea,
+.select {
   padding: 8px 12px;
-  border: 1px solid var(--dsw-alias-border-l2, #d1d5db);
-  border-radius: 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm, 6px);
   font-size: 13px;
-  background: #ffffff;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+}
+
+.fieldHint {
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+  line-height: 1.45;
 }
 
 .formActions {
@@ -94,11 +144,16 @@
 
 .secondaryButton {
   padding: 6px 12px;
-  background: transparent;
-  border: 1px solid var(--dsw-alias-border-l2, #d1d5db);
-  border-radius: 6px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm, 6px);
   font-size: 13px;
   cursor: pointer;
+}
+
+.secondaryButton:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
 }
 
 .grid {
@@ -108,19 +163,20 @@
 }
 
 .card {
-  border: 1px solid var(--dsw-alias-border-l2, #e5e7eb);
-  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md, 8px);
   padding: 16px;
-  background: var(--dsw-alias-bg-layer-1, #ffffff);
+  background: var(--dsw-alias-bg-layer-1);
   display: flex;
   flex-direction: column;
   gap: 12px;
+  cursor: pointer;
   transition: box-shadow 0.15s ease, border-color 0.15s ease;
 }
 
 .card:hover {
-  border-color: var(--dsw-alias-state-business-primary, #10b981);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+  border-color: var(--dsw-alias-state-business-primary);
+  box-shadow: var(--dsw-shadow-lv1);
 }
 
 .cardHeader {
@@ -133,8 +189,8 @@
   width: 40px;
   height: 40px;
   border-radius: 20px;
-  background: var(--dsw-alias-interactive-bg-hover, #d1fae5);
-  color: var(--dsw-alias-state-business-primary, #059669);
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-state-business-primary);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -159,10 +215,10 @@
 
 .cardBadge {
   font-size: 11px;
-  color: var(--dsw-alias-label-secondary, #6b7280);
-  background: var(--dsw-alias-bg-module-platform, #f3f4f6);
+  color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-bg-module-platform);
   padding: 2px 6px;
-  border-radius: 4px;
+  border-radius: var(--dsw-radius-xs, 4px);
   display: inline-block;
   margin-top: 2px;
   width: fit-content;
@@ -170,7 +226,7 @@
 
 .cardInstructions {
   font-size: 12px;
-  color: var(--dsw-alias-label-secondary, #4b5563);
+  color: var(--dsw-alias-label-secondary);
   line-height: 1.5;
   display: -webkit-box;
   -webkit-line-clamp: 3;
@@ -184,7 +240,7 @@
   align-items: center;
   margin-top: auto;
   padding-top: 8px;
-  border-top: 1px solid var(--dsw-alias-border-l1, #f3f4f6);
+  border-top: 1px solid var(--dsw-alias-border-l1);
 }
 
 .cardActionsRight {
@@ -197,6 +253,6 @@
   align-items: center;
   justify-content: center;
   padding: 64px 0;
-  color: var(--dsw-alias-label-secondary, #9ca3af);
+  color: var(--dsw-alias-label-secondary);
   font-size: 14px;
 }

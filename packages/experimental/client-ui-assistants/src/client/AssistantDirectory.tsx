@@ -2,6 +2,7 @@ import { AvatarPicker, EntityAvatar, DEFAULT_AVATAR } from './EntityAvatar.tsx'
 import { Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type {
+  AssistantModelSelection,
   AssistantProfile,
   AssistantProfileId,
   InstitutionSquadInspection,
@@ -17,6 +18,9 @@ import type {
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { AssistantModelOption, LoadModelsOptions, ModelCatalogStatus } from './models.ts'
+import { parseModelRoute } from './models.ts'
+import { ModelSelect } from './ModelSelect.tsx'
+import { EMPLOYEE_TEMPLATES, resolveEmployeeTemplatePrefill, type EmployeeTemplateId } from './employee-templates.ts'
 import { NS } from './locales.ts'
 import { AssistantDetailDrawer } from './AssistantDetailDrawer.tsx'
 import { TeamCreationModal, type CreateTeamPayload } from './TeamCreationModal.tsx'
@@ -33,6 +37,7 @@ export interface AssistantDirectoryInjected {
     clear: () => void
   } | undefined
   loadProfiles: () => Promise<readonly AssistantProfile[]>
+  loadProfile?: ((id: AssistantProfileId) => Promise<AssistantProfile | undefined>) | undefined
   loadTeams: () => Promise<readonly TeamDefinition[]>
   getCachedProfiles?: (() => readonly AssistantProfile[] | undefined) | undefined
   getCachedTeams?: (() => readonly TeamDefinition[] | undefined) | undefined
@@ -41,14 +46,24 @@ export interface AssistantDirectoryInjected {
   loadInstitutionInspections?: (() => Promise<readonly InstitutionSquadInspection[]>) | undefined
   onAdoptSquad?: ((squadId: 'document' | 'case' | 'comms') => Promise<void>) | undefined
   onRepairSquad?: ((squadId: 'document' | 'case' | 'comms') => Promise<void>) | undefined
-  onCreateProfile: (data: { name: string; responsibility?: string; instructions?: string; avatar?: string }) => Promise<void>
+  onCreateProfile: (data: {
+    name: string
+    responsibility: string
+    instructions?: string | undefined
+    avatar?: string | undefined
+    defaultModel?: AssistantModelSelection | undefined
+  }) => Promise<AssistantProfile | void>
   onStartChat: (profileId: AssistantProfileId) => Promise<void>
   onDeleteProfile?: ((id: AssistantProfileId, revision: number) => Promise<void>) | undefined
   onDeleteTeam?: ((id: TeamDefinitionId, revision: number) => Promise<void>) | undefined
   onArchiveTeam?: ((id: TeamDefinitionId) => Promise<void>) | undefined
   onUnarchiveProfile?: ((id: AssistantProfileId) => Promise<void>) | undefined
   onArchiveProfile: (profileId: AssistantProfileId) => Promise<void>
-  onUpdateProfile: (id: AssistantProfileId, options: UpdateAssistantProfileOptions) => Promise<AssistantProfile | undefined>
+  onUpdateProfile: (
+    id: AssistantProfileId,
+    options: UpdateAssistantProfileOptions,
+    expectedRevision?: number,
+  ) => Promise<AssistantProfile | undefined>
   onCreateTeam?: ((payload: CreateTeamPayload) => Promise<void> | void) | undefined
   onSaveTeam?: ((teamId: TeamDefinitionId, expectedRevision: number, updates: SaveTeamUpdatesPayload) => Promise<void> | void) | undefined
   onUpdateSeat?: ((seatId: TeamSeatId, patch: TeamSeatUpdatePatch) => Promise<void> | void) | undefined
@@ -86,6 +101,7 @@ export function AssistantDirectory({
   renderSlot,
   teamRequest,
   loadProfiles,
+  loadProfile,
   loadTeams,
   getCachedProfiles,
   getCachedTeams,
@@ -141,11 +157,15 @@ export function AssistantDirectory({
   const [showTeamModal, setShowTeamModal] = useState(false)
   const [selectedTeamId, setSelectedTeamId] = useState<TeamDefinitionId | null>(null)
   const [detailProfileId, setDetailProfileId] = useState<AssistantProfileId | null>(null)
+  const [createTemplate, setCreateTemplate] = useState<EmployeeTemplateId>('blank')
   const [avatar, setAvatar] = useState(DEFAULT_AVATAR)
   const [name, setName] = useState('')
   const [responsibility, setResponsibility] = useState('')
   const [instructions, setInstructions] = useState('')
+  const [instructionsExpanded, setInstructionsExpanded] = useState(false)
+  const [createModelKey, setCreateModelKey] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const submittingRef = useRef(false)
   const [profilesLoading, setProfilesLoading] = useState(true)
   const [profilesError, setProfilesError] = useState('')
   const [teamsError, setTeamsError] = useState('')
@@ -274,26 +294,67 @@ export function AssistantDirectory({
     }
   }, [detailProfileId, refreshModels, selectedTeamId])
 
+  const resetCreateForm = () => {
+    setCreateTemplate('blank')
+    setAvatar(DEFAULT_AVATAR)
+    setName('')
+    setResponsibility('')
+    setInstructions('')
+    setInstructionsExpanded(false)
+    setCreateModelKey('')
+    setSaveError('')
+    setShowCreateForm(false)
+  }
+
+  const selectCreateTemplate = (templateId: EmployeeTemplateId) => {
+    setCreateTemplate(templateId)
+    const prefill = resolveEmployeeTemplatePrefill(templateId, t)
+    setResponsibility(prefill.responsibility)
+    setInstructions(prefill.instructions)
+    setInstructionsExpanded(prefill.instructions.length > 0)
+    setSaveError('')
+  }
+
   const handleCreate = async () => {
-    if (!name.trim() || submitting) return
+    const trimmedName = name.trim()
+    const trimmedResp = responsibility.trim()
+    if (!trimmedName || !trimmedResp) {
+      setSaveError(t('requiredNameAndResponsibility'))
+      return
+    }
+    if (submittingRef.current || submitting) return
+    let defaultModel: AssistantModelSelection | undefined
+    if (createModelKey !== '') {
+      const parsed = parseModelRoute(createModelKey)
+      if (!parsed || !models.some(m => m.provider === parsed.provider && m.id === parsed.model)) {
+        setSaveError(t('invalidModelSelection'))
+        return
+      }
+      defaultModel = parsed
+    }
+    submittingRef.current = true
     setSubmitting(true)
     setSaveError('')
     try {
-      await onCreateProfile({
-        name: name.trim(),
+      const created = await onCreateProfile({
+        name: trimmedName,
+        responsibility: trimmedResp,
         ...avatar !== DEFAULT_AVATAR ? { avatar } : {},
-        ...responsibility.trim() ? { responsibility: responsibility.trim() } : {},
         ...instructions.trim() ? { instructions: instructions.trim() } : {},
+        ...defaultModel !== undefined ? { defaultModel } : {},
       })
-      setAvatar(DEFAULT_AVATAR)
-      setName('')
-      setResponsibility('')
-      setInstructions('')
-      setShowCreateForm(false)
+      resetCreateForm()
+      if (created) {
+        setProfiles(prev => (prev.some(item => item.id === created.id)
+          ? prev.map(item => (item.id === created.id ? created : item))
+          : [...prev, created]))
+        setDetailProfileId(created.id)
+      }
       await refresh()
     } catch (error) {
       setSaveError(String(error instanceof Error ? error.message : error))
     } finally {
+      submittingRef.current = false
       setSubmitting(false)
     }
   }
@@ -302,9 +363,14 @@ export function AssistantDirectory({
   const selectedTeam = teams.find(t => t.id === selectedTeamId)
   const detailProfile = profiles.find(p => p.id === detailProfileId)
 
-  const handleUpdateProfile = async (id: AssistantProfileId, options: UpdateAssistantProfileOptions) => {
-    await onUpdateProfile(id, options)
+  const handleUpdateProfile = async (
+    id: AssistantProfileId,
+    options: UpdateAssistantProfileOptions,
+    expectedRevision?: number,
+  ): Promise<AssistantProfile | undefined> => {
+    const updated = await onUpdateProfile(id, options, expectedRevision)
     await refresh()
+    return updated
   }
 
   const handleArchive = async (profileId: AssistantProfileId) => {
@@ -374,7 +440,13 @@ export function AssistantDirectory({
           <button
             type="button"
             className={css.primaryButton}
-            onClick={() => { setShowCreateForm(prev => !prev) }}
+            onClick={() => {
+              if (showCreateForm) {
+                resetCreateForm()
+              } else {
+                setShowCreateForm(true)
+              }
+            }}
           >
             {t('newAssistant')}
           </button>
@@ -406,11 +478,30 @@ export function AssistantDirectory({
       {showCreateForm && (
         <form
           className={css.formCard}
+          data-testid="create-assistant-form"
           onSubmit={(e) => {
             e.preventDefault()
             void handleCreate()
           }}
         >
+          <div className={css.inputField}>
+            <span className={css.templateGroupLabel}>{t('employeeTemplateLabel')}</span>
+            <div className={css.templateGrid} role="group" aria-label={t('employeeTemplateLabel')}>
+              {EMPLOYEE_TEMPLATES.map(template => (
+                <button
+                  key={template.id}
+                  type="button"
+                  data-testid={`employee-template-${template.id}`}
+                  aria-pressed={createTemplate === template.id}
+                  className={createTemplate === template.id ? css.templateButtonActive : css.templateButton}
+                  disabled={submitting}
+                  onClick={() => { selectCreateTemplate(template.id) }}
+                >
+                  {t(template.labelKey)}
+                </button>
+              ))}
+            </div>
+          </div>
           <div className={css.inputField}>
             <label htmlFor="asst-name">{t('name')}</label>
             <input
@@ -429,29 +520,58 @@ export function AssistantDirectory({
               type="text"
               value={responsibility}
               onChange={(e) => { setResponsibility(e.target.value) }}
+              required
             />
           </div>
           <div className={css.inputField}>
-            <label htmlFor="asst-inst">{t('instructions')}</label>
-            <textarea
-              id="asst-inst"
-              rows={3}
-              value={instructions}
-              onChange={(e) => { setInstructions(e.target.value) }}
+            <label htmlFor="asst-model">{t('defaultModel')}</label>
+            <ModelSelect
+              className={css.select}
+              testId="create-profile-model-select"
+              options={models}
+              catalogStatus={modelsStatus}
+              value={createModelKey}
+              onChange={setCreateModelKey}
+              t={t}
+              unsetLabel={t('createDefaultModelFollowApp')}
+              keepUnset
             />
+            <span className={css.fieldHint}>{t('createDefaultModelHint')}</span>
+          </div>
+          <div className={css.inputField}>
+            <button
+              type="button"
+              className={css.secondaryButton}
+              data-testid="toggle-create-instructions"
+              aria-expanded={instructionsExpanded}
+              onClick={() => { setInstructionsExpanded(prev => !prev) }}
+            >
+              {t(instructionsExpanded ? 'collapseInstructions' : 'expandInstructions')}
+            </button>
+            {instructionsExpanded && (
+              <>
+                <label htmlFor="asst-inst">{t('instructions')}</label>
+                <textarea
+                  id="asst-inst"
+                  rows={3}
+                  value={instructions}
+                  onChange={(e) => { setInstructions(e.target.value) }}
+                />
+              </>
+            )}
           </div>
           <div className={css.formActions}>
             <button
               type="button"
               className={css.secondaryButton}
-              onClick={() => { setShowCreateForm(false) }}
+              onClick={resetCreateForm}
             >
               {t('cancel')}
             </button>
             <button
               type="submit"
               className={css.primaryButton}
-              disabled={submitting || !name.trim()}
+              disabled={submitting || !name.trim() || !responsibility.trim()}
             >
               {t('save')}
             </button>
@@ -462,7 +582,11 @@ export function AssistantDirectory({
       {!selectedTeamId && (activeProfiles.length > 0 ? (
         <div className={css.grid}>
           {activeProfiles.map(profile => (
-            <article key={profile.id} className={css.card}>
+            <article
+              key={profile.id}
+              className={css.card}
+              onClick={() => { setDetailProfileId(profile.id) }}
+            >
               <div className={css.cardHeader}>
                 <EntityAvatar name={profile.name} identity={profile.id} avatar={profile.avatar} />
                 <div className={css.cardMeta}>
@@ -478,7 +602,7 @@ export function AssistantDirectory({
                 <p className={css.cardInstructions}>{profile.instructions}</p>
               )}
 
-              <footer className={css.cardActions}>
+              <footer className={css.cardActions} onClick={(event) => { event.stopPropagation() }}>
                 <button
                   type="button"
                   disabled={profile.archivedAt !== undefined}
@@ -733,13 +857,19 @@ export function AssistantDirectory({
       {detailProfile && (
         <AssistantDetailDrawer
           key={detailProfile.id}
+          variant="directory"
           isOpen={detailProfileId !== null}
           onClose={() => { setDetailProfileId(null) }}
           profile={detailProfile}
           availableModels={models}
           modelsStatus={modelsStatus}
           onRetryModels={() => { refreshModels({ fresh: true }) }}
+          onStartChat={id => runAction(`chat:${id}`, () => onStartChat(id))}
           onUpdateProfile={handleUpdateProfile}
+          loadProfile={loadProfile}
+          onProfileSynced={(latest) => {
+            setProfiles(prev => prev.map(item => (item.id === latest.id ? latest : item)))
+          }}
           loadMemories={loadMemories}
           onSaveMemory={onSaveMemory}
           onUpdateMemory={onUpdateMemory}
