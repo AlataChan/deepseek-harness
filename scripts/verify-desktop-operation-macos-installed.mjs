@@ -1010,8 +1010,9 @@ process.stdout.write(JSON.stringify({ ok: true, sealedBundleDetected: readiness.
           || code === 'gateway/method-not-found') {
           return false
         }
-        /* Match the exact ReservedPresetError contract (never trips on UUIDs containing f404 or unrelated import errors!). */
+        /* Match either ReservedPresetError or SessionController's pre-mkdir ApiSessionReadOnly refusal (never trips on UUIDs or import errors). */
         return /preset\s+"desktop-assist"\s+is\s+reserved\s+for\s+sealed\s+desktop\s+assistance/i.test(message)
+          || (code === 'session/agent-busy' && /^session\s+"[^"]+"\s+is\s+read-only(?:\s+desktop\s+assistance\s+history)?$/i.test(message))
       }
 
       const openFollowOpeningSnapshot = (runner, sessionId, timeoutMs = 15_000) => new Promise((resolveSnap, rejectSnap) => {
