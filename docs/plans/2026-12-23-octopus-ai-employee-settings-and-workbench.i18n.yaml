@@ -1,0 +1,25 @@
+# Bilingual-pair consistency record for 2026-12-23-octopus-ai-employee-settings-and-workbench.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-12-23-octopus-ai-employee-settings-and-workbench.md
+/octopus-ai-employee-settings-and-workbench:
+  en: 235589f86c8f3a82
+  zh: 080ef3a61cfc5777
+/octopus-ai-employee-settings-and-workbench/summary:
+  en: 97d930c476365ce5
+  zh: d29abec4e595e3c0
+/octopus-ai-employee-settings-and-workbench/p0-configure-an-employee:
+  en: 93d51e47c9239173
+  zh: 861d922854f4a43f
+/octopus-ai-employee-settings-and-workbench/p0-configure-an-employee/implementation-order:
+  en: b11ae13412d4b167
+  zh: 70db8edc26c4891c
+/octopus-ai-employee-settings-and-workbench/p1-workbench-and-recurring-work:
+  en: 3991156a08a093cf
+  zh: 9239afb93529172d
+/octopus-ai-employee-settings-and-workbench/p2-organization-and-team-collaboration:
+  en: 1b18bcca18cca65f
+  zh: db856e49fa4275f7
+/octopus-ai-employee-settings-and-workbench/release-criteria-and-recovery:
+  en: 8820df4bbbea2d1c
+  zh: 984bb95f00eb0ec2
