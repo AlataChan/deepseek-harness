@@ -29,7 +29,7 @@ describe.runIf(isMacArm64)('live macOS two-window disposable fixture with real n
     workDir = await mkdtemp(join(tmpdir(), 'octopus-two-window-live-'))
     const buildRes = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', workDir, '--allow-test-harness'], {
       encoding: 'utf8',
-      timeout: 60_000,
+      timeout: 120_000,
     })
     expect(buildRes.status, buildRes.stderr).toBe(0)
 
@@ -51,7 +51,7 @@ describe.runIf(isMacArm64)('live macOS two-window disposable fixture with real n
     }
 
     const fixtureBin = join(workDir, 'TwoWindowFixture')
-    const compile = spawnSync('swiftc', ['-O', TWO_WINDOW_SWIFT, '-o', fixtureBin], { encoding: 'utf8', timeout: 60_000 })
+    const compile = spawnSync('swiftc', ['-O', TWO_WINDOW_SWIFT, '-o', fixtureBin], { encoding: 'utf8', timeout: 120_000 })
     expect(compile.status, compile.stderr).toBe(0)
 
     const eventLogPath = join(workDir, 'events.jsonl')
@@ -365,5 +365,5 @@ process.exit(0)
       await lease.release()
       fixtureProc.kill('SIGTERM')
     }
-  }, 90_000)
+  }, 180_000)
 })

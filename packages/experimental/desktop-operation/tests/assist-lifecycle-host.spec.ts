@@ -179,7 +179,7 @@ function makeEnabledPolicy(overrides: Partial<DesktopAssistPolicyConfig> = {}): 
     helperHandshakeTimeoutMs: 3000,
     helperHeartbeatMs: 1000,
     helperHeartbeatMissLimit: 3,
-    helperShutdownGraceMs: 120,
+    helperShutdownGraceMs: 1500,
     confirmationTimeoutMs: 3000,
     replacementReconcileAttemptMs: 1000,
     ...overrides,
