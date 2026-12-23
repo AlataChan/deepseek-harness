@@ -4,7 +4,7 @@
  * Hero capability card/row (`conversation.hero.capabilities.item`), active
  * composer button (`conversation.input.left`), shared setup/practice portal
  * dialog (`shell.overlay`), and keyed `tool.call.toolview` cards for
- * `observe_app`, `point_to_control`, and `propose_edit`.
+ * `observe_app`, `point_to_control`, `propose_edit`, and `perform_ui_action`.
  *
  * Performs ZERO startup probes or permission prompts at boot.
  * @module @deepseek-ai/dsh-experimental-desktop-operation/client/mount

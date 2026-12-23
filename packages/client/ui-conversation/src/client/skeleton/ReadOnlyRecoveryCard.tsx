@@ -40,6 +40,7 @@ function localizedOutcome(
     case 'verified-cancelled': return t('recovery.outcome.verifiedCancelled')
     case 'verified-unavailable': return t('recovery.outcome.verifiedUnavailable')
     case 'not-submitted': return t('recovery.outcome.notSubmitted')
+    case 'requires-user-click': return t('recovery.outcome.requiresUserClick')
     case 'rejected': return t('recovery.outcome.rejected')
     case 'unresolved': return t('recovery.outcome.unresolved')
     /* v8 ignore next 2 -- closed SessionRecoveryActionOutcome union */

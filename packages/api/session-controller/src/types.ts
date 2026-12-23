@@ -1250,6 +1250,7 @@ export type SessionRecoveryActionOutcome =
   | 'verified-cancelled'
   | 'verified-unavailable'
   | 'not-submitted'
+  | 'requires-user-click'
   | 'rejected'
   | 'unresolved'
 

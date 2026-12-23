@@ -23,6 +23,7 @@ const VALID_OUTCOMES: ReadonlySet<string> = new Set<SessionRecoveryActionOutcome
   'verified-cancelled',
   'verified-unavailable',
   'not-submitted',
+  'requires-user-click',
   'rejected',
   'unresolved',
 ])

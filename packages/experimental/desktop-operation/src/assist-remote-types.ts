@@ -5,11 +5,12 @@
  * @module @deepseek-ai/dsh-experimental-desktop-operation/assist-remote-types
  */
 
-/** Fixed wire names of the three desktop assistance tools exposed in transcripts. */
+/** Fixed wire names of the desktop assistance tools exposed in transcripts. */
 export const DESKTOP_ASSIST_TOOL_WIRE_NAMES = [
   'observe_app',
   'point_to_control',
   'propose_edit',
+  'perform_ui_action',
 ] as const
 
 /** Non-prompting macOS privacy permission statuses inspected by the signed helper. */
@@ -215,9 +216,9 @@ export interface DesktopAssistSimpleActionResult {
   readonly detail?: string | undefined
 }
 
-/** Compact metadata shape read by transcript tool cards for `observe_app`, `point_to_control`, and `propose_edit`. */
+/** Compact metadata shape read by transcript tool cards for `observe_app`, `point_to_control`, `propose_edit`, and `perform_ui_action`. */
 export interface DesktopAssistToolPresentationMeta {
-  readonly tool: 'observe_app' | 'point_to_control' | 'propose_edit'
+  readonly tool: 'observe_app' | 'point_to_control' | 'propose_edit' | 'perform_ui_action'
   readonly ok: boolean
   readonly actionId?: string | undefined
   readonly fieldLabel?: string | undefined
@@ -231,6 +232,7 @@ export type AssistClientRecoveryOutcome =
   | 'verified-cancelled'
   | 'verified-unavailable'
   | 'not-submitted'
+  | 'requires-user-click'
   | 'rejected'
   | 'unresolved'
 

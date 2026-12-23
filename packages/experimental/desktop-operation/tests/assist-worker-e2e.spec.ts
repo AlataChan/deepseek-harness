@@ -87,7 +87,7 @@ describe('local-only IM, cloud release, and read-only cold history isolation', (
         appDisplayName: 'Training Fixture',
         mode: 'edit' as const,
         teardownConfirmed: true,
-        schemaRevision: 3,
+        schemaRevision: 4,
       }],
       ['sess-live', {
         sessionId: 'sess-live',
@@ -95,7 +95,7 @@ describe('local-only IM, cloud release, and read-only cold history isolation', (
         appDisplayName: 'Training Fixture',
         mode: 'edit' as const,
         teardownConfirmed: false,
-        schemaRevision: 3,
+        schemaRevision: 4,
       }],
     ])
     const policy = createAssistReadOnlyHistoryPolicy(id => tasks.get(id))

@@ -371,7 +371,9 @@ describe('assist-worker createAsyncSocketHelperBridge protocol, heartbeats, cont
     /* 1. notifyWorkerReady + split frame reassembly. */
     const readyP = bridge.notifyWorkerReady('sess-async-1')
     const readyReq = await nextWorkerFrame()
-    expect(JSON.parse(readyReq.payload.toString('utf8'))).toEqual({ op: 'worker_ready', sessionId: 'sess-async-1' })
+    const readyParsed = JSON.parse(readyReq.payload.toString('utf8')) as Record<string, unknown>
+    expect(readyParsed).toMatchObject({ op: 'worker_ready', sessionId: 'sess-async-1' })
+    expect(typeof readyParsed.requestId).toBe('number')
     sendFromHelper(ASSIST_FRAME_TYPE_JSON, { ok: true }, true)
     await readyP
 

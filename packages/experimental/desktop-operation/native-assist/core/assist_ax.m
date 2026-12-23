@@ -5,6 +5,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <ctype.h>
 #import <errno.h>
 #import <libproc.h>
 #import <math.h>
@@ -836,9 +837,14 @@ static bool is_supported_editable_role(NSString *role) {
 static bool is_supported_interactive_role(NSString *role) {
   return is_supported_editable_role(role)
     || [role isEqualToString:@"AXButton"]
+    || [role isEqualToString:@"AXDisclosureTriangle"]
     || [role isEqualToString:@"AXCheckBox"]
     || [role isEqualToString:@"AXRadioButton"]
-    || [role isEqualToString:@"AXPopUpButton"];
+    || [role isEqualToString:@"AXPopUpButton"]
+    || [role isEqualToString:@"AXMenuButton"]
+    || [role isEqualToString:@"AXRow"]
+    || [role isEqualToString:@"AXOutlineRow"]
+    || [role isEqualToString:@"AXTab"];
 }
 
 static bool is_excluded_overlay_role(NSString *role) {
@@ -856,7 +862,155 @@ static bool is_known_container_role(NSString *role) {
     || [role isEqualToString:@"AXGroup"]
     || [role isEqualToString:@"AXScrollArea"]
     || [role isEqualToString:@"AXSplitGroup"]
-    || [role isEqualToString:@"AXLayoutArea"];
+    || [role isEqualToString:@"AXLayoutArea"]
+    || [role isEqualToString:@"AXTable"]
+    || [role isEqualToString:@"AXOutline"]
+    || [role isEqualToString:@"AXTabGroup"]
+    || [role isEqualToString:@"AXToolbar"]
+    || [role isEqualToString:@"AXList"];
+}
+
+static bool ax_copy_int_strict(AXUIElementRef element, CFStringRef attr, int64_t *out_val) {
+  if (out_val != NULL) *out_val = 0;
+  if (element == NULL) return false;
+  CFTypeRef ref = NULL;
+  AXError err = AXUIElementCopyAttributeValue(element, attr, &ref);
+  if (err != kAXErrorSuccess || ref == NULL) {
+    if (ref != NULL) CFRelease(ref);
+    return false;
+  }
+  bool ok = false;
+  if (CFGetTypeID(ref) == CFNumberGetTypeID()) {
+    int64_t val = 0;
+    if (CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt64Type, &val)) {
+      if (out_val != NULL) *out_val = val;
+      ok = true;
+    }
+  } else if (CFGetTypeID(ref) == CFBooleanGetTypeID()) {
+    if (out_val != NULL) *out_val = CFBooleanGetValue((CFBooleanRef)ref) ? 1 : 0;
+    ok = true;
+  }
+  CFRelease(ref);
+  return ok;
+}
+
+static bool is_identifier_in_list(NSString *identifier, const char * const *list, size_t count) {
+  if (identifier == nil || identifier.length == 0 || list == NULL || count == 0) return false;
+  const char *cid = identifier.UTF8String;
+  if (cid == NULL || cid[0] == '\0') return false;
+  for (size_t i = 0; i < count; i++) {
+    if (list[i] != NULL && list[i][0] != '\0' && strcmp(cid, list[i]) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool is_row_or_tab_control(NSString *role, bool inside_tab_group) {
+  if ([role isEqualToString:@"AXRow"]
+      || [role isEqualToString:@"AXOutlineRow"]
+      || [role isEqualToString:@"AXTab"]) {
+    return true;
+  }
+  return inside_tab_group
+    && ([role isEqualToString:@"AXRadioButton"] || [role isEqualToString:@"AXButton"]);
+}
+
+static bool ascii_word_matches(const char *haystack_lower, const char *needle_lower) {
+  if (haystack_lower == NULL || needle_lower == NULL || needle_lower[0] == '\0') return false;
+  size_t nlen = strlen(needle_lower);
+  const char *p = haystack_lower;
+  while ((p = strstr(p, needle_lower)) != NULL) {
+    bool left_ok = (p == haystack_lower) || !isalnum((unsigned char)p[-1]);
+    bool right_ok = (p[nlen] == '\0') || !isalnum((unsigned char)p[nlen]);
+    if (left_ok && right_ok) return true;
+    p += 1;
+  }
+  return false;
+}
+
+static bool string_matches_high_impact_denylist(NSString *raw) {
+  if (raw == nil || raw.length == 0) return false;
+  NSString *lower = [raw lowercaseString];
+  const char *utf8 = lower.UTF8String;
+  if (utf8 == NULL || utf8[0] == '\0') return false;
+
+  static const char * const kEnWords[] = {
+    "send", "submit", "post", "publish", "share", "reply all",
+    "delete", "remove", "trash", "erase", "format", "empty", "clear all", "overwrite",
+    "pay", "buy", "purchase", "checkout", "confirm order", "authorize", "grant",
+    "install", "uninstall", "quit",
+  };
+  for (size_t i = 0; i < sizeof(kEnWords) / sizeof(kEnWords[0]); i++) {
+    if (ascii_word_matches(utf8, kEnWords[i])) return true;
+  }
+
+  static NSString * const kZhKeywords[] = {
+    @"发送", @"提交", @"发布", @"分享", @"全部回复",
+    @"删除", @"移除", @"移到废纸篓", @"抹掉", @"清空", @"覆盖",
+    @"支付", @"购买", @"结账", @"授权", @"安装", @"退出",
+  };
+  for (size_t i = 0; i < sizeof(kZhKeywords) / sizeof(kZhKeywords[0]); i++) {
+    if ([raw containsString:kZhKeywords[i]]) return true;
+  }
+  return false;
+}
+
+static bool ax_element_inside_sheet_or_system_dialog(AXUIElementRef control) {
+  if (control == NULL) return false;
+  AXUIElementRef current = (AXUIElementRef)CFRetain(control);
+  bool found = false;
+  for (int hop = 0; hop < 16; hop++) {
+    CFTypeRef parent_ref = NULL;
+    AXError err = AXUIElementCopyAttributeValue(current, CFSTR("AXParent"), &parent_ref);
+    CFRelease(current);
+    if (err != kAXErrorSuccess || parent_ref == NULL || CFGetTypeID(parent_ref) != AXUIElementGetTypeID()) {
+      if (parent_ref != NULL) CFRelease(parent_ref);
+      break;
+    }
+    current = (AXUIElementRef)parent_ref;
+    NSString *p_role = ax_copy_string(current, kAXRoleAttribute) ?: @"";
+    NSString *p_sub = ax_copy_string(current, kAXSubroleAttribute) ?: @"";
+    if ([p_role isEqualToString:@"AXSheet"]
+        || [p_role isEqualToString:@"AXSystemDialog"]
+        || [p_sub isEqualToString:@"AXSystemDialog"]
+        || [p_sub isEqualToString:@"AXDialog"]) {
+      found = true;
+      CFRelease(current);
+      break;
+    }
+    if ([p_role isEqualToString:@"AXWindow"] || [p_role isEqualToString:@"AXApplication"]) {
+      CFRelease(current);
+      break;
+    }
+  }
+  return found;
+}
+
+static bool is_denylisted_high_impact_control(
+  AXUIElementRef control,
+  NSString *role,
+  NSString *subrole,
+  NSString *identifier,
+  NSString *reg_static_label,
+  NSString *live_title
+) {
+  if ([role isEqualToString:@"AXPopUpButton"]
+      || [role isEqualToString:@"AXMenuButton"]
+      || [role isEqualToString:@"AXSheet"]
+      || [role isEqualToString:@"AXSystemDialog"]
+      || [subrole isEqualToString:@"AXSystemDialog"]) {
+    return true;
+  }
+  if (ax_element_inside_sheet_or_system_dialog(control)) {
+    return true;
+  }
+  if (string_matches_high_impact_denylist(identifier)
+      || string_matches_high_impact_denylist(reg_static_label)
+      || string_matches_high_impact_denylist(live_title)) {
+    return true;
+  }
+  return false;
 }
 
 static bool is_allowlisted_static_visual_cue_meta(NSString *role, NSString *subrole, NSString *identifier) {
@@ -1514,11 +1668,15 @@ static void collect_controls_recursive_impl(
   int max_nodes,
   bool allow_edit_value_reads,
   bool collect_visual_audit,
+  bool register_ui_controls,
   bool inside_list_container,
+  bool inside_tab_group,
   uint64_t deadline_ns,
   const char * const *allowed_roles,
   const char * const *allowed_identifiers,
   size_t allowed_rules_count,
+  const char * const *ui_allowed_identifiers,
+  size_t ui_allowed_identifiers_count,
   NSMutableArray *controls,
   NSMutableArray *mask_rects,
   NSMutableArray *visual_cues,
@@ -1711,35 +1869,44 @@ static void collect_controls_recursive_impl(
       }
     }
 
-    /* Prefer independently trustworthy static label sources: title UI element, or title only for non-editable controls. */
+    /* Prefer independently trustworthy static label sources: title UI element, or title only for non-editable controls.
+       Withhold AXTitle / AXDescription on AXRow, AXOutlineRow, and AXTabGroup tabs unless matched by sealed ui_allowed_identifiers
+       so user note/document titles never leak into observe_app. */
+    bool row_or_tab = is_row_or_tab_control(role, inside_tab_group);
+    bool allow_row_or_tab_label = row_or_tab && is_identifier_in_list(identifier, ui_allowed_identifiers, ui_allowed_identifiers_count);
     NSString *static_label = nil;
-    CFTypeRef title_ui_ref = NULL;
-    if (AXUIElementCopyAttributeValue(element, kAXTitleUIElementAttribute, &title_ui_ref) == kAXErrorSuccess && title_ui_ref != NULL) {
-      if (CFGetTypeID(title_ui_ref) == AXUIElementGetTypeID()) {
-        AXUIElementRef label_el = (AXUIElementRef)title_ui_ref;
-        AXError lbl_role_err = kAXErrorSuccess;
-        AXError lbl_sub_err = kAXErrorSuccess;
-        AXError lbl_id_err = kAXErrorSuccess;
-        NSString *lbl_role = ax_copy_string_strict(label_el, kAXRoleAttribute, &lbl_role_err) ?: @"";
-        NSString *lbl_sub = ax_copy_string_strict(label_el, kAXSubroleAttribute, &lbl_sub_err) ?: @"";
-        NSString *lbl_id = ax_copy_string_strict(label_el, kAXIdentifierAttribute, &lbl_id_err) ?: @"";
-        if (lbl_role_err == kAXErrorSuccess && ax_optional_string_ok(lbl_sub_err) && ax_optional_string_ok(lbl_id_err)
-            && !is_secure_control(lbl_role, lbl_sub, lbl_id)
-            && [lbl_role isEqualToString:@"AXStaticText"]
-            && !is_dynamic_or_reflected_static_text(lbl_id, lbl_role, lbl_sub)) {
-          static_label = ax_copy_string(label_el, kAXValueAttribute);
+    if (!row_or_tab || allow_row_or_tab_label) {
+      CFTypeRef title_ui_ref = NULL;
+      if (AXUIElementCopyAttributeValue(element, kAXTitleUIElementAttribute, &title_ui_ref) == kAXErrorSuccess && title_ui_ref != NULL) {
+        if (CFGetTypeID(title_ui_ref) == AXUIElementGetTypeID()) {
+          AXUIElementRef label_el = (AXUIElementRef)title_ui_ref;
+          AXError lbl_role_err = kAXErrorSuccess;
+          AXError lbl_sub_err = kAXErrorSuccess;
+          AXError lbl_id_err = kAXErrorSuccess;
+          NSString *lbl_role = ax_copy_string_strict(label_el, kAXRoleAttribute, &lbl_role_err) ?: @"";
+          NSString *lbl_sub = ax_copy_string_strict(label_el, kAXSubroleAttribute, &lbl_sub_err) ?: @"";
+          NSString *lbl_id = ax_copy_string_strict(label_el, kAXIdentifierAttribute, &lbl_id_err) ?: @"";
+          if (lbl_role_err == kAXErrorSuccess && ax_optional_string_ok(lbl_sub_err) && ax_optional_string_ok(lbl_id_err)
+              && !is_secure_control(lbl_role, lbl_sub, lbl_id)
+              && [lbl_role isEqualToString:@"AXStaticText"]
+              && !is_dynamic_or_reflected_static_text(lbl_id, lbl_role, lbl_sub)) {
+            static_label = ax_copy_string(label_el, kAXValueAttribute);
+          }
         }
+        CFRelease(title_ui_ref);
       }
-      CFRelease(title_ui_ref);
-    }
-    if (!editable_role && (static_label == nil || static_label.length == 0)) {
-      static_label = ax_copy_string(element, kAXTitleAttribute);
+      if (!editable_role && (static_label == nil || static_label.length == 0)) {
+        static_label = ax_copy_string(element, kAXTitleAttribute);
+      }
     }
     /* Never fall back to untrusted kAXDescriptionAttribute or editable kAXTitleAttribute (may carry dynamic/historical user data). */
 
     bool is_empty = true;
     char value_sha[65] = {0};
     char element_token[48] = {0};
+    id checked_obj = nil;
+    NSNumber *selected_obj = nil;
+    NSNumber *expanded_obj = nil;
 
     if (editable_role) {
       if (frame_ok) {
@@ -1783,6 +1950,57 @@ static void collect_controls_recursive_impl(
           value_sha[0] = '\0';
         }
       }
+    } else {
+      if ([role isEqualToString:@"AXCheckBox"] || [role isEqualToString:@"AXRadioButton"]) {
+        int64_t check_val = 0;
+        if (ax_copy_int_strict(element, kAXValueAttribute, &check_val)) {
+          if (check_val == 0) checked_obj = @NO;
+          else if (check_val == 1) checked_obj = @YES;
+          else if (check_val == 2) checked_obj = @"mixed";
+        }
+      }
+      if (row_or_tab || [role isEqualToString:@"AXRadioButton"]) {
+        bool sel = false;
+        if (ax_copy_bool_strict(element, CFSTR("AXSelected"), &sel)) {
+          selected_obj = sel ? @YES : @NO;
+        } else if (![role isEqualToString:@"AXRow"] && ![role isEqualToString:@"AXOutlineRow"]) {
+          int64_t tab_val = 0;
+          if (ax_copy_int_strict(element, kAXValueAttribute, &tab_val)) {
+            selected_obj = (tab_val == 1) ? @YES : @NO;
+          }
+        }
+      }
+      if ([role isEqualToString:@"AXDisclosureTriangle"]) {
+        bool exp = false;
+        if (ax_copy_bool_strict(element, CFSTR("AXExpanded"), &exp)) {
+          expanded_obj = exp ? @YES : @NO;
+        } else {
+          int64_t disc_val = 0;
+          if (ax_copy_int_strict(element, kAXValueAttribute, &disc_val)) {
+            expanded_obj = (disc_val == 1) ? @YES : @NO;
+          }
+        }
+      }
+      bool menu_guidance_only = [role isEqualToString:@"AXPopUpButton"] || [role isEqualToString:@"AXMenuButton"];
+      if (register_ui_controls && enabled && !menu_guidance_only && !is_secure_control(role, subrole, identifier)) {
+        register_observed_control(
+          target_pid,
+          proc_start_sec,
+          proc_start_usec,
+          window_index,
+          window_ref,
+          element,
+          window_title,
+          window_doc,
+          role,
+          identifier,
+          static_label ?: @"",
+          @"",
+          false,
+          element_token,
+          sizeof(element_token)
+        );
+      }
     }
 
     NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{
@@ -1802,6 +2020,18 @@ static void collect_controls_recursive_impl(
         @"height": @(frame.size.height),
       },
     }];
+    if (checked_obj != nil) {
+      entry[@"checked"] = checked_obj;
+    }
+    if (selected_obj != nil) {
+      entry[@"selected"] = selected_obj;
+    }
+    if (expanded_obj != nil) {
+      entry[@"expanded"] = expanded_obj;
+    }
+    if (inside_tab_group && row_or_tab) {
+      entry[@"insideTabGroup"] = @YES;
+    }
     if (editable && allow_edit_value_reads && value_sha[0] != '\0') {
       entry[@"localValueSha256"] = [NSString stringWithUTF8String:value_sha];
     }
@@ -1833,6 +2063,7 @@ static void collect_controls_recursive_impl(
         || [role isEqualToString:@"AXOutline"]
         || [role isEqualToString:@"AXTable"]
         || [role isEqualToString:@"AXList"];
+      bool child_inside_tab_group = [role isEqualToString:@"AXTabGroup"];
       for (CFIndex i = 0; i < cnt; i++) {
         if ((int)controls.count >= max_nodes || audit->nodes_visited >= max_nodes) {
           audit->enumeration_complete = false;
@@ -1857,11 +2088,15 @@ static void collect_controls_recursive_impl(
           max_nodes,
           allow_edit_value_reads,
           collect_visual_audit,
+          register_ui_controls,
           child_inside_list,
+          child_inside_tab_group,
           deadline_ns,
           allowed_roles,
           allowed_identifiers,
           allowed_rules_count,
+          ui_allowed_identifiers,
+          ui_allowed_identifiers_count,
           controls,
           mask_rects,
           visual_cues,
@@ -1886,7 +2121,65 @@ static void collect_controls_recursive_impl(
   }
 }
 
-static void collect_controls_recursive(
+static void collect_controls_recursive_p2(
+  AXUIElementRef element,
+  AXUIElementRef window_ref,
+  int32_t target_pid,
+  uint64_t proc_start_sec,
+  uint64_t proc_start_usec,
+  int window_index,
+  NSString *window_title,
+  NSString *window_doc,
+  int depth,
+  int max_nodes,
+  bool allow_edit_value_reads,
+  bool collect_visual_audit,
+  bool register_ui_controls,
+  uint64_t deadline_ns,
+  const char * const *allowed_roles,
+  const char * const *allowed_identifiers,
+  size_t allowed_rules_count,
+  const char * const *ui_allowed_identifiers,
+  size_t ui_allowed_identifiers_count,
+  NSMutableArray *controls,
+  NSMutableArray *mask_rects,
+  NSMutableArray *visual_cues,
+  NSMutableArray *visual_mask_rects,
+  AssistWindowVisualAudit *audit,
+  uint64_t *out_secure_reads_attempted
+) {
+  collect_controls_recursive_impl(
+    element,
+    window_ref,
+    target_pid,
+    proc_start_sec,
+    proc_start_usec,
+    window_index,
+    window_title,
+    window_doc,
+    depth,
+    max_nodes,
+    allow_edit_value_reads,
+    collect_visual_audit,
+    register_ui_controls,
+    false,
+    false,
+    deadline_ns,
+    allowed_roles,
+    allowed_identifiers,
+    allowed_rules_count,
+    ui_allowed_identifiers,
+    ui_allowed_identifiers_count,
+    controls,
+    mask_rects,
+    visual_cues,
+    visual_mask_rects,
+    audit,
+    out_secure_reads_attempted
+  );
+}
+
+__attribute__((unused)) static void collect_controls_recursive(
   AXUIElementRef element,
   AXUIElementRef window_ref,
   int32_t target_pid,
@@ -1910,7 +2203,7 @@ static void collect_controls_recursive(
   AssistWindowVisualAudit *audit,
   uint64_t *out_secure_reads_attempted
 ) {
-  collect_controls_recursive_impl(
+  collect_controls_recursive_p2(
     element,
     window_ref,
     target_pid,
@@ -1928,6 +2221,8 @@ static void collect_controls_recursive(
     allowed_roles,
     allowed_identifiers,
     allowed_rules_count,
+    NULL,
+    0,
     controls,
     mask_rects,
     visual_cues,
@@ -1937,18 +2232,21 @@ static void collect_controls_recursive(
   );
 }
 
-char *assist_collect_app_controls_scoped_visual_json(
+char *assist_collect_app_controls_scoped_visual_p2_json(
   int32_t target_pid,
   int32_t ax_timeout_ms,
   int32_t max_nodes,
   bool allow_edit_value_reads,
   bool collect_visual_audit,
+  bool register_ui_controls,
   uint64_t deadline_ns,
   const char * const *allowed_documents,
   size_t allowed_documents_count,
   const char * const *allowed_roles,
   const char * const *allowed_identifiers,
   size_t allowed_rules_count,
+  const char * const *ui_allowed_identifiers,
+  size_t ui_allowed_identifiers_count,
   uint64_t *out_secure_reads_attempted
 ) {
   if (out_secure_reads_attempted != NULL) *out_secure_reads_attempted = 0;
@@ -2102,7 +2400,7 @@ char *assist_collect_app_controls_scoped_visual_json(
         NSMutableArray *mask_rects = [NSMutableArray array];
         NSMutableArray *visual_cues = [NSMutableArray array];
         NSMutableArray *visual_mask_rects = [NSMutableArray array];
-        collect_controls_recursive(
+        collect_controls_recursive_p2(
           win,
           win,
           target_pid,
@@ -2115,10 +2413,13 @@ char *assist_collect_app_controls_scoped_visual_json(
           max_nodes,
           allow_edit_value_reads,
           collect_visual_audit,
+          register_ui_controls,
           deadline_ns,
           allowed_roles,
           allowed_identifiers,
           allowed_rules_count,
+          ui_allowed_identifiers,
+          ui_allowed_identifiers_count,
           controls,
           mask_rects,
           visual_cues,
@@ -2229,6 +2530,39 @@ char *assist_collect_app_controls_scoped_visual_json(
     }
     return json_object_to_cstr(rootObj);
   }
+}
+
+char *assist_collect_app_controls_scoped_visual_json(
+  int32_t target_pid,
+  int32_t ax_timeout_ms,
+  int32_t max_nodes,
+  bool allow_edit_value_reads,
+  bool collect_visual_audit,
+  uint64_t deadline_ns,
+  const char * const *allowed_documents,
+  size_t allowed_documents_count,
+  const char * const *allowed_roles,
+  const char * const *allowed_identifiers,
+  size_t allowed_rules_count,
+  uint64_t *out_secure_reads_attempted
+) {
+  return assist_collect_app_controls_scoped_visual_p2_json(
+    target_pid,
+    ax_timeout_ms,
+    max_nodes,
+    allow_edit_value_reads,
+    collect_visual_audit,
+    false,
+    deadline_ns,
+    allowed_documents,
+    allowed_documents_count,
+    allowed_roles,
+    allowed_identifiers,
+    allowed_rules_count,
+    NULL,
+    0,
+    out_secure_reads_attempted
+  );
 }
 
 char *assist_collect_app_controls_scoped_json(
@@ -2519,6 +2853,13 @@ AssistEditOutcome assist_execute_background_edit_with_token(
       &reg
     )) {
       snprintf(out_detail, out_detail_len, "control was not observed with write support in latest observation");
+      outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+    if (!is_supported_editable_role([NSString stringWithUTF8String:reg.role])) {
+      CFRelease(reg.window_ref);
+      CFRelease(reg.control_ref);
+      snprintf(out_detail, out_detail_len, "registered control token is not an editable text field");
       outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
       goto cleanup;
     }
@@ -2891,6 +3232,599 @@ AssistEditOutcome assist_execute_background_edit(
     out_detail,
     out_detail_len
   );
+}
+
+static bool ax_window_contains_identifier(
+  AXUIElementRef element,
+  NSString *target_id,
+  int depth,
+  bool require_enabled
+) {
+  if (element == NULL || target_id == nil || target_id.length == 0 || depth > 16) return false;
+  NSString *role = ax_copy_string(element, kAXRoleAttribute) ?: @"";
+  if (is_excluded_overlay_role(role)) return false;
+  NSString *subrole = ax_copy_string(element, kAXSubroleAttribute) ?: @"";
+  NSString *cid = ax_copy_string(element, kAXIdentifierAttribute) ?: @"";
+  if (is_secure_control(role, subrole, cid)) return false;
+  if ([cid isEqualToString:target_id]) {
+    if (!require_enabled || ax_copy_bool(element, kAXEnabledAttribute, true)) {
+      return true;
+    }
+  }
+  CFTypeRef children_ref = NULL;
+  if (AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children_ref) == kAXErrorSuccess && children_ref != NULL) {
+    bool found = false;
+    if (CFGetTypeID(children_ref) == CFArrayGetTypeID()) {
+      CFArrayRef arr = (CFArrayRef)children_ref;
+      CFIndex cnt = CFArrayGetCount(arr);
+      for (CFIndex i = 0; i < cnt && !found; i++) {
+        AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+        if (ax_window_contains_identifier(child, target_id, depth + 1, require_enabled)) {
+          found = true;
+        }
+      }
+    }
+    CFRelease(children_ref);
+    return found;
+  }
+  if (children_ref != NULL) CFRelease(children_ref);
+  return false;
+}
+
+static NSSet<NSNumber *> *collect_in_scope_window_ids(
+  int32_t target_pid,
+  AXUIElementRef app,
+  const char * const *allowed_documents,
+  size_t allowed_documents_count,
+  size_t *out_count
+) {
+  if (out_count != NULL) *out_count = 0;
+  NSMutableSet<NSNumber *> *ids = [NSMutableSet set];
+  CFTypeRef windows_ref = NULL;
+  if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &windows_ref) != kAXErrorSuccess
+      || windows_ref == NULL
+      || CFGetTypeID(windows_ref) != CFArrayGetTypeID()) {
+    if (windows_ref != NULL) CFRelease(windows_ref);
+    return ids;
+  }
+  CFArrayRef win_arr = (CFArrayRef)windows_ref;
+  CFIndex cnt = CFArrayGetCount(win_arr);
+  size_t matched = 0;
+  for (CFIndex i = 0; i < cnt; i++) {
+    AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(win_arr, i);
+    NSString *sub = ax_copy_string(win, kAXSubroleAttribute) ?: @"";
+    if (sub.length > 0 && ![sub isEqualToString:@"AXStandardWindow"]) continue;
+    bool minimized = false;
+    if (ax_copy_bool_strict(win, kAXMinimizedAttribute, &minimized) && minimized) continue;
+    NSString *raw_doc = ax_copy_string(win, kAXDocumentAttribute);
+    NSString *eff_doc = effective_window_document_identity(target_pid, win, raw_doc) ?: @"";
+    if (!document_matches_scope(eff_doc, allowed_documents, allowed_documents_count)) continue;
+    matched++;
+    uint32_t wid = ax_window_cg_id(win);
+    if (wid != 0) [ids addObject:@(wid)];
+  }
+  CFRelease(windows_ref);
+  if (out_count != NULL) *out_count = matched;
+  return ids;
+}
+
+static bool read_disclosure_expanded(AXUIElementRef control, bool *out_expanded, bool *out_used_value_attr) {
+  bool exp = false;
+  if (ax_copy_bool_strict(control, CFSTR("AXExpanded"), &exp)) {
+    if (out_expanded != NULL) *out_expanded = exp;
+    if (out_used_value_attr != NULL) *out_used_value_attr = false;
+    return true;
+  }
+  int64_t val = 0;
+  if (ax_copy_int_strict(control, kAXValueAttribute, &val)) {
+    if (out_expanded != NULL) *out_expanded = (val != 0);
+    if (out_used_value_attr != NULL) *out_used_value_attr = true;
+    return true;
+  }
+  return false;
+}
+
+static bool read_selectable_state(AXUIElementRef control, NSString *role, bool *out_selected) {
+  bool sel = false;
+  if (ax_copy_bool_strict(control, CFSTR("AXSelected"), &sel)) {
+    if (out_selected != NULL) *out_selected = sel;
+    return true;
+  }
+  if (![role isEqualToString:@"AXRow"] && ![role isEqualToString:@"AXOutlineRow"]) {
+    int64_t val = 0;
+    if (ax_copy_int_strict(control, kAXValueAttribute, &val)) {
+      if (out_selected != NULL) *out_selected = (val == 1);
+      return true;
+    }
+  }
+  return false;
+}
+
+AssistUiActionOutcome assist_execute_ui_action_with_token(
+  int32_t target_pid,
+  const char *element_token,
+  const char *control_identifier,
+  const char *control_title,
+  int32_t window_index,
+  const char *expected_window_title,
+  const char *expected_document,
+  AssistUiActionType action_type,
+  bool has_desired_checked,
+  bool desired_checked,
+  AssistUiExpectedEffect expected_effect,
+  const char *expected_target_identifier,
+  const char * const *allowed_documents,
+  size_t allowed_documents_count,
+  uint64_t expected_revocation_seq,
+  uint64_t ownership_deadline_ns,
+  bool require_observer_healthy,
+  int32_t input_quiet_ms,
+  int32_t ax_timeout_ms,
+  int32_t verify_timeout_ms,
+  char *out_detail,
+  size_t out_detail_len
+) {
+  (void)control_title;
+  bool expected_false = false;
+  if (!atomic_compare_exchange_strong(&g_edit_in_flight, &expected_false, true)) {
+    snprintf(out_detail, out_detail_len, "another desktop mutation is already in flight");
+    return ASSIST_UI_REFUSED_BEFORE_SUBMISSION;
+  }
+
+  AssistUiActionOutcome outcome = ASSIST_UI_REFUSED_BEFORE_SUBMISSION;
+  @autoreleasepool {
+    if (is_revoked(expected_revocation_seq)
+        || (ownership_deadline_ns > 0 && assist_monotonic_ns() >= ownership_deadline_ns)) {
+      if (ownership_deadline_ns > 0 && assist_monotonic_ns() >= ownership_deadline_ns) {
+        assist_observer_trigger_ownership_loss();
+      }
+      snprintf(out_detail, out_detail_len, "revoked, paused, or ownership deadline expired before UI action");
+      outcome = ASSIST_UI_REFUSED_REVOKED;
+      goto cleanup;
+    }
+
+    if (require_observer_healthy && !atomic_load(&g_tap_healthy)) {
+      snprintf(out_detail, out_detail_len, "input observer unhealthy; refusing UI action");
+      outcome = ASSIST_UI_REFUSED_REVOKED;
+      goto cleanup;
+    }
+
+    uint64_t last_input = atomic_load(&g_last_target_input_ns);
+    if (last_input > 0 && input_quiet_ms > 0) {
+      uint64_t elapsed_ns = assist_monotonic_ns() - last_input;
+      if (elapsed_ns < (uint64_t)input_quiet_ms * 1000000ULL) {
+        snprintf(out_detail, out_detail_len, "target app input arrived within inputQuietMs");
+        outcome = ASSIST_UI_REFUSED_QUIET_PERIOD;
+        goto cleanup;
+      }
+    }
+
+    if (!AXIsProcessTrusted() || target_pid <= 0 || element_token == NULL || element_token[0] == '\0') {
+      snprintf(out_detail, out_detail_len, "accessibility unavailable or missing element token");
+      outcome = ASSIST_UI_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+
+    AssistObservedControlEntry reg;
+    memset(&reg, 0, sizeof(reg));
+    if (!lookup_observed_control(
+      element_token,
+      target_pid,
+      window_index,
+      expected_window_title,
+      expected_document,
+      control_identifier,
+      &reg
+    )) {
+      snprintf(out_detail, out_detail_len, "control was not registered in latest observation");
+      outcome = ASSIST_UI_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+
+    AssistProcessInfo live_proc;
+    memset(&live_proc, 0, sizeof(live_proc));
+    if (!assist_get_process_info(target_pid, &live_proc)
+        || live_proc.start_sec != reg.proc_start_sec
+        || live_proc.start_usec != reg.proc_start_usec) {
+      CFRelease(reg.window_ref);
+      CFRelease(reg.control_ref);
+      snprintf(out_detail, out_detail_len, "target process instance changed before UI action");
+      outcome = ASSIST_UI_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+
+    NSString *reg_doc = [NSString stringWithUTF8String:reg.document];
+    if (!document_matches_scope(reg_doc, allowed_documents, allowed_documents_count)) {
+      CFRelease(reg.window_ref);
+      CFRelease(reg.control_ref);
+      snprintf(out_detail, out_detail_len, "target document is outside canonical allowedDocuments scope");
+      outcome = ASSIST_UI_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+
+    AXUIElementRef app = AXUIElementCreateApplication(target_pid);
+    AXUIElementSetMessagingTimeout(app, (float)(ax_timeout_ms > 0 ? ax_timeout_ms : 1000) / 1000.0f);
+
+    CFTypeRef windows_ref = NULL;
+    AXError err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &windows_ref);
+    if (err != kAXErrorSuccess || windows_ref == NULL || CFGetTypeID(windows_ref) != CFArrayGetTypeID()) {
+      if (windows_ref != NULL) CFRelease(windows_ref);
+      CFRelease(app);
+      CFRelease(reg.window_ref);
+      CFRelease(reg.control_ref);
+      snprintf(out_detail, out_detail_len, "failed to access target app windows (AXError %d)", (int)err);
+      outcome = ASSIST_UI_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+
+    CFArrayRef win_arr = (CFArrayRef)windows_ref;
+    AXUIElementRef win = resolve_exact_window(target_pid, win_arr, window_index, expected_window_title, expected_document, out_detail, out_detail_len);
+    CFRelease(windows_ref);
+    if (win == NULL || !CFEqual(win, reg.window_ref)) {
+      bool had_win = (win != NULL);
+      if (win != NULL) CFRelease(win);
+      CFRelease(app);
+      CFRelease(reg.window_ref);
+      CFRelease(reg.control_ref);
+      if (had_win) snprintf(out_detail, out_detail_len, "target window AX object identity changed");
+      outcome = ASSIST_UI_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+
+    NSString *raw_live_win_doc = ax_copy_string(win, kAXDocumentAttribute);
+    NSString *live_win_doc = effective_window_document_identity(target_pid, win, raw_live_win_doc) ?: @"";
+    if (!document_matches_scope(live_win_doc, allowed_documents, allowed_documents_count)) {
+      CFRelease(win);
+      CFRelease(app);
+      CFRelease(reg.window_ref);
+      CFRelease(reg.control_ref);
+      snprintf(out_detail, out_detail_len, "live window document is outside canonical allowedDocuments scope");
+      outcome = ASSIST_UI_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+
+    bool exact_control_present = ax_tree_contains_exact_element(win, reg.control_ref, 0);
+    if (!exact_control_present) {
+      CFRelease(win);
+      CFRelease(app);
+      CFRelease(reg.window_ref);
+      CFRelease(reg.control_ref);
+      snprintf(out_detail, out_detail_len, "target AX element identity changed before UI action");
+      outcome = ASSIST_UI_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+
+    AXUIElementRef control = (AXUIElementRef)CFRetain(reg.control_ref);
+    NSString *reg_role = [NSString stringWithUTF8String:reg.role];
+    NSString *reg_id = [NSString stringWithUTF8String:reg.identifier];
+    NSString *reg_label = [NSString stringWithUTF8String:reg.static_label];
+    CFRelease(reg.window_ref);
+    CFRelease(reg.control_ref);
+
+    AXUIElementSetMessagingTimeout(control, (float)(ax_timeout_ms > 0 ? ax_timeout_ms : 1000) / 1000.0f);
+
+    NSString *live_role = ax_copy_string(control, kAXRoleAttribute) ?: @"";
+    NSString *live_subrole = ax_copy_string(control, kAXSubroleAttribute) ?: @"";
+    NSString *live_id = ax_copy_string(control, kAXIdentifierAttribute) ?: @"";
+    NSString *live_title = ax_copy_string(control, kAXTitleAttribute) ?: @"";
+
+    if (is_secure_control(live_role, live_subrole, live_id)) {
+      CFRelease(control);
+      CFRelease(win);
+      CFRelease(app);
+      snprintf(out_detail, out_detail_len, "target control classified as secure");
+      outcome = ASSIST_UI_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+
+    /* Independent C-layer high-impact denylist firewall override (always overrides allowlist!). */
+    if (is_denylisted_high_impact_control(control, live_role, live_subrole, live_id, reg_label, live_title)) {
+      CFRelease(control);
+      CFRelease(win);
+      CFRelease(app);
+      snprintf(out_detail, out_detail_len, "control blocked by native high-impact denylist firewall");
+      outcome = ASSIST_UI_REFUSED_REQUIRES_USER_CLICK;
+      goto cleanup;
+    }
+
+    /* Detect post-observation control mutation (role, identifier, or static title changed!). */
+    bool row_like = [live_role isEqualToString:@"AXRow"] || [live_role isEqualToString:@"AXOutlineRow"] || [live_role isEqualToString:@"AXTab"];
+    if (![live_role isEqualToString:reg_role]
+        || ![live_id isEqualToString:reg_id]
+        || (!row_like && reg_label.length > 0 && live_title.length > 0 && ![live_title isEqualToString:reg_label])) {
+      CFRelease(control);
+      CFRelease(win);
+      CFRelease(app);
+      snprintf(out_detail, out_detail_len, "control identity or label changed after observation");
+      outcome = ASSIST_UI_REFUSED_REQUIRES_USER_CLICK;
+      goto cleanup;
+    }
+
+    bool enabled = false;
+    if (!ax_copy_bool_strict(control, kAXEnabledAttribute, &enabled) || !enabled) {
+      CFRelease(control);
+      CFRelease(win);
+      CFRelease(app);
+      snprintf(out_detail, out_detail_len, "target control is disabled or enabled state unreadable");
+      outcome = ASSIST_UI_REFUSED_PRECONDITION;
+      goto cleanup;
+    }
+
+    /* Action-specific preconditions & target-anchored pre-snapshots. */
+    bool pre_expanded = false;
+    bool pre_expanded_via_value = false;
+    NSSet<NSNumber *> *pre_window_ids = nil;
+    size_t pre_window_count = 0;
+    NSString *target_id_ns = (expected_target_identifier != NULL && expected_target_identifier[0] != '\0')
+      ? [NSString stringWithUTF8String:expected_target_identifier]
+      : @"";
+    bool use_selected_attr_write = false;
+
+    if (action_type == ASSIST_UI_ACTION_TOGGLE) {
+      if (![live_role isEqualToString:@"AXCheckBox"] || !has_desired_checked) {
+        CFRelease(control);
+        CFRelease(win);
+        CFRelease(app);
+        snprintf(out_detail, out_detail_len, "toggle requires AXCheckBox and desiredChecked");
+        outcome = ASSIST_UI_REFUSED_PRECONDITION;
+        goto cleanup;
+      }
+      int64_t cur_val = -1;
+      if (!ax_copy_int_strict(control, kAXValueAttribute, &cur_val) || (cur_val != 0 && cur_val != 1)) {
+        CFRelease(control);
+        CFRelease(win);
+        CFRelease(app);
+        snprintf(out_detail, out_detail_len, "checkbox is mixed or unreadable before toggle");
+        outcome = ASSIST_UI_REFUSED_PRECONDITION;
+        goto cleanup;
+      }
+      int64_t wanted = desired_checked ? 1 : 0;
+      if (cur_val == wanted) {
+        CFRelease(control);
+        CFRelease(win);
+        CFRelease(app);
+        snprintf(out_detail, out_detail_len, "checkbox already matches desiredChecked");
+        outcome = ASSIST_UI_REFUSED_PRECONDITION;
+        goto cleanup;
+      }
+    } else if (action_type == ASSIST_UI_ACTION_SELECT) {
+      bool is_row = [live_role isEqualToString:@"AXRow"] || [live_role isEqualToString:@"AXOutlineRow"];
+      bool is_radio_or_tab = [live_role isEqualToString:@"AXRadioButton"]
+        || [live_role isEqualToString:@"AXTab"]
+        || [live_role isEqualToString:@"AXButton"];
+      if (!is_row && !is_radio_or_tab) {
+        CFRelease(control);
+        CFRelease(win);
+        CFRelease(app);
+        snprintf(out_detail, out_detail_len, "select role is not eligible");
+        outcome = ASSIST_UI_REFUSED_PRECONDITION;
+        goto cleanup;
+      }
+      if ((is_row || [live_role isEqualToString:@"AXTab"]) && live_id.length == 0) {
+        CFRelease(control);
+        CFRelease(win);
+        CFRelease(app);
+        snprintf(out_detail, out_detail_len, "row/tab select requires a stable controlIdentifier");
+        outcome = ASSIST_UI_REFUSED_REQUIRES_USER_CLICK;
+        goto cleanup;
+      }
+      bool cur_sel = false;
+      if (!read_selectable_state(control, live_role, &cur_sel) || cur_sel) {
+        CFRelease(control);
+        CFRelease(win);
+        CFRelease(app);
+        snprintf(out_detail, out_detail_len, "selectable control is already selected or unreadable");
+        outcome = ASSIST_UI_REFUSED_PRECONDITION;
+        goto cleanup;
+      }
+      if (is_row) {
+        Boolean settable = false;
+        if (AXUIElementIsAttributeSettable(control, CFSTR("AXSelected"), &settable) != kAXErrorSuccess || !settable) {
+          CFRelease(control);
+          CFRelease(win);
+          CFRelease(app);
+          snprintf(out_detail, out_detail_len, "row kAXSelectedAttribute is not settable");
+          outcome = ASSIST_UI_REFUSED_PRECONDITION;
+          goto cleanup;
+        }
+        use_selected_attr_write = true;
+      }
+    } else if (action_type == ASSIST_UI_ACTION_PRESS) {
+      if (![live_role isEqualToString:@"AXButton"] && ![live_role isEqualToString:@"AXDisclosureTriangle"]) {
+        CFRelease(control);
+        CFRelease(win);
+        CFRelease(app);
+        snprintf(out_detail, out_detail_len, "press role is not eligible");
+        outcome = ASSIST_UI_REFUSED_REQUIRES_USER_CLICK;
+        goto cleanup;
+      }
+      if (expected_effect == ASSIST_UI_EFFECT_NONE) {
+        CFRelease(control);
+        CFRelease(win);
+        CFRelease(app);
+        snprintf(out_detail, out_detail_len, "press requires a target-anchored expectedEffect");
+        outcome = ASSIST_UI_REFUSED_PRECONDITION;
+        goto cleanup;
+      }
+      if (expected_effect == ASSIST_UI_EFFECT_DISCLOSURE_EXPANDED_FLIP) {
+        if (!read_disclosure_expanded(control, &pre_expanded, &pre_expanded_via_value)) {
+          CFRelease(control);
+          CFRelease(win);
+          CFRelease(app);
+          snprintf(out_detail, out_detail_len, "disclosure expanded attribute unreadable before press");
+          outcome = ASSIST_UI_REFUSED_PRECONDITION;
+          goto cleanup;
+        }
+      } else if (expected_effect == ASSIST_UI_EFFECT_IN_SCOPE_WINDOW_OPENED) {
+        pre_window_ids = collect_in_scope_window_ids(target_pid, app, allowed_documents, allowed_documents_count, &pre_window_count);
+      } else if (expected_effect == ASSIST_UI_EFFECT_TARGET_CONTROL_APPEARED) {
+        if (target_id_ns.length == 0 || ax_window_contains_identifier(win, target_id_ns, 0, false)) {
+          CFRelease(control);
+          CFRelease(win);
+          CFRelease(app);
+          snprintf(out_detail, out_detail_len, "expectedTargetIdentifier is missing or already present before press");
+          outcome = ASSIST_UI_REFUSED_PRECONDITION;
+          goto cleanup;
+        }
+      } else if (expected_effect == ASSIST_UI_EFFECT_TARGET_CONTROL_DISAPPEARED) {
+        if (target_id_ns.length > 0 && !ax_window_contains_identifier(win, target_id_ns, 0, false)) {
+          CFRelease(control);
+          CFRelease(win);
+          CFRelease(app);
+          snprintf(out_detail, out_detail_len, "expectedTargetIdentifier is already absent before press");
+          outcome = ASSIST_UI_REFUSED_PRECONDITION;
+          goto cleanup;
+        }
+      }
+    } else {
+      CFRelease(control);
+      CFRelease(win);
+      CFRelease(app);
+      snprintf(out_detail, out_detail_len, "unsupported UI action type");
+      outcome = ASSIST_UI_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+
+    if (is_revoked(expected_revocation_seq)
+        || (require_observer_healthy && !atomic_load(&g_tap_healthy))
+        || (ownership_deadline_ns > 0 && assist_monotonic_ns() >= ownership_deadline_ns)) {
+      if (ownership_deadline_ns > 0 && assist_monotonic_ns() >= ownership_deadline_ns) {
+        assist_observer_trigger_ownership_loss();
+      }
+      CFRelease(control);
+      CFRelease(win);
+      CFRelease(app);
+      snprintf(out_detail, out_detail_len, "revoked or ownership deadline expired at atomic UI action submission point");
+      outcome = ASSIST_UI_REFUSED_REVOKED;
+      goto cleanup;
+    }
+
+    uint64_t verify_budget_ns = (uint64_t)(verify_timeout_ms > 0 ? verify_timeout_ms : 1500) * 1000000ULL;
+    uint64_t verify_deadline_ns = assist_monotonic_ns() + verify_budget_ns;
+    uint64_t deadline_ns = (ownership_deadline_ns > 0 && ownership_deadline_ns < verify_deadline_ns)
+      ? ownership_deadline_ns
+      : verify_deadline_ns;
+
+    /* Submit mutation via Accessibility API only (zero CGEventPost or raw coordinate clicks). */
+    AXError act_err = use_selected_attr_write
+      ? AXUIElementSetAttributeValue(control, CFSTR("AXSelected"), kCFBooleanTrue)
+      : AXUIElementPerformAction(control, kAXPressAction);
+    if (act_err != kAXErrorSuccess) {
+      CFRelease(control);
+      CFRelease(win);
+      CFRelease(app);
+      snprintf(out_detail, out_detail_len, "AX UI action returned AXError %d", (int)act_err);
+      outcome = ASSIST_UI_AX_ERROR;
+      goto cleanup;
+    }
+
+    /* Poll for the target-anchored postcondition until deadline_ns. Bare kAXErrorSuccess NEVER verifies! */
+    bool verified = false;
+    while (true) {
+      if (is_revoked(expected_revocation_seq)) {
+        snprintf(out_detail, out_detail_len, "revoked while verifying UI action postcondition");
+        outcome = ASSIST_UI_REVOKED_AFTER_SUBMISSION;
+        break;
+      }
+
+      if (action_type == ASSIST_UI_ACTION_TOGGLE) {
+        int64_t post_val = -1;
+        if (ax_copy_int_strict(control, kAXValueAttribute, &post_val)
+            && post_val == (desired_checked ? 1 : 0)) {
+          verified = true;
+          snprintf(out_detail, out_detail_len, "checkbox state verified as %s", desired_checked ? "checked" : "unchecked");
+          break;
+        }
+      } else if (action_type == ASSIST_UI_ACTION_SELECT) {
+        bool post_sel = false;
+        if (read_selectable_state(control, live_role, &post_sel) && post_sel) {
+          verified = true;
+          snprintf(out_detail, out_detail_len, "control selection verified");
+          break;
+        }
+      } else if (action_type == ASSIST_UI_ACTION_PRESS) {
+        if (expected_effect == ASSIST_UI_EFFECT_DISCLOSURE_EXPANDED_FLIP) {
+          bool post_exp = pre_expanded;
+          bool ok_read = pre_expanded_via_value
+            ? false
+            : ax_copy_bool_strict(control, CFSTR("AXExpanded"), &post_exp);
+          if (!ok_read) {
+            int64_t val = 0;
+            if (ax_copy_int_strict(control, kAXValueAttribute, &val)) {
+              post_exp = (val != 0);
+              ok_read = true;
+            }
+          }
+          if (ok_read && post_exp != pre_expanded) {
+            verified = true;
+            snprintf(out_detail, out_detail_len, "disclosure expanded state flipped");
+            break;
+          }
+        } else if (expected_effect == ASSIST_UI_EFFECT_IN_SCOPE_WINDOW_OPENED) {
+          size_t post_count = 0;
+          NSSet<NSNumber *> *post_ids = collect_in_scope_window_ids(target_pid, app, allowed_documents, allowed_documents_count, &post_count);
+          bool opened = false;
+          for (NSNumber *wid in post_ids) {
+            if (![pre_window_ids containsObject:wid]) {
+              opened = true;
+              break;
+            }
+          }
+          if (!opened && post_ids.count == 0 && post_count > pre_window_count) {
+            opened = true;
+          }
+          if (opened) {
+            verified = true;
+            snprintf(out_detail, out_detail_len, "new in-scope target window appeared");
+            break;
+          }
+        } else if (expected_effect == ASSIST_UI_EFFECT_TARGET_CONTROL_APPEARED) {
+          if (ax_window_contains_identifier(win, target_id_ns, 0, true)) {
+            verified = true;
+            snprintf(out_detail, out_detail_len, "expected target control appeared and is enabled");
+            break;
+          }
+        } else if (expected_effect == ASSIST_UI_EFFECT_TARGET_CONTROL_DISAPPEARED) {
+          bool sheet_err = false;
+          bool has_sheet = ax_window_has_sheets(win, &sheet_err);
+          if (has_sheet || sheet_err) {
+            snprintf(out_detail, out_detail_len, "press spawned a modal sheet; postcondition not verified");
+            outcome = ASSIST_UI_VERIFY_TIMEOUT;
+            break;
+          }
+          bool gone = target_id_ns.length > 0
+            ? !ax_window_contains_identifier(win, target_id_ns, 0, false)
+            : !ax_tree_contains_exact_element(win, control, 0);
+          if (gone) {
+            verified = true;
+            snprintf(out_detail, out_detail_len, "expected target control disappeared without modal sheet");
+            break;
+          }
+        }
+      }
+
+      if (assist_monotonic_ns() >= deadline_ns) {
+        if (ownership_deadline_ns > 0 && assist_monotonic_ns() >= ownership_deadline_ns) {
+          assist_observer_trigger_ownership_loss();
+        }
+        snprintf(out_detail, out_detail_len, "UI action postcondition did not verify before timeout");
+        outcome = ASSIST_UI_VERIFY_TIMEOUT;
+        break;
+      }
+      usleep(25000);
+    }
+
+    CFRelease(control);
+    CFRelease(win);
+    CFRelease(app);
+    if (verified) {
+      outcome = ASSIST_UI_VERIFIED;
+    }
+  }
+
+cleanup:
+  atomic_store(&g_edit_in_flight, false);
+  return outcome;
 }
 
 bool assist_recovery_read_field(

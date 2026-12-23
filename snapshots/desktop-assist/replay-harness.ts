@@ -379,6 +379,7 @@ export async function runDesktopAssistReplayScenario(options: {
   readonly helper: AssistHelperBridge
   readonly turnProvider: (turnIndex: number, liveRequestBody: string) => RecordedModelTurn
   readonly onRuntimeReady?: (runtime: DesktopAssistRuntime) => void
+  readonly onTaskControlReady?: Parameters<typeof runSealedAssistWorkerSession>[0]['onTaskControlReady']
   readonly onBeforeConfirmTeardown?: (dshHome: string, sessionId: string) => Promise<void> | void
   readonly onBeforeCleanup?: (dshHome: string, rawSessionLog: string) => Promise<void> | void
   readonly checkReadOnlyBeforeConfirm?: boolean
@@ -488,6 +489,7 @@ export async function runDesktopAssistReplayScenario(options: {
       },
       helper: options.helper,
       ...(options.onRuntimeReady === undefined ? {} : { onRuntimeReady: options.onRuntimeReady }),
+      ...(options.onTaskControlReady === undefined ? {} : { onTaskControlReady: options.onTaskControlReady }),
       onBeforeConfirmTeardown: async () => {
         if (options.checkReadOnlyBeforeConfirm) {
           reopenBeforeConfirm = await verifyReadOnlyReopen(home, options.sessionId)

@@ -93,6 +93,32 @@ typedef enum {
 } AssistEditOutcome;
 
 typedef enum {
+  ASSIST_UI_ACTION_PRESS = 1,
+  ASSIST_UI_ACTION_TOGGLE = 2,
+  ASSIST_UI_ACTION_SELECT = 3,
+} AssistUiActionType;
+
+typedef enum {
+  ASSIST_UI_EFFECT_NONE = 0,
+  ASSIST_UI_EFFECT_DISCLOSURE_EXPANDED_FLIP = 1,
+  ASSIST_UI_EFFECT_IN_SCOPE_WINDOW_OPENED = 2,
+  ASSIST_UI_EFFECT_TARGET_CONTROL_APPEARED = 3,
+  ASSIST_UI_EFFECT_TARGET_CONTROL_DISAPPEARED = 4,
+} AssistUiExpectedEffect;
+
+typedef enum {
+  ASSIST_UI_REFUSED_BEFORE_SUBMISSION = 0,
+  ASSIST_UI_REFUSED_REQUIRES_USER_CLICK = 1,
+  ASSIST_UI_REFUSED_QUIET_PERIOD = 2,
+  ASSIST_UI_REFUSED_PRECONDITION = 3,
+  ASSIST_UI_REFUSED_REVOKED = 4,
+  ASSIST_UI_VERIFIED = 5,
+  ASSIST_UI_VERIFY_TIMEOUT = 6,
+  ASSIST_UI_REVOKED_AFTER_SUBMISSION = 7,
+  ASSIST_UI_AX_ERROR = 8,
+} AssistUiActionOutcome;
+
+typedef enum {
   ASSIST_PAUSE_ORIGIN_NONE = 0,
   ASSIST_PAUSE_ORIGIN_OBSERVER = 1,
   ASSIST_PAUSE_ORIGIN_TAKEOVER = 2,
@@ -310,6 +336,49 @@ char *assist_collect_app_controls_scoped_visual_json(
   const char * const *allowed_identifiers,
   size_t allowed_rules_count,
   uint64_t *out_secure_reads_attempted
+);
+
+char *assist_collect_app_controls_scoped_visual_p2_json(
+  int32_t target_pid,
+  int32_t ax_timeout_ms,
+  int32_t max_nodes,
+  bool allow_edit_value_reads,
+  bool collect_visual_audit,
+  bool register_ui_controls,
+  uint64_t deadline_ns,
+  const char * const *allowed_documents,
+  size_t allowed_documents_count,
+  const char * const *allowed_roles,
+  const char * const *allowed_identifiers,
+  size_t allowed_rules_count,
+  const char * const *ui_allowed_identifiers,
+  size_t ui_allowed_identifiers_count,
+  uint64_t *out_secure_reads_attempted
+);
+
+AssistUiActionOutcome assist_execute_ui_action_with_token(
+  int32_t target_pid,
+  const char *element_token,
+  const char *control_identifier,
+  const char *control_title,
+  int32_t window_index,
+  const char *expected_window_title,
+  const char *expected_document,
+  AssistUiActionType action_type,
+  bool has_desired_checked,
+  bool desired_checked,
+  AssistUiExpectedEffect expected_effect,
+  const char *expected_target_identifier,
+  const char * const *allowed_documents,
+  size_t allowed_documents_count,
+  uint64_t expected_revocation_seq,
+  uint64_t ownership_deadline_ns,
+  bool require_observer_healthy,
+  int32_t input_quiet_ms,
+  int32_t ax_timeout_ms,
+  int32_t verify_timeout_ms,
+  char *out_detail,
+  size_t out_detail_len
 );
 
 AssistEditOutcome assist_execute_background_edit(

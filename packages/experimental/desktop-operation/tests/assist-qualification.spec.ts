@@ -1733,7 +1733,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
           mode: 'edit' as const,
           teardownConfirmed: true,
-          schemaRevision: 3,
+          schemaRevision: 4,
         }],
         actions: [],
         standaloneRecoveryActions: [],
@@ -3697,7 +3697,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         status: 'ok', unitVersion: 3,
         tasks: Array.from({ length: 10 }, (_, i) => ({
           sessionId: `tcc_sess_${String(i + 1)}`, createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
-          mode: 'guide' as const, teardownConfirmed: true, schemaRevision: 3,
+          mode: 'guide' as const, teardownConfirmed: true, schemaRevision: 4,
         })),
         actions: [], standaloneRecoveryActions: [],
       }),
@@ -3908,7 +3908,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         status: 'ok', unitVersion: 3,
         tasks: [{
           sessionId: 'g4_sess_1', createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
-          mode: 'edit', teardownConfirmed: true, schemaRevision: 3,
+          mode: 'edit', teardownConfirmed: true, schemaRevision: 4,
         }],
         actions: [], standaloneRecoveryActions: [],
       }),
@@ -4003,7 +4003,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
             status: 'ok', unitVersion: 3,
             tasks: [{
               sessionId: 'g5_sess_1', createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
-              mode: 'guide', teardownConfirmed: true, schemaRevision: 3,
+              mode: 'guide', teardownConfirmed: true, schemaRevision: 4,
             }],
             actions: [], standaloneRecoveryActions: [],
           }),
@@ -4126,7 +4126,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           status: 'ok', unitVersion: 3,
           tasks: Array.from({ length: 10 }, (_, i) => ({
             sessionId: `g6_sess_${String(i + 1)}`, createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
-            mode: 'edit' as const, teardownConfirmed: true, schemaRevision: 3,
+            mode: 'edit' as const, teardownConfirmed: true, schemaRevision: 4,
           })),
           actions: [], standaloneRecoveryActions: [],
         }),
@@ -4231,7 +4231,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           status: 'ok', unitVersion: 3,
           tasks: [{
             sessionId: 'ug6_sess', createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
-            mode: 'edit', teardownConfirmed: true, schemaRevision: 3,
+            mode: 'edit', teardownConfirmed: true, schemaRevision: 4,
           }],
           actions: [], standaloneRecoveryActions: [],
         }),
@@ -4887,7 +4887,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           status: 'ok', unitVersion: 3,
           tasks: [{
             sessionId: 'big_sess_1', createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
-            mode: 'guide', teardownConfirmed: true, schemaRevision: 3,
+            mode: 'guide', teardownConfirmed: true, schemaRevision: 4,
           }],
           actions: [], standaloneRecoveryActions: [],
         }),

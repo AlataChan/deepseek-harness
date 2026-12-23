@@ -1459,4 +1459,257 @@ rl.on('line', (line) => {
     expect(receivedEvents).toContain('control:barge_in_pause')
     expect(receivedEvents).toContain('control:resume')
   }, 15_000)
+
+  it('exercises createAsyncSocketHelperBridge.performUiAction (all 9 outcome codes + malformed) and worker perform_ui_action tool', async () => {
+    const { fd, helperEnd } = createVirtualSocketPair()
+    const workerSeq = new MonotonicChannelSequencer(2n, 1n)
+    const helperSeq = new MonotonicChannelSequencer(1n, 2n)
+    const bridge = createAsyncSocketHelperBridge(fd, workerSeq)
+
+    const frames: Array<{ readonly payload: Buffer }> = []
+    const waiters: Array<(f: { readonly payload: Buffer }) => void> = []
+    let buf = Buffer.alloc(0)
+    helperEnd.on('data', (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk])
+      while (buf.length >= ASSIST_FRAME_HEADER_SIZE) {
+        const hdr = helperSeq.acceptHeader(buf.subarray(0, ASSIST_FRAME_HEADER_SIZE))
+        if (buf.length < ASSIST_FRAME_HEADER_SIZE + hdr.payloadLength) break
+        const payload = buf.subarray(ASSIST_FRAME_HEADER_SIZE, ASSIST_FRAME_HEADER_SIZE + hdr.payloadLength)
+        buf = buf.subarray(ASSIST_FRAME_HEADER_SIZE + hdr.payloadLength)
+        const w = waiters.shift()
+        if (w !== undefined) w({ payload })
+        else frames.push({ payload })
+      }
+    })
+    const nextWorkerReq = (): Promise<Record<string, unknown>> => new Promise((res) => {
+      const f = frames.shift()
+      if (f !== undefined) {
+        res(JSON.parse(f.payload.toString('utf8')) as Record<string, unknown>)
+        return
+      }
+      waiters.push((fr) => { res(JSON.parse(fr.payload.toString('utf8')) as Record<string, unknown>) })
+    })
+    const sendHelperReply = (obj: Record<string, unknown>): void => {
+      helperEnd.write(helperSeq.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify(obj), 'utf8')))
+    }
+
+    const expectedOutcomes = [
+      'refused-before-submission',
+      'refused-requires-user-click',
+      'refused-quiet-period',
+      'refused-precondition',
+      'refused-revoked',
+      'verified',
+      'verify-timeout',
+      'revoked-after-submission',
+      'ax-error',
+    ] as const
+    const baseInput = {
+      targetPid: 101,
+      windowIndex: 0,
+      expectedWindowTitle: 'Notes',
+      expectedDocument: 'file:///tmp/n.txt',
+      controlIdentifier: 'cb-1',
+      controlTitle: 'Opt in',
+      controlRole: 'AXCheckBox',
+      action: 'toggle' as const,
+      expectedRevocationSeq: 1,
+    }
+    for (let code = 0; code <= 8; code += 1) {
+      const p = bridge.performUiAction!({
+        ...baseInput,
+        ...(code === 0 ? { elementToken: 'el_0', desiredChecked: true } : {}),
+      })
+      const req = await nextWorkerReq()
+      expect(req.op).toBe('perform_ui_action')
+      sendHelperReply({
+        requestId: req.requestId,
+        ok: code === 5,
+        outcome: code,
+        ...(code === 0 ? {} : { detail: `code-${String(code)}` }),
+      })
+      expect(await p).toEqual({
+        outcome: expectedOutcomes[code],
+        detail: code === 0 ? '' : `code-${String(code)}`,
+      })
+    }
+    /* Contradictory ok=false with outcome=5 and out-of-range outcome=99 fall back to ax-error. */
+    const contraP = bridge.performUiAction!(baseInput)
+    const contraReq = await nextWorkerReq()
+    sendHelperReply({ requestId: contraReq.requestId, ok: false, outcome: 5, detail: 'contra' })
+    expect(await contraP).toEqual({ outcome: 'ax-error', detail: 'contra' })
+
+    const invalidP = bridge.performUiAction!(baseInput)
+    const invalidReq = await nextWorkerReq()
+    sendHelperReply({ requestId: invalidReq.requestId, ok: false, outcome: 99 })
+    expect(await invalidP).toEqual({ outcome: 'ax-error', detail: 'malformed or contradictory helper UI action reply' })
+    bridge.close()
+    helperEnd.destroy()
+
+    /* End-to-end worker session executing observe_app -> perform_ui_action (toggle + press) with uiActionsEnabled: true. */
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-p2c-worker-ui-'))
+    tempDirs.push(dir)
+    const dshHome = join(dir, 'dsh-home')
+    await mkdir(dshHome, { recursive: true })
+    await writeFile(join(dshHome, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n', 'utf8')
+    await writeFile(
+      join(dshHome, '.credentials.yaml'),
+      'version: 1\nrefs:\n  DEEPSEEK_API_KEY: sk-test-p2c\n',
+      { mode: 0o600 },
+    )
+
+    let reqCount = 0
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      let body = ''
+      req.on('data', (chunk: Buffer) => { body += chunk.toString('utf8') })
+      req.on('end', () => {
+        reqCount += 1
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        if (reqCount === 1) {
+          res.write('event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"deepseek-flash","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}\n\n')
+          res.write('event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"observe_app","input":{}}}\n\n')
+          res.write('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n')
+          res.write('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}\n\n')
+          res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+        } else if (reqCount === 2) {
+          const refMatch = /\\?"controlRef\\?":\\?"([^\\"]+)\\?"/.exec(body)
+          const observedRef = refMatch?.[1] ?? 'ctrl_missing'
+          const toolInput = JSON.stringify({ controlRef: observedRef, action: 'toggle', desiredChecked: true })
+          res.write('event: message_start\ndata: {"type":"message_start","message":{"id":"m2","type":"message","role":"assistant","model":"deepseek-flash","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}\n\n')
+          res.write('event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_2","name":"perform_ui_action","input":{}}}\n\n')
+          res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: toolInput } })}\n\n`)
+          res.write('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n')
+          res.write('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}\n\n')
+          res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+        } else {
+          res.write('event: message_start\ndata: {"type":"message_start","message":{"id":"m3","type":"message","role":"assistant","model":"deepseek-flash","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}\n\n')
+          res.write('event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Checked the option."}}\n\n')
+          res.write('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n')
+          res.write('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}\n\n')
+          res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+        }
+        res.end()
+      })
+    })
+    await new Promise<void>((r) => { server.listen(0, '127.0.0.1', () => { r() }) })
+    const addr = server.address()
+    const port = typeof addr === 'object' && addr !== null ? addr.port : 0
+    const endpointUrl = `http://127.0.0.1:${String(port)}/v1/messages`
+
+    try {
+      const policy = resolveAssistPolicyConfig({
+        guideEnabled: true,
+        editEnabled: true,
+        multiTurnEnabled: true,
+        uiActionsEnabled: true,
+        idleFollowupTimeoutMs: 5_000,
+        editAllowlist: [{
+          bundleId: 'com.apple.Notes',
+          signingTeam: 'apple',
+          minVersion: '1.0',
+          maxVersion: '9.0',
+          controlRole: 'AXTextArea',
+        }],
+        uiActionAllowlist: [{
+          bundleId: 'com.apple.Notes',
+          signingTeam: 'apple',
+          minVersion: '1.0',
+          maxVersion: '9.0',
+          action: 'toggle',
+          controlRole: 'AXCheckBox',
+          match: { controlIdentifier: 'opt-cb' },
+        }],
+        approvedRoutes: [{
+          providerId: ASSIST_APPROVED_PROVIDER_ID,
+          modelId: ASSIST_APPROVED_MODEL_ID,
+          endpointUrl,
+          adapterId: ASSIST_APPROVED_ADAPTER_ID,
+          credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+          allowLoopbackHttp: true,
+        }],
+      })
+      const route = deriveVerifiedRoute(policy, {
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        preferTextOnly: true,
+      }).route
+      const taskText = 'Check the option'
+      const ticket: AssistLaunchTicket = {
+        ticketId: 't_p2c_ui',
+        issuedAtMs: Date.now(),
+        taskText,
+        taskTextDigest: createHash('sha256').update(taskText, 'utf8').digest('hex'),
+        mode: 'edit',
+        targetPid: 2222,
+        targetBundleId: 'com.apple.Notes',
+        targetSigningTeam: 'apple',
+        targetVersion: '4.0',
+        appDisplayName: 'Notes',
+        imagePolicy: 'text-only',
+        route,
+        observerHealthy: true,
+        channelAuthDigest: 'a'.repeat(64),
+      }
+      const uiActionCalls: unknown[] = []
+      let completedSummary = ''
+      let liveRt: DesktopAssistRuntime | undefined
+      const helper: AssistHelperBridge = {
+        async observeApp() {
+          return {
+            ok: true,
+            revocationSeq: 1,
+            secureReadsAttempted: 0,
+            windows: [{
+              windowIndex: 0,
+              title: 'Notes',
+              document: 'file:///tmp/notes.txt',
+              controls: [{
+                windowIndex: 0,
+                role: 'AXCheckBox',
+                identifier: 'opt-cb',
+                staticLabel: 'Opt in',
+                enabled: true,
+                focused: false,
+                editable: false,
+                isEmpty: true,
+                checked: false,
+                elementToken: 'el_cb',
+              }],
+            }],
+          }
+        },
+        async pointToControl() {
+          return { ok: true, fallbackToText: false, detail: 'ok' }
+        },
+        async proposeEdit() {
+          return { outcome: 'verified', detail: 'ok' }
+        },
+        async performUiAction(input) {
+          uiActionCalls.push(input)
+          return { outcome: 'verified', detail: 'checked' }
+        },
+        async notifyTurnCompleted(input) {
+          completedSummary = input.summary
+          setTimeout(() => {
+            liveRt?.revokeAndTerminate({ markTeardownConfirmed: true })
+          }, 15)
+        },
+      }
+
+      const res = await runSealedAssistWorkerSession({
+        dshHome,
+        sessionId: 'sess_p2c_worker_ui',
+        agentId: 'agent_p2c_ui',
+        policy,
+        ticket,
+        helper,
+        onRuntimeReady: (rt) => { liveRt = rt },
+      })
+      expect(res.outcome).toBe('aborted')
+      expect(completedSummary).toContain('Checked the option.')
+      expect(uiActionCalls).toHaveLength(1)
+    } finally {
+      server.close()
+    }
+  }, 15_000)
 })

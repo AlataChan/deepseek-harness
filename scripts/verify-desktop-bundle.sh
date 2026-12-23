@@ -1334,7 +1334,7 @@ if [[ "${OPERATOR_READINESS:-false}" == "true" ]]; then
   else
     bad "Operator-readiness sealed policy or disposable fixture verification failed"
   fi
-elif [[ "$PILOT_POLICY_ARG" == 1 ]]; then
+elif [[ "${PILOT_POLICY_ARG:-0}" == 1 ]]; then
   head_ "Checking sealed internal pilot assist policy (arm64 internal only, zero diagnostic residue)"
   if node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" verify-pilot-bundle "$APP" >/dev/null; then
     ok "Internal pilot assist sealed policy verified with zero operator-readiness diagnostic residue"

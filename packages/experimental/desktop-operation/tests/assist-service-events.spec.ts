@@ -271,7 +271,7 @@ describe('assist-service document scope canonicalization, managed credentials, a
       appDisplayName: 'Training App',
       mode: 'guide',
       teardownConfirmed: false,
-      schemaRevision: 3,
+      schemaRevision: 4,
     })
     expect(policy.evaluateHeader(baseHeader)).toEqual({ visible: false, readOnly: true })
 
@@ -282,7 +282,7 @@ describe('assist-service document scope canonicalization, managed credentials, a
       appDisplayName: 'Training App',
       mode: 'guide',
       teardownConfirmed: true,
-      schemaRevision: 3,
+      schemaRevision: 4,
     })
     expect(policy.evaluateHeader(baseHeader)).toEqual({ visible: false, readOnly: true })
 
@@ -293,7 +293,7 @@ describe('assist-service document scope canonicalization, managed credentials, a
       appDisplayName: 'Training App',
       mode: 'guide',
       teardownConfirmed: true,
-      schemaRevision: 3,
+      schemaRevision: 4,
     })
     expect(policy.evaluateHeader(baseHeader)).toEqual({
       visible: true,

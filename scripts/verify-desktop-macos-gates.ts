@@ -1161,7 +1161,7 @@ export function verifyPayloadAbsence(
     for (const entry of readdirSync(dir).sort()) {
       const full = join(dir, entry)
       const st = lstatSync(full)
-      if (entry === 'cua-driver' || entry === 'cua-driver.exe') {
+      if ((entry === 'cua-driver' || entry === 'cua-driver.exe') && !st.isDirectory()) {
         foundCuaBins.push(full)
       }
       if (entry === 'octopus-assist-helper' || entry === 'octopus-assist-diagnostic-fixture') {
@@ -1964,8 +1964,8 @@ async function runCli(argv: readonly string[]): Promise<void> {
     const manifestPath = join(root, 'Contents/Resources/resources/assist/manifest.json')
     const raw: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
     if (!isPlainRecord(raw)) throw new Error(`Invalid pilot assist manifest.json: ${manifestPath}`)
-    if (raw.sealedPilotProfile !== 'p1-internal-pilot-v1') {
-      throw new Error(`Expected sealedPilotProfile=p1-internal-pilot-v1 in ${manifestPath}`)
+    if (raw.sealedPilotProfile !== 'p1-internal-pilot-v1' && raw.sealedPilotProfile !== 'p2-internal-pilot-v1') {
+      throw new Error(`Expected sealedPilotProfile=p2-internal-pilot-v1 (or p1-internal-pilot-v1) in ${manifestPath}`)
     }
     if ('sealedDiagnosticProfile' in raw || 'sealedDiagnosticPolicy' in raw) {
       throw new Error(`Pilot bundle must not contain operator-readiness diagnostic profile keys (${manifestPath})`)

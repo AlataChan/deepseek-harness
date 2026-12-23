@@ -314,10 +314,8 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
       get: (k: string) => (k === 'sessions' ? sessionsPlain : baseCtx.get(k)),
     } as never as ClientContext
     const dPlain2 = registerAssistUi(plainCtx, remote)
-    const lastEntry = injectedCallbacks.at(-5)
-    if (typeof lastEntry?.isViewingAssistHistory === 'function') {
-      expect((lastEntry.isViewingAssistHistory as () => boolean)()).toBe(false)
-    }
+    const lastEntry = injectedCallbacks.findLast(cb => typeof cb.isViewingAssistHistory === 'function')
+    expect((lastEntry?.isViewingAssistHistory as () => boolean)()).toBe(false)
     dPlain2()
 
     const sessionsEmpty = {
@@ -332,14 +330,10 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
       ),
     } as never as ClientContext
     const dEmpty = registerAssistUi(emptyCtx, remote)
-    const lastModalCb = injectedCallbacks.at(-4)
-    if (typeof lastModalCb?.onOpenSessionHistory === 'function') {
-      ;(lastModalCb.onOpenSessionHistory as (id: string) => void)('s-idle')
-    }
-    const lastCard = injectedCallbacks.at(-1)
-    if (typeof lastCard?.getActiveSessionId === 'function') {
-      expect((lastCard.getActiveSessionId as () => string | undefined)()).toBeUndefined()
-    }
+    const lastModalCb = injectedCallbacks.findLast(cb => typeof cb.onOpenSessionHistory === 'function')
+    ;(lastModalCb?.onOpenSessionHistory as (id: string) => void)('s-idle')
+    const lastCard = injectedCallbacks.findLast(cb => typeof cb.getActiveSessionId === 'function')
+    expect((lastCard?.getActiveSessionId as () => string | undefined)()).toBeUndefined()
     dEmpty()
 
     expect(registeredSlots.slice(0, 6)).toEqual([
@@ -648,11 +642,13 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     })
 
     /* Verify remaining durable outcome badge mappings. */
-    const outcomes: ReadonlyArray<[AssistClientRecoveryOutcome, string]> = [
+    const outcomes: ReadonlyArray<[AssistClientRecoveryOutcome | 'refused-requires-user-click', string]> = [
       ['verified', en['tool.outcome.verified']],
       ['verified-cancelled', en['tool.outcome.verifiedCancelled']],
       ['verified-unavailable', en['tool.outcome.verifiedUnavailable']],
       ['not-submitted', en['tool.outcome.notSubmitted']],
+      ['requires-user-click', en['tool.outcome.requiresUserClick']],
+      ['refused-requires-user-click', en['tool.outcome.requiresUserClick']],
       ['rejected', en['tool.outcome.rejected']],
     ]
     for (const [outcome, expectedLabel] of outcomes) {
@@ -670,6 +666,20 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
       )
       expect(screen.getByText(expectedLabel)).toBeTruthy()
     }
+    /* Also cover parsed.status fallback (without parsed.outcome) used by perform_ui_action. */
+    rerender(
+      <TestToolCard
+        phase="result"
+        toolName="perform_ui_action"
+        block={resultBlock(JSON.stringify({ status: 'requires-user-click' }))}
+        useDisclosure={() => disclosure(false)}
+        loadImage={loadImage}
+        source={createAssistSource(remote)}
+        getActiveSessionId={() => undefined}
+        t={tEn}
+      />,
+    )
+    expect(screen.getByText(en['tool.outcome.requiresUserClick'])).toBeTruthy()
   })
 
   it('covers assist-source error/dispose/fallback paths, mount rollback/apply, and composer activeRun tooltip', async () => {

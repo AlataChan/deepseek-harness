@@ -216,15 +216,25 @@ describe('excluded-baseline and download-prep payload absence checks (audit25 fi
   it('passes clean excluded-baseline and fails closed on any stale cua-driver or assist file/symlink', () => {
     const root = makeTempDir('absence-baseline-')
     const cleanApp = createSyntheticApp(root, { includeCua: false, includeAssist: false })
+    const skillDir = join(
+      cleanApp,
+      'Contents/Resources/resources/profile-plugins/@deepseek-ai/dsh-experimental-desktop-operation/native/skills/cua-driver',
+    )
+    mkdirSync(skillDir, { recursive: true })
+    writeFileSync(join(skillDir, 'SKILL.md'), '# cua-driver skill\n')
     expect(verifyPayloadAbsence(cleanApp, 'excluded-baseline', 'arm64')).toEqual({
       ok: true,
       cuaMode: 'excluded-baseline',
       arch: 'arm64',
       violations: [],
     })
+    expect(verifyPayloadAbsence(cleanApp, 'download-prep', 'arm64').ok).toBe(true)
 
     const staleCua = join(cleanApp, 'Contents/Resources/resources/profile-plugins/@deepseek-ai/dsh-experimental-desktop-operation/native/cua-driver')
     writeFileSync(staleCua, 'stale')
+    expect(verifyPayloadAbsence(cleanApp, 'excluded-baseline', 'arm64').ok).toBe(false)
+    rmSync(staleCua)
+    symlinkSync(skillDir, staleCua)
     expect(verifyPayloadAbsence(cleanApp, 'excluded-baseline', 'arm64').ok).toBe(false)
     rmSync(staleCua)
 

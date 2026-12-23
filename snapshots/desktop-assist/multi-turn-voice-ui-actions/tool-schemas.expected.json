@@ -1,0 +1,78 @@
+{
+  "initial": [
+    {
+      "name": "observe_app",
+      "description": "Observe sanitized UI structure and opaque control references across related windows of the granted app.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "perform_ui_action",
+      "description": "Execute one positively qualified in-window UI control action (press, toggle, or select) by opaque controlRef.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "controlRef": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "press",
+              "toggle",
+              "select"
+            ]
+          },
+          "desiredChecked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "controlRef",
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "point_to_control",
+      "description": "Point to a control by opaque controlRef to guide the user.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "controlRef": {
+            "type": "string"
+          },
+          "instruction": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "controlRef",
+          "instruction"
+        ]
+      }
+    },
+    {
+      "name": "propose_edit",
+      "description": "Submit one serialized background edit to an allowlisted non-focused text field by opaque controlRef.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "controlRef": {
+            "type": "string"
+          },
+          "requestedValue": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "controlRef",
+          "requestedValue"
+        ]
+      }
+    }
+  ],
+  "changes": []
+}

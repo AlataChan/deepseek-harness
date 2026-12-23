@@ -1453,8 +1453,30 @@ export interface DesktopAssistPolicyConfig {
   readonly editEnabled: boolean
   /** Enables automatic masked image attachments when qualified (pilot default `false`). */
   readonly imageAssistEnabled: boolean
+  /** Enables local SenseVoice voice input in setup modal and floating bar (default `false`). */
+  readonly voiceInputEnabled: boolean
+  /** Permits optional user-selected Carbon global Push-to-Talk hotkeys (default `false`). */
+  readonly globalPttHotkeyEnabled: boolean
+  /** Enables offline macOS `AVSpeechSynthesizer` spoken feedback on the floating bar (default `false`). */
+  readonly spokenFeedbackEnabled: boolean
+  /** Keeps paired sessions open in `awaiting_followup` across follow-up turns (default `false`). */
+  readonly multiTurnEnabled: boolean
+  /** Enables guarded `perform_ui_action` in `edit` mode; requires `multiTurnEnabled` (default `false`). */
+  readonly uiActionsEnabled: boolean
   /** Allowlist of controls eligible for reversible background edits. */
   readonly editAllowlist: readonly EditAllowlistEntry[]
+  /** Positively qualified per-control rules admitted for `perform_ui_action`. */
+  readonly uiActionAllowlist: readonly UiActionAllowlistEntry[]
+  /** Postcondition verification polling window for `perform_ui_action` in milliseconds. */
+  readonly uiActionVerifyTimeoutMs: number
+  /** Maximum Push-to-Talk recording length in milliseconds. */
+  readonly maxPttDurationMs: number
+  /** Dedicated local SenseVoice transcription deadline for modal and floating-bar speech. */
+  readonly barTranscribeTimeoutMs: number
+  /** Cancelable preview pill window on the floating bar in milliseconds. */
+  readonly transcriptPreviewMs: number
+  /** Maximum idle duration in `awaiting_followup` before closing the paired session. */
+  readonly idleFollowupTimeoutMs: number
   /** Timeout for native Start and post-termination Recovery checks. */
   readonly confirmationTimeoutMs: number
   /** One-use launch ticket lifetime. */
@@ -1507,6 +1529,28 @@ export interface EditAllowlistEntry {
   readonly controlIdentifier?: string
 }
 
+/** One positively qualified control eligible for guarded `perform_ui_action` execution. */
+export interface UiActionAllowlistEntry {
+  /** Exact application bundle identifier (wildcards rejected). */
+  readonly bundleId: string
+  /** Expected signing team identifier (wildcards rejected). */
+  readonly signingTeam: string
+  /** Inclusive minimum application version string (wildcards rejected). */
+  readonly minVersion: string
+  /** Inclusive maximum application version string (wildcards rejected). */
+  readonly maxVersion: string
+  /** Permitted UI action kind. */
+  readonly action: 'press' | 'toggle' | 'select'
+  /** Exact admitted in-window Accessibility control role. */
+  readonly controlRole: UiActionControlRole
+  /** Concrete target-anchored postcondition (required for `'press'`). */
+  readonly expectedEffect?: UiActionExpectedEffect | undefined
+  /** Required target control identifier for `target-control-appeared` / `target-control-disappeared`. */
+  readonly expectedTargetIdentifier?: string | undefined
+  /** Positive identity or static-label match rule. */
+  readonly match: UiActionMatchRule
+}
+
 /** Approved provider catalog entry sealed inside `.app` or read-only admin policy. */
 export interface ApprovedCatalogRoute {
   /** Provider identifier (must be `'deepseek-official'`). */
@@ -1521,6 +1565,31 @@ export interface ApprovedCatalogRoute {
   readonly credentialRef: string
   /** Explicit sealed admin opt-in required to allow plaintext `http://` on loopback only. */
   readonly allowLoopbackHttp?: boolean
+}
+
+/** Allowed in-window Accessibility roles admitted by `perform_ui_action`. */
+export type UiActionControlRole =
+  | 'AXButton'
+  | 'AXDisclosureTriangle'
+  | 'AXCheckBox'
+  | 'AXRadioButton'
+  | 'AXTabGroup'
+  | 'AXRow'
+  | 'AXOutlineRow'
+
+/** Target-anchored observable postconditions admitted for `press` UI actions. */
+export type UiActionExpectedEffect =
+  | 'disclosure-expanded-flip'
+  | 'in-scope-window-opened'
+  | 'target-control-appeared'
+  | 'target-control-disappeared'
+
+/** Positive per-control match criteria for one `uiActionAllowlist` rule. */
+export interface UiActionMatchRule {
+  /** Exact non-wildcard accessibility identifier (mandatory for rows and tabs). */
+  readonly controlIdentifier?: string | undefined
+  /** Exact non-empty static labels (forbidden on rows and tabs). */
+  readonly exactStaticLabels?: readonly string[] | undefined
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-desktop-operation -->

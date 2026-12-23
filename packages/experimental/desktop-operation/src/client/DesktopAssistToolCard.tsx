@@ -1,5 +1,6 @@
 /**
- * Keyed `tool.call.toolview` card for `observe_app`, `point_to_control`, and `propose_edit`.
+ * Keyed `tool.call.toolview` card for `observe_app`, `point_to_control`, `propose_edit`,
+ * and `perform_ui_action`.
  * Renders sanitized control/step metadata, loads authorized masked window crops via `loadImage`,
  * reconciles durable `desktop_assist_actions` outcomes via `session.readRecoveryActions`, and
  * offers inline local field inspection (`session.runRecoveryCheck`) for unresolved edits.
@@ -41,6 +42,7 @@ const TOOL_TITLE_KEYS: Readonly<Record<string, DesktopAssistKey>> = {
   observe_app: 'tool.observe',
   point_to_control: 'tool.point',
   propose_edit: 'tool.edit',
+  perform_ui_action: 'tool.uiAction',
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -101,6 +103,7 @@ function outcomeLocaleKey(outcome: AssistClientRecoveryOutcome): DesktopAssistKe
     case 'verified-cancelled': return 'tool.outcome.verifiedCancelled'
     case 'verified-unavailable': return 'tool.outcome.verifiedUnavailable'
     case 'not-submitted': return 'tool.outcome.notSubmitted'
+    case 'requires-user-click': return 'tool.outcome.requiresUserClick'
     case 'rejected': return 'tool.outcome.rejected'
     case 'unresolved': return 'tool.outcome.unresolved'
   }
@@ -111,15 +114,18 @@ function outcomeFromParsedResult(
   isError: boolean,
 ): AssistClientRecoveryOutcome | undefined {
   if (parsed === undefined) return isError ? 'unresolved' : undefined
-  const raw = typeof parsed.outcome === 'string' ? parsed.outcome : undefined
+  const raw = typeof parsed.outcome === 'string'
+    ? parsed.outcome
+    : (typeof parsed.status === 'string' ? parsed.status : undefined)
   if (raw === 'verified') return 'verified'
   if (raw === 'verified-cancelled') return 'verified-cancelled'
   if (raw === 'verified-unavailable') return 'verified-unavailable'
-  if (raw === 'not-submitted' || raw === 'refused-before-submission' || raw === 'refused-focused' || raw === 'refused-quiet-period' || raw === 'refused-value-changed' || raw === 'refused-revoked') {
+  if (raw === 'requires-user-click' || raw === 'refused-requires-user-click') return 'requires-user-click'
+  if (raw === 'not-submitted' || raw === 'refused-before-submission' || raw === 'refused-focused' || raw === 'refused-quiet-period' || raw === 'refused-value-changed' || raw === 'refused-revoked' || raw === 'refused-precondition') {
     return 'not-submitted'
   }
   if (raw === 'rejected' || raw === 'refused-allowlist') return 'rejected'
-  if (raw === 'unresolved' || raw === 'readback-mismatch' || raw === 'readback-timeout' || raw === 'revoked-after-submission' || raw === 'ax-error') {
+  if (raw === 'unresolved' || raw === 'unknown' || raw === 'readback-mismatch' || raw === 'readback-timeout' || raw === 'revoked-after-submission' || raw === 'ax-error' || raw === 'verify-timeout') {
     return 'unresolved'
   }
   if (parsed.ok === true) return 'verified'
@@ -139,7 +145,7 @@ function formatCheckMessage(
 }
 
 /**
- * Render one `observe_app`, `point_to_control`, or `propose_edit` tool call row.
+ * Render one `observe_app`, `point_to_control`, `propose_edit`, or `perform_ui_action` tool call row.
  * @param props - Slot props, shared store, active session resolver, and locale translator.
  * @returns Keyed DisclosureRow card.
  */
@@ -176,7 +182,7 @@ export function DesktopAssistToolCard({
   useEffect(() => {
     setReconciled(null)
     setCheckResult(null)
-    if (toolName !== 'propose_edit' || phase !== 'result') return undefined
+    if ((toolName !== 'propose_edit' && toolName !== 'perform_ui_action') || phase !== 'result') return undefined
     const sessionId = getActiveSessionId()
     if (sessionId === undefined) return undefined
     let alive = true
@@ -191,7 +197,7 @@ export function DesktopAssistToolCard({
   }, [toolName, phase, actionId, fieldLabel, getActiveSessionId, source])
 
   const running = phase === 'preparing' || phase === 'start'
-  const effectiveOutcome = toolName === 'propose_edit' && phase === 'result'
+  const effectiveOutcome = (toolName === 'propose_edit' || toolName === 'perform_ui_action') && phase === 'result'
     ? (reconciled?.outcome ?? outcomeFromParsedResult(parsedResult, block.isError))
     : undefined
   const failed = phase === 'result' && (
@@ -209,7 +215,7 @@ export function DesktopAssistToolCard({
       : undefined
   const badgeClass = effectiveOutcome === 'verified' || effectiveOutcome === 'verified-cancelled' || effectiveOutcome === 'verified-unavailable'
     ? `${css.badge} ${css.badgeSuccess}`
-    : effectiveOutcome === 'unresolved' || effectiveOutcome === 'not-submitted'
+    : effectiveOutcome === 'unresolved' || effectiveOutcome === 'not-submitted' || effectiveOutcome === 'requires-user-click'
       ? `${css.badge} ${css.badgeWarn}`
       : effectiveOutcome === 'rejected'
         ? `${css.badge} ${css.badgeError}`
@@ -219,7 +225,7 @@ export function DesktopAssistToolCard({
     ? <StateDot state="error" />
     : running
       ? <StateDot state="ongoing" />
-      : toolName === 'propose_edit'
+      : toolName === 'propose_edit' || toolName === 'perform_ui_action'
         ? <IconShieldOutlineRegular size={14} />
         : <IconInspectOutlineRegular size={14} />
 

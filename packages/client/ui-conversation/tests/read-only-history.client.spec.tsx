@@ -296,6 +296,7 @@ describe('ui-conversation read-only history mounted transitions', () => {
       { sessionId: roId, actionId: 'a2', fieldLabel: 'Contact', outcome: 'verified-cancelled', recoveryEligible: false },
       { sessionId: roId, actionId: 'a3', fieldLabel: 'Summary', outcome: 'verified-unavailable', recoveryEligible: false },
       { sessionId: roId, actionId: 'a4', fieldLabel: 'Draft', outcome: 'not-submitted', recoveryEligible: false },
+      { sessionId: roId, actionId: 'a4b', fieldLabel: 'Submit Button', outcome: 'requires-user-click', recoveryEligible: false },
       { sessionId: roId, actionId: 'a5', fieldLabel: 'Notes', outcome: 'rejected', recoveryEligible: false },
       { sessionId: roId, actionId: 'a6', fieldLabel: 'Ineligible Field', outcome: 'unresolved', recoveryEligible: false },
       { sessionId: roId, actionId: 'a7', fieldLabel: 'Eligible Empty', outcome: 'unresolved', recoveryEligible: true },
@@ -330,6 +331,7 @@ describe('ui-conversation read-only history mounted transitions', () => {
     expect(screen.getByText(en['recovery.outcome.verifiedCancelled'])).toBeTruthy()
     expect(screen.getByText(en['recovery.outcome.verifiedUnavailable'])).toBeTruthy()
     expect(screen.getByText(en['recovery.outcome.notSubmitted'])).toBeTruthy()
+    expect(screen.getByText(en['recovery.outcome.requiresUserClick'])).toBeTruthy()
     expect(screen.getByText(en['recovery.outcome.rejected'])).toBeTruthy()
 
     // Only the 5 eligible unresolved rows (a7..a11) have a Recovery check button — never a1..a6!

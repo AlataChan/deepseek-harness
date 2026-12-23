@@ -1066,4 +1066,223 @@ describe.skipIf(mode === 'record')('desktop-assist keyless recorded-session repl
 
     await verifyOrRefreshSnapshot({ scenarioName, headerPinScenario: 'guide-me', run })
   })
+
+  it('replays multi-turn voice follow-up with barge-in drain during verified edit, qualified perform_ui_action toggle, and high-impact requires-user-click refusal', async () => {
+    const scenarioName = 'multi-turn-voice-ui-actions'
+    let runtime: DesktopAssistRuntime | undefined
+    let taskControls: {
+      readonly triggerBargeInDrain: (turnSeq: number) => void
+      readonly submitFollowupTurn: (event: {
+        readonly turnSeq: number
+        readonly supersedesTurnSeq?: number
+        readonly text: string
+        readonly inputModality: 'voice' | 'bar-text'
+        readonly expectedRevocationSeq: number
+        readonly resumeFromPaused: boolean
+      }) => void
+    } | undefined
+    let deptFilled = false
+    let optInChecked = false
+    let uiActionClicks = 0
+    let pointedCount = 0
+    let settledEvents = 0
+    let completedTurns = 0
+
+    const { taskText, turnProvider } = await resolveReplayInputs(
+      scenarioName,
+      'Enter Outreach in the department field.',
+      (turnIndex, body) => {
+        const refs = extractLiveControlRefs(body)
+        if (turnIndex === 0) {
+          /* Turn 1: propose_edit on dept field (refs[0]) while barge-in drain fires mid-edit. */
+          return sseMessage(1, [{
+            type: 'tool_use',
+            name: 'propose_edit',
+            input: { controlRef: refs[0] ?? 'ctrl_missing', requestedValue: 'Outreach' },
+          }])
+        }
+        if (turnIndex === 1) {
+          /* Turn 2 step 1: toggle qualified checkbox (latest observation has 3 controls: dept, checkbox, submit -> refs[4]). */
+          return sseMessage(2, [{
+            type: 'tool_use',
+            name: 'perform_ui_action',
+            input: { controlRef: refs[4] ?? 'ctrl_missing', action: 'toggle', desiredChecked: true },
+          }])
+        }
+        if (turnIndex === 2) {
+          /* Turn 2 step 2: fresh observe_app after verified toggle. */
+          return sseMessage(3, [{
+            type: 'tool_use',
+            name: 'observe_app',
+            input: {},
+          }])
+        }
+        if (turnIndex === 3) {
+          /* Turn 2 step 3: attempt Submit button (refs[8]) -> firewall forces requires-user-click! */
+          return sseMessage(4, [{
+            type: 'tool_use',
+            name: 'perform_ui_action',
+            input: { controlRef: refs[8] ?? 'ctrl_missing', action: 'press' },
+          }])
+        }
+        return sseMessage(5, [{
+          type: 'text',
+          text: 'Department filled and newsletter opt-in enabled. Submit requires your click and is highlighted.',
+        }])
+      },
+    )
+
+    const helper: AssistHelperBridge = {
+      async observeApp() {
+        return {
+          ok: true,
+          revocationSeq: settledEvents > 0 ? 2 : 1,
+          secureReadsAttempted: 0,
+          windows: [{
+            windowIndex: 0,
+            title: '报名表草稿',
+            document: 'file:///tmp/form.draft',
+            controls: [
+              {
+                windowIndex: 0,
+                role: 'AXTextField',
+                identifier: 'fixture-dept-field',
+                staticLabel: '部门',
+                enabled: true,
+                focused: false,
+                editable: true,
+                isEmpty: !deptFilled,
+                localValueSha256: createHash('sha256').update(deptFilled ? RAW_SECRET_DEPT : '', 'utf8').digest('hex'),
+              },
+              {
+                windowIndex: 0,
+                role: 'AXCheckBox',
+                identifier: 'fixture-optin-checkbox',
+                staticLabel: 'Newsletter opt-in',
+                enabled: true,
+                focused: false,
+                editable: false,
+                isEmpty: true,
+                checked: optInChecked,
+                elementToken: 'el_cb_1',
+              },
+              {
+                windowIndex: 0,
+                role: 'AXButton',
+                identifier: 'fixture-submit-btn',
+                staticLabel: 'Submit',
+                enabled: true,
+                focused: false,
+                editable: false,
+                isEmpty: true,
+                elementToken: 'el_sub_1',
+              },
+            ],
+          }],
+        }
+      },
+      async pointToControl() {
+        pointedCount += 1
+        return { ok: true, fallbackToText: false, detail: 'highlighted Submit button for user click' }
+      },
+      async proposeEdit() {
+        /* Trigger non-revoking barge-in drain while edit is in flight -> edit MUST still verify cleanly! */
+        taskControls?.triggerBargeInDrain(1)
+        deptFilled = true
+        return { outcome: 'verified', detail: 'department field verified before barge-in drain settled' }
+      },
+      async performUiAction(input) {
+        uiActionClicks += 1
+        expect(input.controlIdentifier).toBe('fixture-optin-checkbox')
+        expect(input.action).toBe('toggle')
+        expect(input.desiredChecked).toBe(true)
+        optInChecked = true
+        return { outcome: 'verified', detail: 'checkbox state verified as checked' }
+      },
+      async notifyTurnSettled(ev) {
+        settledEvents += 1
+        expect(ev.turnSeq).toBe(1)
+        expect(ev.settledState).toBe('paused')
+        expect(ev.settledReason).toBe('clean')
+        runtime?.revokeAndPause(2, true)
+        taskControls?.submitFollowupTurn({
+          turnSeq: 2,
+          supersedesTurnSeq: 1,
+          text: 'Enable newsletter opt-in and click Submit.',
+          inputModality: 'voice',
+          expectedRevocationSeq: 2,
+          resumeFromPaused: true,
+        })
+      },
+      async notifyTurnCompleted(ev) {
+        completedTurns += 1
+        expect(ev.turnSeq).toBe(2)
+        expect(ev.verifiedEdits).toBe(1)
+        expect(ev.verifiedActions).toBe(1)
+        runtime?.revokeAndTerminate()
+      },
+    }
+
+    const run = await runDesktopAssistReplayScenario({
+      sessionId: 'sess-replay-multi-turn-voice-ui',
+      taskText,
+      appDisplayName: 'Training Fixture',
+      mode: 'edit',
+      imagePolicy: 'text-only',
+      policyOverrides: {
+        multiTurnEnabled: true,
+        voiceInputEnabled: true,
+        spokenFeedbackEnabled: true,
+        uiActionsEnabled: true,
+        uiActionAllowlist: [{
+          bundleId: 'dev.octopus.two-window',
+          signingTeam: 'adhoc',
+          minVersion: '1.0',
+          maxVersion: '2.0',
+          action: 'toggle',
+          controlRole: 'AXCheckBox',
+          match: { controlIdentifier: 'fixture-optin-checkbox' },
+        }],
+      },
+      helper,
+      turnProvider,
+      onRuntimeReady: (rt) => { runtime = rt },
+      onTaskControlReady: (ctrls) => { taskControls = ctrls },
+    })
+
+    expect(run.result.verifiedEdits).toBe(1)
+    expect(uiActionClicks).toBe(1)
+    expect(pointedCount).toBe(1)
+    expect(settledEvents).toBe(1)
+    expect(completedTurns).toBe(1)
+    assertStrictWireInvariants(run, 'sess-replay-multi-turn-voice-ui', true)
+
+    const sqlite = run.reopenAfterConfirm.sqliteSnapshot
+    expect(sqlite.status).toBe('ok')
+    if (sqlite.status === 'ok') {
+      expect(sqlite.unitVersion).toBe(4)
+      expect(sqlite.actions).toHaveLength(3)
+      const editRow = sqlite.actions.find(a => a.actionKind === 'edit')
+      const verifiedUi = sqlite.actions.find(a => a.actionKind === 'ui_action' && a.phase === 'verified')
+      const refusedUi = sqlite.actions.find(a => a.actionKind === 'ui_action' && a.phase === 'requires-user-click')
+      expect(editRow?.phase).toBe('verified')
+      expect(verifiedUi?.uiActionType).toBe('toggle')
+      expect(verifiedUi?.desiredChecked).toBe(true)
+      expect(refusedUi?.uiActionType).toBe('press')
+      expect(reconcileAssistActionOutcome(refusedUi!, 'succeeded', true, true)).toMatchObject({
+        label: 'Action requires your click',
+        recoveryEligible: false,
+      })
+    }
+
+    expect(run.reopenAfterConfirm.header.cwd).toBeUndefined()
+    expect(run.reopenAfterConfirm.header.agentPreset).toBe(DESKTOP_ASSIST_PRESET_ID)
+    expect(run.reopenAfterConfirm.policyResult).toEqual({
+      visible: true,
+      readOnly: true,
+      displayTitle: 'Training Fixture',
+    })
+
+    await verifyOrRefreshSnapshot({ scenarioName, headerPinScenario: scenarioName, run })
+  })
 })

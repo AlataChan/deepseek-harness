@@ -383,7 +383,7 @@ describe('desktop_assist_actions SQLite first-use classification, corruption rej
     }
   })
 
-  it('migrates v1 predecessor database monotonically through v2 to v3 preserving unresolved records and gating recovery on validated identity', async () => {
+  it('migrates v1 predecessor database monotonically through v2 and v3 to v4 preserving unresolved records and gating recovery on validated identity', async () => {
     const dir = await tempDir()
     const dbPath = join(dir, 'v1-predecessor.sqlite')
     const seed = new DatabaseSync(dbPath)
@@ -429,12 +429,13 @@ describe('desktop_assist_actions SQLite first-use classification, corruption rej
       expect(preMigration.reason).toBe('incompatible-unit-version')
     }
 
-    /* Worker opens and migrates v1 -> v2 -> v3 while preserving the unresolved `prepared` record intact. */
+    /* Worker opens and migrates v1 -> v2 -> v3 -> v4 while preserving the unresolved `prepared` record intact. */
     const writer = await AssistActionsWriter.open(dbPath, 100)
     try {
       const migrated = writer.getAction('act-v1-unresolved')
       expect(migrated?.phase).toBe('prepared')
-      expect(migrated?.migrationTrail).toEqual([1, 2, 3])
+      expect(migrated?.actionKind).toBe('edit')
+      expect(migrated?.migrationTrail).toEqual([1, 2, 3, 4])
       writer.markTaskTeardownConfirmed('sess-v1')
     } finally {
       writer.close()
@@ -447,7 +448,7 @@ describe('desktop_assist_actions SQLite first-use classification, corruption rej
     })
     expect(postMigration.status).toBe('ok')
     if (postMigration.status === 'ok') {
-      expect(postMigration.unitVersion).toBe(3)
+      expect(postMigration.unitVersion).toBe(4)
       expect(postMigration.standaloneRecoveryActions.map(a => a.actionId)).toEqual(['act-v1-unresolved'])
     }
   })
@@ -457,6 +458,7 @@ describe('desktop_assist_actions SQLite first-use classification, corruption rej
       actionId: 'act-r',
       sessionId: 'sess-r',
       toolCallId: 'tc-r',
+      actionKind: 'edit' as const,
       fieldLabel: '部门',
       windowRef: 'w1',
       controlRef: 'c1',

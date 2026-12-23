@@ -1093,8 +1093,11 @@ export async function executeAssistSupervisorCli(
             canonicalLockPath: canonicalLock,
             canonicalAppDataDir: canonicalRoot,
             leaseFd: childLeaseFd,
-            /* Supervisor ALWAYS binds its own ceiling-intersected editAllowlist and crop caps! */
+            /* Supervisor ALWAYS binds its own ceiling-intersected edit/UI allowlists and crop caps! */
             editAllowlist: policy.editAllowlist,
+            uiActionsEnabled: policy.uiActionsEnabled,
+            uiActionAllowlist: policy.uiActionAllowlist,
+            uiActionVerifyTimeoutMs: policy.uiActionVerifyTimeoutMs,
             maxCropPixels: policy.maxCropPixels,
             maxCropBytes: policy.maxCropBytes,
             ...(telemetryEnabled ? { internalQualificationTelemetry: true } : { internalQualificationTelemetry: false }),

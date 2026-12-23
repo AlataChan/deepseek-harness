@@ -1,0 +1,8 @@
+version: 1
+scenario: multi-turn-voice-ui-actions
+profile: headless
+composition: desktop-assist-edit-ui-actions
+recording: authored
+header:
+  class: desktop-assist-edit-ui-actions
+  pin: true

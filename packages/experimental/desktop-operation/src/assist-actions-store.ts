@@ -1,7 +1,7 @@
 /**
  * Durable `desktop_assist_actions` SQLite persistence (worker-only writer,
- * Companion-only read-only snapshot reader), monotonic domain migrations (`v1 -> v2 -> v3`),
- * and four-row reconciliation between durable desktop mutations and session history.
+ * Companion-only read-only snapshot reader), monotonic domain migrations (`v1 -> v2 -> v3 -> v4`),
+ * and reconciliation between durable desktop mutations (`edit` and `ui_action`) and session history.
  * @module @deepseek-ai/dsh-experimental-desktop-operation/assist-actions-store
  */
 
@@ -20,8 +20,8 @@ import {
 /** Registered storage domain name for desktop assistance task and action records. */
 export const DESKTOP_ASSIST_ACTIONS_DOMAIN = 'desktop_assist_actions'
 
-/** Current monotonic domain version (`v1 -> v2 -> v3`). */
-export const DESKTOP_ASSIST_ACTIONS_VERSION = 3
+/** Current monotonic domain version (`v1 -> v2 -> v3 -> v4`). */
+export const DESKTOP_ASSIST_ACTIONS_VERSION = 4
 
 /** Compatible unit versions accepted for migration or read-only inspection. */
 export const DESKTOP_ASSIST_ACTIONS_DESCRIPTOR: KvUnitDescriptor = {
@@ -32,11 +32,18 @@ export const DESKTOP_ASSIST_ACTIONS_DESCRIPTOR: KvUnitDescriptor = {
   hasGlobal: false,
 }
 
-/** Durable lifecycle phases for a single `propose_edit` action. */
+/** Discriminator separating background text edits from guarded in-window UI control actions. */
+export type AssistActionKind = 'edit' | 'ui_action'
+
+/** Allowed action verbs recorded on `ui_action` records. */
+export type AssistUiActionType = 'press' | 'toggle' | 'select'
+
+/** Durable lifecycle phases for a single `propose_edit` or `perform_ui_action` record. */
 export type AssistActionPhase =
   | 'prepared'
   | 'rejected'
   | 'not-submitted'
+  | 'requires-user-click'
   | 'possibly-submitted'
   | 'verified'
   | 'unknown'
@@ -64,6 +71,9 @@ export interface AssistActionRecord {
   readonly actionId: string
   readonly sessionId: string
   readonly toolCallId: string
+  readonly actionKind: AssistActionKind
+  readonly uiActionType?: AssistUiActionType
+  readonly desiredChecked?: boolean
   readonly phase: AssistActionPhase
   readonly fieldLabel: string
   readonly windowRef: string
@@ -94,6 +104,13 @@ export interface ReconciledActionPresentation {
     | 'Edit declined'
     | 'Edit not submitted'
     | 'Result unknown. Check the field'
+    | 'Action verified'
+    | 'Action verified, task cancelled'
+    | 'Action verified, original session result unavailable'
+    | 'Action declined'
+    | 'Action not submitted'
+    | 'Action requires your click'
+    | 'Action result unknown. Check the app window'
   readonly recoveryEligible: boolean
 }
 
@@ -144,6 +161,74 @@ export function reconcileAssistActionOutcome(
   const effectivePhase: AssistActionPhase = action.phase === 'prepared' && taskTerminated
     ? 'possibly-submitted'
     : action.phase
+
+  if (action.actionKind === 'ui_action') {
+    if (effectivePhase === 'verified') {
+      if (sessionEvidence === 'succeeded') {
+        return {
+          actionId: action.actionId,
+          durablePhase: action.phase,
+          effectivePhase,
+          label: 'Action verified',
+          recoveryEligible: false,
+        }
+      }
+      if (sessionEvidence === 'aborted') {
+        return {
+          actionId: action.actionId,
+          durablePhase: action.phase,
+          effectivePhase,
+          label: 'Action verified, task cancelled',
+          recoveryEligible: false,
+        }
+      }
+      return {
+        actionId: action.actionId,
+        durablePhase: action.phase,
+        effectivePhase,
+        label: 'Action verified, original session result unavailable',
+        recoveryEligible: false,
+      }
+    }
+
+    if (effectivePhase === 'rejected') {
+      return {
+        actionId: action.actionId,
+        durablePhase: action.phase,
+        effectivePhase,
+        label: 'Action declined',
+        recoveryEligible: false,
+      }
+    }
+
+    if (effectivePhase === 'not-submitted') {
+      return {
+        actionId: action.actionId,
+        durablePhase: action.phase,
+        effectivePhase,
+        label: 'Action not submitted',
+        recoveryEligible: false,
+      }
+    }
+
+    if (effectivePhase === 'requires-user-click') {
+      return {
+        actionId: action.actionId,
+        durablePhase: action.phase,
+        effectivePhase,
+        label: 'Action requires your click',
+        recoveryEligible: false,
+      }
+    }
+
+    return {
+      actionId: action.actionId,
+      durablePhase: action.phase,
+      effectivePhase,
+      label: 'Action result unknown. Check the app window',
+      recoveryEligible: false,
+    }
+  }
 
   if (effectivePhase === 'verified') {
     if (sessionEvidence === 'succeeded') {
@@ -500,16 +585,23 @@ export class AssistActionsWriter {
   }
 
   /**
-   * Durably persist `prepared` inside `propose_edit.execute()` BEFORE authorizing the helper.
+   * Durably persist `prepared` inside `propose_edit` / `perform_ui_action` BEFORE authorizing the helper.
    * Enforces active `edit` task ownership (rejecting orphan, `guide`, or terminated tasks),
    * unique `actionId`, and unique `(sessionId, toolCallId)` within one atomic transaction.
-   * @param record - proposed action metadata prior to submission.
+   * @param record - proposed action metadata prior to submission (`actionKind` defaults to `'edit'`).
    * @param deadlineMs - optional bounded transaction retry deadline in ms.
    * @returns persisted `prepared` {@link AssistActionRecord}.
    */
-  persistPrepared(record: Omit<AssistActionRecord, 'phase'>, deadlineMs?: number): AssistActionRecord {
+  persistPrepared(
+    record: Omit<AssistActionRecord, 'phase' | 'actionKind'> & { readonly actionKind?: AssistActionKind },
+    deadlineMs?: number,
+  ): AssistActionRecord {
     this.assertOpen()
-    const full: AssistActionRecord = { ...record, phase: 'prepared' }
+    const full: AssistActionRecord = {
+      ...record,
+      actionKind: record.actionKind ?? 'edit',
+      phase: 'prepared',
+    }
     if (!isValidAssistActionRecord(full.actionId, full)) {
       throw new Error('desktop-assist: invalid AssistActionRecord payload')
     }
@@ -695,8 +787,9 @@ export class AssistActionsWriter {
 }
 
 /**
- * Monotonic in-transaction migrations (`v1 -> v2 -> v3`) that preserve every existing
- * unresolved `prepared`, `possibly-submitted`, or `unknown` action record intact.
+ * Monotonic in-transaction migrations (`v1 -> v2 -> v3 -> v4`) that preserve every existing
+ * unresolved `prepared`, `possibly-submitted`, or `unknown` action record intact and backfill
+ * legacy rows as `actionKind: 'edit'`.
  */
 function migrateActionsDomainInTransaction(db: DatabaseSync, fromVersion: number, toVersion: number): void {
   let version = fromVersion
@@ -713,6 +806,9 @@ function migrateActionsDomainInTransaction(db: DatabaseSync, fromVersion: number
       }
       if (nextVersion === 3 && typeof parsed.updatedAtMs !== 'number') {
         parsed.updatedAtMs = typeof parsed.createdAtMs === 'number' ? parsed.createdAtMs : 0
+      }
+      if (nextVersion === 4 && parsed.actionKind !== 'edit' && parsed.actionKind !== 'ui_action') {
+        parsed.actionKind = 'edit'
       }
       parsed.migrationTrail = trail
       db.prepare(`UPDATE "${actionsTableName()}" SET value = ? WHERE key = ?`).run(JSON.stringify(parsed), row.key)
@@ -912,6 +1008,7 @@ function classifyAssistActionsSnapshot(
   }
 
   const standaloneRecoveryActions = actions.filter((action) => {
+    if (action.actionKind !== 'edit') return false
     const task = taskBySession.get(action.sessionId)
     if (task === undefined || !task.teardownConfirmed) return false
     /* Plan line 228: require validated original app instance, window, document, and control identity. */
@@ -968,14 +1065,29 @@ function isValidAssistTaskRecord(dbKey: string, value: unknown): value is Assist
 function isValidAssistActionRecord(dbKey: string, value: unknown): value is AssistActionRecord {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
   const r = value as Record<string, unknown>
+  const actionKind = r.actionKind
+  if (actionKind !== 'edit' && actionKind !== 'ui_action') return false
   const phase = r.phase
   const validPhase = phase === 'prepared'
     || phase === 'rejected'
     || phase === 'not-submitted'
+    || phase === 'requires-user-click'
     || phase === 'possibly-submitted'
     || phase === 'verified'
     || phase === 'unknown'
   if (!validPhase) return false
+  if (actionKind === 'edit') {
+    if (phase === 'requires-user-click') return false
+    if (r.uiActionType !== undefined || r.desiredChecked !== undefined) return false
+  } else {
+    const uiActionType = r.uiActionType
+    if (uiActionType !== 'press' && uiActionType !== 'toggle' && uiActionType !== 'select') return false
+    if (uiActionType === 'toggle') {
+      if (typeof r.desiredChecked !== 'boolean') return false
+    } else if (r.desiredChecked !== undefined) {
+      return false
+    }
+  }
   if (!isNonEmptyString(r.actionId) || r.actionId !== dbKey) return false
   if (!isNonEmptyString(r.sessionId)) return false
   if (!isNonEmptyString(r.toolCallId)) return false

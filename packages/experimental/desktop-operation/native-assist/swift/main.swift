@@ -24,6 +24,23 @@ struct AllowlistRuleConfig: Codable, Sendable {
   let controlIdentifier: String?
 }
 
+struct UiActionAllowlistMatchConfig: Codable, Sendable {
+  let controlIdentifier: String?
+  let exactStaticLabels: [String]?
+}
+
+struct UiActionAllowlistRuleConfig: Codable, Sendable {
+  let bundleId: String
+  let signingTeam: String
+  let minVersion: String
+  let maxVersion: String
+  let action: String
+  let controlRole: String
+  let expectedEffect: String?
+  let expectedTargetIdentifier: String?
+  let match: UiActionAllowlistMatchConfig
+}
+
 struct LaunchConfig: Codable {
   let ticketId: String?
   let signingMode: String // "internal-adhoc" | "public-developer-id"
@@ -75,6 +92,9 @@ struct LaunchConfig: Codable {
   let pttShortcut: String?
   let spokenFeedbackEnabled: Bool?
   let multiTurnEnabled: Bool?
+  let uiActionsEnabled: Bool?
+  let uiActionAllowlist: [UiActionAllowlistRuleConfig]?
+  let uiActionVerifyTimeoutMs: Int32?
   let maxPttDurationMs: Int32?
   let barTranscribeTimeoutMs: Int32?
   let transcriptPreviewMs: Int32?
@@ -135,6 +155,75 @@ private func allowlistRulesMatchControl(
   return false
 }
 
+private func uiActionRuleMatchesTarget(
+  _ rule: UiActionAllowlistRuleConfig,
+  bundleId: String,
+  signingTeam: String,
+  version: String
+) -> Bool {
+  if rule.bundleId.isEmpty || rule.bundleId == "*" || rule.bundleId != bundleId { return false }
+  if rule.signingTeam.isEmpty || rule.signingTeam == "*" || rule.signingTeam != signingTeam { return false }
+  if compareDottedVersions(version, rule.minVersion) < 0 { return false }
+  if compareDottedVersions(version, rule.maxVersion) > 0 { return false }
+  return true
+}
+
+private func matchUiActionAllowlistRule(
+  _ rules: [UiActionAllowlistRuleConfig],
+  bundleId: String,
+  signingTeam: String,
+  version: String,
+  action: String,
+  role: String,
+  identifier: String,
+  staticLabel: String
+) -> UiActionAllowlistRuleConfig? {
+  let rowOrTab = role == "AXRow" || role == "AXOutlineRow" || role == "AXTab"
+  for rule in rules {
+    guard uiActionRuleMatchesTarget(rule, bundleId: bundleId, signingTeam: signingTeam, version: version) else {
+      continue
+    }
+    if rule.action != action { continue }
+    let roleMatches = rule.controlRole == role
+      || (rule.controlRole == "AXTabGroup" && (role == "AXRadioButton" || role == "AXButton" || role == "AXTab"))
+    if !roleMatches { continue }
+    let reqId = (rule.match.controlIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let labels = rule.match.exactStaticLabels ?? []
+    if rowOrTab {
+      if reqId.isEmpty || reqId == "*" || reqId != identifier { continue }
+      return rule
+    }
+    if !reqId.isEmpty {
+      if reqId == "*" || reqId != identifier { continue }
+      if !labels.isEmpty && !labels.contains(staticLabel) { continue }
+      return rule
+    }
+    if !labels.isEmpty && !staticLabel.isEmpty && labels.contains(staticLabel) {
+      return rule
+    }
+  }
+  return nil
+}
+
+private func parseUiActionType(_ raw: String) -> AssistUiActionType? {
+  switch raw {
+  case "press": return ASSIST_UI_ACTION_PRESS
+  case "toggle": return ASSIST_UI_ACTION_TOGGLE
+  case "select": return ASSIST_UI_ACTION_SELECT
+  default: return nil
+  }
+}
+
+private func parseUiExpectedEffect(_ raw: String?) -> AssistUiExpectedEffect {
+  switch raw ?? "" {
+  case "disclosure-expanded-flip": return ASSIST_UI_EFFECT_DISCLOSURE_EXPANDED_FLIP
+  case "in-scope-window-opened": return ASSIST_UI_EFFECT_IN_SCOPE_WINDOW_OPENED
+  case "target-control-appeared": return ASSIST_UI_EFFECT_TARGET_CONTROL_APPEARED
+  case "target-control-disappeared": return ASSIST_UI_EFFECT_TARGET_CONTROL_DISAPPEARED
+  default: return ASSIST_UI_EFFECT_NONE
+  }
+}
+
 /// Single source-of-truth native transition record captured once at the instant of acceptance or
 /// revocation and delivered in exact transition order to both Host stdout and worker IPC.
 struct RecordedControlTransition {
@@ -160,6 +249,7 @@ final class AssistControlState: @unchecked Sendable {
   private var _observationPermitAvailable = true
   private var _hasObservedAtLeastOnce = false
   private var _paused = false
+  private var _uncertainUiActionLatched = false
   private var _livenessMonitorActive = false
   private var _upstreamDeadlineNs: UInt64
   private var _lastHostMonotonicNs: UInt64 = 0
@@ -483,6 +573,19 @@ final class AssistControlState: @unchecked Sendable {
     return (true, pauseSeq)
   }
 
+  var isUncertainUiActionLatched: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return _uncertainUiActionLatched
+  }
+
+  func latchUncertainUiAction() {
+    lock.lock()
+    _uncertainUiActionLatched = true
+    _observationPermitAvailable = false
+    lock.unlock()
+  }
+
   /// Atomically execute real 5-layer native resume (`assist_observer_resume()` + `control_event: resume`
   /// to BOTH supervisor/Host and worker) when dispatching a follow-up from `paused`, then queue
   /// `submit_followup_turn` at the fresh `revocation_seq`.
@@ -516,6 +619,7 @@ final class AssistControlState: @unchecked Sendable {
       assist_observer_snapshot(&afterSnap)
       effectiveSeq = afterSnap.revocation_seq
       _paused = false
+      _uncertainUiActionLatched = false
       _observationPermitAvailable = true
       _lastConsumedPauseSeq = max(_lastConsumedPauseSeq, effectiveSeq)
       _ = appendHostEventLocked(
@@ -527,6 +631,7 @@ final class AssistControlState: @unchecked Sendable {
         pausedSnapshot: false
       )
     } else {
+      _uncertainUiActionLatched = false
       _observationPermitAvailable = true
     }
     var frame: [String: Any] = [
@@ -625,6 +730,11 @@ final class AssistControlState: @unchecked Sendable {
         lock.unlock()
         if recordedObserverPause { signalWake() }
         return (true, "rejected_not_ready")
+      }
+      if _uncertainUiActionLatched {
+        lock.unlock()
+        if recordedObserverPause { signalWake() }
+        return (true, "rejected_uncertain_ui_action")
       }
       let resumed = assist_observer_resume()
       if resumed {
@@ -1373,10 +1483,34 @@ final class AssistVoiceCoordinator: @unchecked Sendable {
       return
     }
 
+    if settledReason == "uncertain_ui_action" {
+      controlState.latchUncertainUiAction()
+    }
     let pauseRes = controlState.recordBargeInPause()
     controlState.flushHostEvents(emitHost)
     if pauseRes.recorded || controlState.isPausedState {
       onPausedChanged(true)
+    }
+
+    if settledReason == "uncertain_ui_action" {
+      onStopSpeech()
+      recorder.abortAndZero()
+      var cancelledReqId: String? = nil
+      lock.lock()
+      cancelledReqId = pendingTranscribeReqId
+      pendingTranscribeReqId = nil
+      previewGen += 1
+      previewTranscript = ""
+      drainingTurnSeq = nil
+      turnSettledReceived = false
+      self.settledReason = settledReason
+      phase = "idle"
+      publishUiLocked()
+      lock.unlock()
+      if let rid = cancelledReqId {
+        emitHost(["event": "cancel_bar_audio", "requestId": rid])
+      }
+      return
     }
 
     var dispatchArgs: (text: String, supersedes: Int)? = nil
@@ -3164,6 +3298,23 @@ func runServe(configPath: String) {
     inSealedAppBundle: deriveAppBundleRoot(fromHelperPath: cStringFromTuple(helperSelfInfo.path)) != nil
   )
   effectiveImagePolicy = resolvedLaunchImage.imagePolicy
+  let serializedUiAllowlist: [[String: Any]] = (cfg.uiActionAllowlist ?? []).map { r in
+    var matchDict: [String: Any] = [:]
+    if let cid = r.match.controlIdentifier { matchDict["controlIdentifier"] = cid }
+    if let labels = r.match.exactStaticLabels { matchDict["exactStaticLabels"] = labels }
+    var d: [String: Any] = [
+      "bundleId": r.bundleId,
+      "signingTeam": r.signingTeam,
+      "minVersion": r.minVersion,
+      "maxVersion": r.maxVersion,
+      "action": r.action,
+      "controlRole": r.controlRole,
+      "match": matchDict,
+    ]
+    if let eff = r.expectedEffect { d["expectedEffect"] = eff }
+    if let tid = r.expectedTargetIdentifier { d["expectedTargetIdentifier"] = tid }
+    return d
+  }
   var ticketPayload: [String: Any] = [
     "type": "launch_ticket",
     "ticketId": ticketId,
@@ -3195,6 +3346,9 @@ func runServe(configPath: String) {
     "voiceInputEnabled": cfg.voiceInputEnabled == true,
     "spokenFeedbackEnabled": cfg.spokenFeedbackEnabled == true,
     "multiTurnEnabled": cfg.multiTurnEnabled == true,
+    "uiActionsEnabled": (cfg.uiActionsEnabled == true) && (cfg.multiTurnEnabled == true) && (cfg.mode == "edit"),
+    "uiActionAllowlist": serializedUiAllowlist,
+    "uiActionVerifyTimeoutMs": max(100, min(15_000, cfg.uiActionVerifyTimeoutMs ?? 1_500)),
     "pausedLeaseTimeoutMs": max(1_000, cfg.pausedLeaseTimeoutMs ?? 120_000),
     "idleFollowupTimeoutMs": max(1_000, cfg.idleFollowupTimeoutMs ?? 300_000),
   ]
@@ -3255,6 +3409,9 @@ func runServe(configPath: String) {
   let cfgTargetSigningTeam = cfg.targetSigningTeam ?? ""
   let cfgTargetVersion = cfg.targetVersion ?? ""
   let cfgEditAllowlist = cfg.editAllowlist ?? []
+  let cfgUiActionsEnabled = (cfg.uiActionsEnabled ?? false) && (cfg.multiTurnEnabled ?? false) && (cfgMode == "edit")
+  let cfgUiActionAllowlist = cfg.uiActionAllowlist ?? []
+  let cfgUiActionVerifyTimeoutMs = max(100, min(15_000, cfg.uiActionVerifyTimeoutMs ?? 1_500))
   let cfgAllowedDocuments = cfg.allowedDocuments ?? []
   let cfgAxTimeoutMs = cfg.axMessagingTimeoutMs
   let cfgMaxObsNodes = cfg.maxObservationNodes
@@ -3607,20 +3764,31 @@ func runServe(configPath: String) {
           let matchingRules = cfgEditAllowlist.filter {
             allowlistRuleMatchesTarget($0, bundleId: cfgTargetBundleId, signingTeam: cfgTargetSigningTeam, version: cfgTargetVersion)
           }
+          let matchingUiIds: [String] = cfgUiActionAllowlist.compactMap { rule in
+            guard uiActionRuleMatchesTarget(rule, bundleId: cfgTargetBundleId, signingTeam: cfgTargetSigningTeam, version: cfgTargetVersion),
+                  let cid = rule.match.controlIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !cid.isEmpty,
+                  cid != "*"
+            else { return nil }
+            return cid
+          }
           let docCStrings: [UnsafeMutablePointer<CChar>?] = cfgAllowedDocuments.map { strdup($0) }
           let roleCStrings: [UnsafeMutablePointer<CChar>?] = matchingRules.map { strdup($0.controlRole) }
           let idCStrings: [UnsafeMutablePointer<CChar>?] = matchingRules.map {
             if let cid = $0.controlIdentifier, !cid.isEmpty { return strdup(cid) }
             return nil
           }
+          let uiIdCStrings: [UnsafeMutablePointer<CChar>?] = matchingUiIds.map { strdup($0) }
           defer {
             for p in docCStrings { if let p = p { free(p) } }
             for p in roleCStrings { if let p = p { free(p) } }
             for p in idCStrings { if let p = p { free(p) } }
+            for p in uiIdCStrings { if let p = p { free(p) } }
           }
           let constDocs: [UnsafePointer<CChar>?] = docCStrings.map { $0.map { UnsafePointer($0) } }
           let constRoles: [UnsafePointer<CChar>?] = roleCStrings.map { $0.map { UnsafePointer($0) } }
           let constIds: [UnsafePointer<CChar>?] = idCStrings.map { $0.map { UnsafePointer($0) } }
+          let constUiIds: [UnsafePointer<CChar>?] = uiIdCStrings.map { $0.map { UnsafePointer($0) } }
           let allowEditReads = (cfgMode == "edit") && (cfgEditAllowlist.isEmpty || !matchingRules.isEmpty)
           let collectVisualAudit: Bool
           if case .captureAllowed = obsReqDecision,
@@ -3644,20 +3812,25 @@ func runServe(configPath: String) {
           let cjson: UnsafeMutablePointer<CChar>? = constDocs.withUnsafeBufferPointer { docsBuf in
             constRoles.withUnsafeBufferPointer { rolesBuf in
               constIds.withUnsafeBufferPointer { idsBuf in
-                assist_collect_app_controls_scoped_visual_json(
-                  cfgTargetPid,
-                  cfgAxTimeoutMs,
-                  cfgMaxObsNodes,
-                  allowEditReads,
-                  collectVisualAudit,
-                  obsDeadlineNs,
-                  docsBuf.baseAddress,
-                  constDocs.count,
-                  rolesBuf.baseAddress,
-                  idsBuf.baseAddress,
-                  matchingRules.count,
-                  &secureReads
-                )
+                constUiIds.withUnsafeBufferPointer { uiIdsBuf in
+                  assist_collect_app_controls_scoped_visual_p2_json(
+                    cfgTargetPid,
+                    cfgAxTimeoutMs,
+                    cfgMaxObsNodes,
+                    allowEditReads,
+                    collectVisualAudit,
+                    cfgUiActionsEnabled,
+                    obsDeadlineNs,
+                    docsBuf.baseAddress,
+                    constDocs.count,
+                    rolesBuf.baseAddress,
+                    idsBuf.baseAddress,
+                    matchingRules.count,
+                    uiIdsBuf.baseAddress,
+                    constUiIds.count,
+                    &secureReads
+                  )
+                }
               }
             }
           }
@@ -4032,6 +4205,124 @@ func runServe(configPath: String) {
           }
         } else {
           respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "missing expectedRevocationSeq"]
+        }
+      case "perform_ui_action":
+        if !cfgUiActionsEnabled || cfgMode != "edit" {
+          respObj = ["ok": false, "outcome": ASSIST_UI_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "perform_ui_action is disabled by sealed policy"]
+        } else if !controlState.hasObservedAtLeastOnce {
+          respObj = ["ok": false, "outcome": ASSIST_UI_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "cannot perform_ui_action before observation"]
+        } else if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag || controlState.isUncertainUiActionLatched {
+          respObj = ["ok": false, "outcome": ASSIST_UI_REFUSED_REVOKED.rawValue, "detail": "revoked, paused, or uncertain UI action latched"]
+        } else if let expectedRevNum = reqObj["expectedRevocationSeq"] as? NSNumber,
+                  let actionStr = reqObj["action"] as? String,
+                  let actionType = parseUiActionType(actionStr) {
+          let elemToken = reqObj["elementToken"] as? String ?? ""
+          let cid = reqObj["controlIdentifier"] as? String ?? ""
+          let ctitle = reqObj["controlTitle"] as? String ?? ""
+          let crole = reqObj["controlRole"] as? String ?? ""
+          let winIdx = Int32(reqObj["windowIndex"] as? Int ?? 0)
+          let winTitle = reqObj["expectedWindowTitle"] as? String ?? ""
+          let docId = reqObj["expectedDocument"] as? String ?? ""
+          let expectedRev = expectedRevNum.uint64Value
+          let hasDesiredChecked = (reqObj["desiredChecked"] as? Bool) != nil
+          let desiredCheckedVal = (reqObj["desiredChecked"] as? Bool) ?? false
+
+          if docId.isEmpty {
+            respObj = ["ok": false, "outcome": ASSIST_UI_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "missing canonical expectedDocument"]
+          } else if let matchedRule = matchUiActionAllowlistRule(
+            cfgUiActionAllowlist,
+            bundleId: cfgTargetBundleId,
+            signingTeam: cfgTargetSigningTeam,
+            version: cfgTargetVersion,
+            action: actionStr,
+            role: crole,
+            identifier: cid,
+            staticLabel: ctitle
+          ) {
+            #if OCTOPUS_ALLOW_TEST_HARNESS
+            let requireHealthy = (reqObj["requireObserverHealthy"] as? Bool) ?? tapStarted
+            #else
+            let requireHealthy = true
+            #endif
+            var detailBuf = [CChar](repeating: 0, count: 256)
+            let uiOwnershipDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
+            let uiDocCStrings: [UnsafeMutablePointer<CChar>?] = cfgAllowedDocuments.map { strdup($0) }
+            defer {
+              for p in uiDocCStrings { if let p = p { free(p) } }
+            }
+            let uiConstDocs: [UnsafePointer<CChar>?] = uiDocCStrings.map { $0.map { UnsafePointer($0) } }
+            let effectEnum = parseUiExpectedEffect(matchedRule.expectedEffect)
+            let expectedTargetId = matchedRule.expectedTargetIdentifier ?? ""
+            let uiRes = uiConstDocs.withUnsafeBufferPointer { docsBuf in
+              assist_execute_ui_action_with_token(
+                cfgTargetPid,
+                elemToken.isEmpty ? nil : elemToken,
+                cid,
+                ctitle,
+                winIdx,
+                winTitle,
+                docId,
+                actionType,
+                hasDesiredChecked,
+                desiredCheckedVal,
+                effectEnum,
+                expectedTargetId.isEmpty ? nil : expectedTargetId,
+                docsBuf.baseAddress,
+                uiConstDocs.count,
+                expectedRev,
+                uiOwnershipDeadlineNs,
+                requireHealthy,
+                cfgInputQuietMs,
+                cfgAxTimeoutMs,
+                cfgUiActionVerifyTimeoutMs,
+                &detailBuf,
+                detailBuf.count
+              )
+            }
+            let detailStr = String(cString: detailBuf)
+            if uiRes == ASSIST_UI_VERIFIED {
+              controlState.grantSingleObservationPermit()
+              onStatusText(ctitle.isEmpty ? (cid.isEmpty ? i18n.text("status.actionVerified") : cid) : ctitle)
+            } else if uiRes == ASSIST_UI_VERIFY_TIMEOUT
+              || uiRes == ASSIST_UI_REVOKED_AFTER_SUBMISSION
+              || uiRes == ASSIST_UI_AX_ERROR {
+              controlState.latchUncertainUiAction()
+              assist_observer_trigger_takeover()
+              _ = flushPendingControlEvents()
+              onStatusText(i18n.text("bar.uncertainUiActionPaused"))
+            } else if uiRes == ASSIST_UI_REFUSED_REVOKED {
+              assist_observer_trigger_takeover()
+              _ = flushPendingControlEvents()
+            }
+            emitJSON([
+              "event": "ui_action_outcome",
+              "outcomeCode": uiRes.rawValue,
+              "ok": uiRes == ASSIST_UI_VERIFIED,
+              "action": actionStr,
+              "controlIdentifier": cid,
+              "detail": String(detailStr.prefix(160)),
+            ])
+            respObj = [
+              "ok": uiRes == ASSIST_UI_VERIFIED,
+              "outcome": uiRes.rawValue,
+              "detail": detailStr,
+            ]
+          } else {
+            emitJSON([
+              "event": "ui_action_outcome",
+              "outcome": "requires-user-click",
+              "action": actionStr,
+              "controlIdentifier": cid,
+              "detail": "control failed positive uiActionAllowlist qualification",
+            ])
+            respObj = [
+              "ok": false,
+              "outcome": ASSIST_UI_REFUSED_REQUIRES_USER_CLICK.rawValue,
+              "detail": "control failed positive uiActionAllowlist qualification",
+            ]
+          }
+        } else {
+          respObj = ["ok": false, "outcome": ASSIST_UI_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "missing expectedRevocationSeq or invalid action"]
         }
       case "takeover":
         controlState.markPausedFromWorkerOrObserver()

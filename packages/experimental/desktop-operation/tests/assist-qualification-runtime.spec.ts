@@ -409,7 +409,7 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
           appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
           mode: 'edit',
           teardownConfirmed: true,
-          schemaRevision: 3,
+          schemaRevision: 4,
         }],
         actions: [],
         standaloneRecoveryActions: [],

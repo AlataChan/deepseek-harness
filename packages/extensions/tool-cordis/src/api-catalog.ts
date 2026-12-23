@@ -8887,12 +8887,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface AssembledSection {\n    name: string;\n    text: string;\n    interpolate?: boolean;\n}',
   },
   {
+    name: 'AssistActionKind',
+    declaration: 'export type AssistActionKind = \'edit\' | \'ui_action\';',
+  },
+  {
     name: 'AssistActionPhase',
-    declaration: 'export type AssistActionPhase = \'prepared\' | \'rejected\' | \'not-submitted\' | \'possibly-submitted\' | \'verified\' | \'unknown\';',
+    declaration: 'export type AssistActionPhase = \'prepared\' | \'rejected\' | \'not-submitted\' | \'requires-user-click\' | \'possibly-submitted\' | \'verified\' | \'unknown\';',
   },
   {
     name: 'AssistActionRecord',
-    declaration: 'export interface AssistActionRecord {\n    readonly actionId: string;\n    readonly sessionId: string;\n    readonly toolCallId: string;\n    readonly phase: AssistActionPhase;\n    readonly fieldLabel: string;\n    readonly windowRef: string;\n    readonly controlRef: string;\n    readonly documentId?: string;\n    readonly controlIdentifier?: string;\n    readonly sanitizedEvidence: string;\n    readonly createdAtMs: number;\n    readonly updatedAtMs: number;\n    readonly migrationTrail?: readonly number[];\n}',
+    declaration: 'export interface AssistActionRecord {\n    readonly actionId: string;\n    readonly sessionId: string;\n    readonly toolCallId: string;\n    readonly actionKind: AssistActionKind;\n    readonly uiActionType?: AssistUiActionType;\n    readonly desiredChecked?: boolean;\n    readonly phase: AssistActionPhase;\n    readonly fieldLabel: string;\n    readonly windowRef: string;\n    readonly controlRef: string;\n    readonly documentId?: string;\n    readonly controlIdentifier?: string;\n    readonly sanitizedEvidence: string;\n    readonly createdAtMs: number;\n    readonly updatedAtMs: number;\n    readonly migrationTrail?: readonly number[];\n}',
   },
   {
     name: 'AssistantCatalog',
@@ -8953,6 +8957,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'AssistTaskRecord',
     declaration: 'export interface AssistTaskRecord {\n    readonly sessionId: string;\n    readonly createdAtMs: number;\n    readonly appDisplayName: string;\n    readonly mode: \'guide\' | \'edit\';\n    readonly teardownConfirmed: boolean;\n    readonly schemaRevision: number;\n    readonly targetAppInstance?: AssistTargetAppInstance;\n}',
+  },
+  {
+    name: 'AssistUiActionType',
+    declaration: 'export type AssistUiActionType = \'press\' | \'toggle\' | \'select\';',
   },
   {
     name: 'AtInput',
@@ -10380,7 +10388,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DesktopAssistControlAction',
-    declaration: 'export type DesktopAssistControlAction = \'next\' | \'takeover\' | \'resume\' | \'stop\' | \'observer_pause\';',
+    declaration: 'export type DesktopAssistControlAction = \'next\' | \'takeover\' | \'resume\' | \'stop\' | \'observer_pause\' | \'barge_in_pause\';',
   },
   {
     name: 'DesktopAssistHandshakeResult',
@@ -10396,7 +10404,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DesktopAssistLaunchRequest',
-    declaration: 'export interface DesktopAssistLaunchRequest {\n    readonly mode: \'guide\' | \'edit\';\n    readonly taskText: string;\n    readonly targetPid: number;\n    readonly targetBundleId: string;\n    readonly targetSigningTeam: string;\n    readonly targetVersion: string;\n    readonly appDisplayName: string;\n    readonly allowedDocuments?: readonly string[];\n    readonly preferTextOnly?: boolean;\n    readonly locale?: \'en\' | \'zh\';\n    readonly signingMode?: AssistSigningVerificationMode;\n    readonly expectedTeamId?: string;\n    readonly internalQualificationTelemetry?: boolean;\n    readonly onEvent?: (event: DesktopAssistHostEvent) => void;\n}',
+    declaration: 'export interface DesktopAssistLaunchRequest {\n    readonly mode: \'guide\' | \'edit\';\n    readonly taskText: string;\n    readonly targetPid: number;\n    readonly targetBundleId: string;\n    readonly targetSigningTeam: string;\n    readonly targetVersion: string;\n    readonly appDisplayName: string;\n    readonly allowedDocuments?: readonly string[];\n    readonly preferTextOnly?: boolean;\n    readonly locale?: \'en\' | \'zh\';\n    readonly pttShortcut?: DesktopAssistPttShortcut;\n    readonly signingMode?: AssistSigningVerificationMode;\n    readonly expectedTeamId?: string;\n    readonly internalQualificationTelemetry?: boolean;\n    readonly onEvent?: (event: DesktopAssistHostEvent) => void;\n}',
   },
   {
     name: 'DesktopAssistPermissionState',
@@ -10424,7 +10432,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DesktopAssistRecoveryActionOutcome',
-    declaration: 'export type DesktopAssistRecoveryActionOutcome = \'verified\' | \'verified-cancelled\' | \'verified-unavailable\' | \'not-submitted\' | \'rejected\' | \'unresolved\';',
+    declaration: 'export type DesktopAssistRecoveryActionOutcome = \'verified\' | \'verified-cancelled\' | \'verified-unavailable\' | \'not-submitted\' | \'requires-user-click\' | \'rejected\' | \'unresolved\';',
   },
   {
     name: 'DesktopAssistRecoveryActionsRequest',
@@ -12796,7 +12804,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ReconciledActionPresentation',
-    declaration: 'export interface ReconciledActionPresentation {\n    readonly actionId: string;\n    readonly durablePhase: AssistActionPhase;\n    readonly effectivePhase: AssistActionPhase;\n    readonly label: \'Edit verified\' | \'Edit verified, task cancelled\' | \'Edit verified, original session result unavailable\' | \'Edit declined\' | \'Edit not submitted\' | \'Result unknown. Check the field\';\n    readonly recoveryEligible: boolean;\n}',
+    declaration: 'export interface ReconciledActionPresentation {\n    readonly actionId: string;\n    readonly durablePhase: AssistActionPhase;\n    readonly effectivePhase: AssistActionPhase;\n    readonly label: \'Edit verified\' | \'Edit verified, task cancelled\' | \'Edit verified, original session result unavailable\' | \'Edit declined\' | \'Edit not submitted\' | \'Result unknown. Check the field\' | \'Action verified\' | \'Action verified, task cancelled\' | \'Action verified, original session result unavailable\' | \'Action declined\' | \'Action not submitted\' | \'Action requires your click\' | \'Action result unknown. Check the app window\';\n    readonly recoveryEligible: boolean;\n}',
   },
   {
     name: 'RecordMutationOutcome',
@@ -13952,7 +13960,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionRecoveryActionOutcome',
-    declaration: 'export type SessionRecoveryActionOutcome = \'verified\' | \'verified-cancelled\' | \'verified-unavailable\' | \'not-submitted\' | \'rejected\' | \'unresolved\';',
+    declaration: 'export type SessionRecoveryActionOutcome = \'verified\' | \'verified-cancelled\' | \'verified-unavailable\' | \'not-submitted\' | \'requires-user-click\' | \'rejected\' | \'unresolved\';',
   },
   {
     name: 'SessionReferenceCandidate',

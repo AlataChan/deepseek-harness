@@ -849,7 +849,10 @@ let isPilotManifest = false
 if (manifestPath) {
   try {
     const parsedManifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
-    isPilotManifest = parsedManifest && parsedManifest.sealedPilotProfile === 'p1-internal-pilot-v1'
+    isPilotManifest = parsedManifest && (
+      parsedManifest.sealedPilotProfile === 'p1-internal-pilot-v1'
+      || parsedManifest.sealedPilotProfile === 'p2-internal-pilot-v1'
+    )
   } catch { /* fallback to strict default-off assertions */ }
 }
 const req = createRequire(join(harnessNm, '_anchor.cjs'))
@@ -1784,7 +1787,7 @@ const svc = new hostMod.DesktopAssistService({}, [], {
 })
 svc.mountOnContext(ctx)
 const status = svc.getVoiceStatus()
-await ctx.stop()
+await ctx.fiber.dispose()
 process.stdout.write(JSON.stringify({
   ok: Boolean(sherpaPath) && Boolean(sttMod) && hasWorker && Boolean(opMod) && status.providerSource === 'shared-speech-service',
   hasWorker,

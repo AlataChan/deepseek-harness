@@ -229,6 +229,7 @@ describe('AssistActionsWriter lifecycle, corruption refusal, deadlines, migratio
           actionId: 'act-orphan-fin',
           sessionId: 'sess-deleted',
           toolCallId: 'tc-orphan',
+          actionKind: 'edit',
           phase: 'prepared',
           fieldLabel: 'Dept',
           windowRef: 'win_0',
@@ -323,10 +324,12 @@ describe('AssistActionsWriter lifecycle, corruption refusal, deadlines, migratio
     const a1 = migrated.getAction('act-v1-a')
     expect(a1?.sanitizedEvidence).toBe('')
     expect(a1?.updatedAtMs).toBe(10)
-    expect(a1?.migrationTrail).toEqual([1, 2, 3])
+    expect(a1?.actionKind).toBe('edit')
+    expect(a1?.migrationTrail).toEqual([1, 2, 3, 4])
     const a2 = migrated.getAction('act-v1-b')
     expect(a2?.updatedAtMs).toBe(0)
-    expect(a2?.migrationTrail).toEqual([1, 2, 3])
+    expect(a2?.actionKind).toBe('edit')
+    expect(a2?.migrationTrail).toEqual([1, 2, 3, 4])
     migrated.close()
 
     /* Non-blocking snapshot reader handles transient busy contention, sustained busy exhaustion, and abort. */
@@ -508,6 +511,7 @@ describe('AssistActionsWriter lifecycle, corruption refusal, deadlines, migratio
       actionId: 'a1',
       sessionId: 's1',
       toolCallId: 'tc1',
+      actionKind: 'edit',
       phase: 'prepared',
       fieldLabel: 'Dept',
       windowRef: 'win_0',
@@ -517,7 +521,7 @@ describe('AssistActionsWriter lifecycle, corruption refusal, deadlines, migratio
       sanitizedEvidence: 'prep',
       createdAtMs: 100,
       updatedAtMs: 100,
-      migrationTrail: [1, 2, 3],
+      migrationTrail: [1, 2, 3, 4],
     }
 
     const badTasks: unknown[] = [
@@ -547,6 +551,12 @@ describe('AssistActionsWriter lifecycle, corruption refusal, deadlines, migratio
 
     const badActions: unknown[] = [
       null,
+      { ...validAction, actionKind: 'bogus' },
+      { ...validAction, actionKind: 'edit', phase: 'requires-user-click' },
+      { ...validAction, actionKind: 'edit', uiActionType: 'press' },
+      { ...validAction, actionKind: 'ui_action' },
+      { ...validAction, actionKind: 'ui_action', uiActionType: 'toggle' },
+      { ...validAction, actionKind: 'ui_action', uiActionType: 'press', desiredChecked: true },
       { ...validAction, phase: 'bogus' },
       { ...validAction, actionId: 'wrong-key' },
       { ...validAction, sessionId: '' },

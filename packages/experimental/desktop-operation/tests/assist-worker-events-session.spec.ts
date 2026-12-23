@@ -538,7 +538,9 @@ describe('assist-worker synchronous and asynchronous bridge edge cases', () => {
 
     /* notifyWorkerSetupError (default timeoutMs) + notifyWorkerResult (with error field, and rejected with/without error string). */
     const setupErrP = bridge1.notifyWorkerSetupError('missing-credential', 'no key')
-    expect(await nextReq()).toEqual({ op: 'worker_setup_error', code: 'missing-credential', detail: 'no key' })
+    const setupErrReq = await nextReq()
+    expect(setupErrReq).toMatchObject({ op: 'worker_setup_error', code: 'missing-credential', detail: 'no key' })
+    expect(typeof setupErrReq.requestId).toBe('number')
     reply(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify({ ok: true }), 'utf8'))
     await setupErrP
 

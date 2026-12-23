@@ -45,6 +45,7 @@ import {
   loadSealedAssistPolicy,
   resolveAssistPolicyConfig,
   type DesktopAssistPolicyConfig,
+  type UiActionAllowlistEntry,
 } from './assist-config.ts'
 import { AssistActionsWriter } from './assist-actions-store.ts'
 export { AssistActionsWriter } from './assist-actions-store.ts'
@@ -78,6 +79,7 @@ import {
   type AssistHelperBridge,
   type AssistLaunchTicket,
   type HelperEditExecutionResult,
+  type HelperUiActionExecutionResult,
   type HelperWindowRecord,
 } from './assist-service.ts'
 
@@ -227,6 +229,20 @@ function mapNativeEditOutcome(code: number): HelperEditExecutionResult['outcome'
     case 7: return 'readback-timeout'
     case 8: return 'revoked-after-submission'
     case 9: return 'ax-error'
+    default: return 'refused-before-submission'
+  }
+}
+
+function mapNativeUiActionOutcome(code: number): HelperUiActionExecutionResult['outcome'] {
+  switch (code) {
+    case 1: return 'refused-requires-user-click'
+    case 2: return 'refused-quiet-period'
+    case 3: return 'refused-precondition'
+    case 4: return 'refused-revoked'
+    case 5: return 'verified'
+    case 6: return 'verify-timeout'
+    case 7: return 'revoked-after-submission'
+    case 8: return 'ax-error'
     default: return 'refused-before-submission'
   }
 }
@@ -466,7 +482,7 @@ export function createAsyncSocketHelperBridge(
         }
         if (obj.requestId !== undefined && obj.requestId !== cur.requestId) {
           failPending(new Error(
-            `desktop-assist-worker: mismatched rpc_reply requestId (${String(obj.requestId)} !== ${String(cur.requestId)})`,
+            `desktop-assist-worker: mismatched rpc_reply requestId (${JSON.stringify(obj.requestId)} !== ${String(cur.requestId)})`,
           ))
           continue
         }
@@ -593,6 +609,39 @@ export function createAsyncSocketHelperBridge(
       }
       return {
         outcome: mapNativeEditOutcome(rawOutcome),
+        detail: typeof resp.detail === 'string' ? resp.detail : '',
+      }
+    },
+    async performUiAction(input) {
+      const resp = await requestJson({
+        op: 'perform_ui_action',
+        ...(input.elementToken === undefined ? {} : { elementToken: input.elementToken }),
+        controlIdentifier: input.controlIdentifier,
+        controlTitle: input.controlTitle,
+        controlRole: input.controlRole,
+        windowIndex: input.windowIndex,
+        expectedWindowTitle: input.expectedWindowTitle,
+        expectedDocument: input.expectedDocument,
+        action: input.action,
+        ...(input.desiredChecked === undefined ? {} : { desiredChecked: input.desiredChecked }),
+        expectedRevocationSeq: input.expectedRevocationSeq,
+      })
+      const rawOutcome = resp.outcome
+      const validOutcome = typeof rawOutcome === 'number'
+        && Number.isInteger(rawOutcome)
+        && rawOutcome >= 0
+        && rawOutcome <= 8
+      const contradictoryVerified = rawOutcome === 5 && resp.ok !== true
+      if (!validOutcome || contradictoryVerified) {
+        return {
+          outcome: 'ax-error',
+          detail: typeof resp.detail === 'string' && resp.detail.length > 0
+            ? resp.detail
+            : 'malformed or contradictory helper UI action reply',
+        }
+      }
+      return {
+        outcome: mapNativeUiActionOutcome(rawOutcome),
         detail: typeof resp.detail === 'string' ? resp.detail : '',
       }
     },
@@ -767,9 +816,10 @@ export function createSocketHelperBridge(
 /**
  * Build the closed mode-scoped tool schemas for desktop assistance.
  * @param mode - assistance mode (`guide` or `edit`).
+ * @param uiActionsEnabled - whether guarded `perform_ui_action` is admitted in `edit` mode.
  * @returns fixed array of admitted {@link ToolSchema} definitions.
  */
-export function buildAssistToolSchemas(mode: 'guide' | 'edit'): ToolSchema[] {
+export function buildAssistToolSchemas(mode: 'guide' | 'edit', uiActionsEnabled: boolean = false): ToolSchema[] {
   const base: ToolSchema[] = [
     {
       name: DESKTOP_ASSIST_TOOL_NAMES.observe,
@@ -804,6 +854,22 @@ export function buildAssistToolSchemas(mode: 'guide' | 'edit'): ToolSchema[] {
         additionalProperties: false,
       },
     })
+    if (uiActionsEnabled) {
+      base.push({
+        name: DESKTOP_ASSIST_TOOL_NAMES.uiAction,
+        description: 'Execute one positively qualified in-window UI control action (press, toggle, or select) by opaque controlRef.',
+        parameters: {
+          type: 'object',
+          properties: {
+            controlRef: { type: 'string' },
+            action: { type: 'string', enum: ['press', 'toggle', 'select'] },
+            desiredChecked: { type: 'boolean' },
+          },
+          required: ['controlRef', 'action'],
+          additionalProperties: false,
+        },
+      })
+    }
   }
   return base
 }
@@ -1025,6 +1091,14 @@ export async function runSealedAssistWorkerSession(options: {
       },
       pointToControl: input => options.helper.pointToControl(input),
       proposeEdit: input => options.helper.proposeEdit(input),
+      ...(options.helper.performUiAction === undefined
+        ? {}
+        : {
+          performUiAction: input => (
+            options.helper.performUiAction?.(input)
+            ?? Promise.resolve({ outcome: 'refused-before-submission' as const, detail: 'unavailable' })
+          ),
+        }),
     }, writer, attachmentPort)
     const origRevokeAndPause = activeRuntime.revokeAndPause.bind(activeRuntime)
     const origResumeFromNative = activeRuntime.resumeFromNative.bind(activeRuntime)
@@ -1074,11 +1148,15 @@ export async function runSealedAssistWorkerSession(options: {
     const baseURL = endpoint.endsWith('/v1/messages') ? endpoint.slice(0, -'/v1/messages'.length) : endpoint
     const systemPrompt = [
       'You are the sealed Octopus Desktop Assistance worker operating on the user-authorized macOS application.',
+      '',
       'Rules:',
+      '',
       '1. Always call observe_app first to inspect the available windows and opaque controlRef identifiers.',
       '2. In Guide me mode (only observe_app and point_to_control available), guide the user step by step using point_to_control with an observed controlRef and concise instruction.',
       '3. In Do it for me mode (propose_edit available), choose the most relevant editable control (prefer AXTextArea for document or note bodies and AXTextField for single-line form fields) and call propose_edit for at most one control per turn.',
-      '4. Never click buttons, send messages, or submit destructive forms. If no editable control matches the task, explain clearly what is visible and stop.',
+      options.policy.uiActionsEnabled
+        ? '4. For routine in-window controls, call perform_ui_action at most once per observation using an observed controlRef (toggle checkboxes with desiredChecked, select rows or radio/tab controls, or press positively allowlisted controls). High-impact, menu, or unqualified controls return requires-user-click and are highlighted for the user; never retry a requires-user-click or uncertain action.'
+        : '4. Never click buttons, send messages, or submit destructive forms. If no editable control matches the task, explain clearly what is visible and stop.',
       '5. After completing the requested edit or guidance, reply concisely in the same language as the user request.',
     ].join('\n')
     const sessionFolder = join(options.dshHome, 'sessions', '_no-cwd', encodeURIComponent(options.sessionId))
@@ -1212,6 +1290,35 @@ export async function runSealedAssistWorkerSession(options: {
               return JSON.parse(JSON.stringify(editRes)) as JsonValue
             },
           }))
+
+          if (options.policy.uiActionsEnabled) {
+            agentCtx.tools.register(defineTool({
+              name: DESKTOP_ASSIST_TOOL_NAMES.uiAction,
+              description: 'Execute one positively qualified in-window UI control action (press, toggle, or select) by opaque controlRef.',
+              parameters: {
+                controlRef: { type: 'string', required: true },
+                action: { type: 'string', enum: ['press', 'toggle', 'select'], required: true },
+                desiredChecked: { type: 'boolean' },
+              },
+              output: {
+                schema: { type: 'json' },
+                render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+                presentationMeta: (_args, value) =>
+                  (value as { readonly presentationMeta: Record<string, JsonValue> }).presentationMeta,
+              },
+              async execute(args, exec): Promise<JsonValue> {
+                await flushDurableSessionLog('edit')
+                const uiRes = await activeRuntime.executePerformUiAction(exec.agent?.id, {
+                  toolCallId: String(exec.callId),
+                  controlRef: args.controlRef,
+                  action: args.action,
+                  ...(args.desiredChecked === undefined ? {} : { desiredChecked: args.desiredChecked }),
+                  signal: exec.signal,
+                })
+                return JSON.parse(JSON.stringify(uiRes)) as JsonValue
+              },
+            }))
+          }
         }
 
         return activeRuntime.consumeTicketForAgentSetup(options.ticket, owningAgentId, options.sessionId)
@@ -1433,7 +1540,9 @@ export async function runSealedAssistWorkerSession(options: {
           }
           activeRuntime.finishBargeInDrain(drainedSeq)
           const settledState = activeRuntime.getState() === 'unresolved' ? 'unresolved' : 'paused'
-          const settledReason = settledState === 'unresolved' ? 'unresolved' : 'clean'
+          const settledReason = activeRuntime.getUncertainUiActionLatch() !== undefined
+            ? 'uncertain_ui_action'
+            : (settledState === 'unresolved' ? 'unresolved' : 'clean')
           await options.helper.notifyTurnSettled?.({
             sessionId: options.sessionId,
             turnSeq: drainedSeq,
@@ -1450,6 +1559,19 @@ export async function runSealedAssistWorkerSession(options: {
             || pendingFollowups.length > 0
             || activeRuntime.getGrantGeneration() !== lastTurnGrantGeneration
           ))
+        } else if (activeRuntime.getUncertainUiActionLatch() !== undefined && activeRuntime.getState() === 'paused') {
+          try {
+            await flushSession()
+            activeImageCoordinator?.markFlushedLoggedOccurrences()
+          } catch {
+            /* Best-effort flush before reporting uncertain UI action pause. */
+          }
+          await options.helper.notifyTurnSettled?.({
+            sessionId: options.sessionId,
+            turnSeq: activeRuntime.getActiveTurnSeq(),
+            settledState: 'paused',
+            settledReason: 'uncertain_ui_action',
+          })
         }
 
         /* 2. Wait while paused until resumed, terminated, or a follow-up with resumeFromPaused arrives. */
@@ -1557,7 +1679,7 @@ export async function runSealedAssistWorkerSession(options: {
             turnSeq: completedTurnSeq,
             outcome: completedOutcome,
             verifiedEdits,
-            verifiedActions: 0,
+            verifiedActions: activeRuntime.getVerifiedUiActionCount(),
             summary: completedSummary,
             speakText: sanitizeAssistSpeakText(completedSummary),
           })
@@ -1830,6 +1952,57 @@ export async function executeAssistWorkerCli(
       && ticketPayload.idleFollowupTimeoutMs >= 1000
       ? ticketPayload.idleFollowupTimeoutMs
       : undefined
+    const ticketUiActionVerifyTimeoutMs = typeof ticketPayload.uiActionVerifyTimeoutMs === 'number'
+      && Number.isSafeInteger(ticketPayload.uiActionVerifyTimeoutMs)
+      && ticketPayload.uiActionVerifyTimeoutMs >= 100
+      ? ticketPayload.uiActionVerifyTimeoutMs
+      : undefined
+    const parseTicketUiActionAllowlist = (raw: unknown): UiActionAllowlistEntry[] | undefined => {
+      if (!Array.isArray(raw)) return undefined
+      const out: UiActionAllowlistEntry[] = []
+      for (const item of raw) {
+        if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+        const r = item as Record<string, unknown>
+        if (typeof r.bundleId !== 'string' || typeof r.signingTeam !== 'string'
+          || typeof r.minVersion !== 'string' || typeof r.maxVersion !== 'string'
+          || typeof r.action !== 'string' || typeof r.controlRole !== 'string'
+          || typeof r.match !== 'object' || r.match === null || Array.isArray(r.match)) {
+          continue
+        }
+        const m = r.match as Record<string, unknown>
+        const controlIdentifier = typeof m.controlIdentifier === 'string' && m.controlIdentifier.trim().length > 0
+          ? m.controlIdentifier.trim()
+          : undefined
+        const exactStaticLabels = Array.isArray(m.exactStaticLabels)
+          ? m.exactStaticLabels.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          : undefined
+        out.push({
+          bundleId: r.bundleId,
+          signingTeam: r.signingTeam,
+          minVersion: r.minVersion,
+          maxVersion: r.maxVersion,
+          action: r.action as UiActionAllowlistEntry['action'],
+          controlRole: r.controlRole as UiActionAllowlistEntry['controlRole'],
+          ...(typeof r.expectedEffect === 'string'
+            ? { expectedEffect: r.expectedEffect as NonNullable<UiActionAllowlistEntry['expectedEffect']> }
+            : {}),
+          ...(typeof r.expectedTargetIdentifier === 'string' && r.expectedTargetIdentifier.trim().length > 0
+            ? { expectedTargetIdentifier: r.expectedTargetIdentifier.trim() }
+            : {}),
+          match: {
+            ...(controlIdentifier === undefined ? {} : { controlIdentifier }),
+            ...(exactStaticLabels !== undefined && exactStaticLabels.length > 0 ? { exactStaticLabels } : {}),
+          },
+        })
+      }
+      return out
+    }
+    const ticketUiAllowlist = parseTicketUiActionAllowlist(ticketPayload.uiActionAllowlist)
+    const ticketUiActionsRequested = mode === 'edit'
+      && ticketPayload.multiTurnEnabled === true
+      && ticketPayload.uiActionsEnabled === true
+      && ticketUiAllowlist !== undefined
+      && ticketUiAllowlist.length > 0
     const requestedPolicy: Partial<DesktopAssistPolicyConfig> = {
       guideEnabled: true,
       editEnabled: mode === 'edit',
@@ -1837,6 +2010,9 @@ export async function executeAssistWorkerCli(
       voiceInputEnabled: ticketPayload.voiceInputEnabled === true,
       spokenFeedbackEnabled: ticketPayload.spokenFeedbackEnabled === true,
       multiTurnEnabled: ticketPayload.multiTurnEnabled === true,
+      uiActionsEnabled: ticketUiActionsRequested,
+      ...(ticketUiActionsRequested ? { uiActionAllowlist: ticketUiAllowlist } : {}),
+      ...(ticketUiActionVerifyTimeoutMs === undefined ? {} : { uiActionVerifyTimeoutMs: ticketUiActionVerifyTimeoutMs }),
       ...(ticketPausedLeaseTimeoutMs === undefined ? {} : { pausedLeaseTimeoutMs: ticketPausedLeaseTimeoutMs }),
       ...(ticketIdleFollowupTimeoutMs === undefined ? {} : { idleFollowupTimeoutMs: ticketIdleFollowupTimeoutMs }),
       ...(ticketHeartbeatMs === undefined ? {} : { helperHeartbeatMs: ticketHeartbeatMs }),

@@ -330,6 +330,7 @@ export type DesktopAssistRecoveryActionOutcome =
   | 'verified-cancelled'
   | 'verified-unavailable'
   | 'not-submitted'
+  | 'requires-user-click'
   | 'rejected'
   | 'unresolved'
 
@@ -1912,6 +1913,9 @@ export class DesktopAssistService {
     const action = snap.actions.find(a => a.actionId === request.actionId && a.sessionId === request.sessionId)
     if (task === undefined || action === undefined || !task.teardownConfirmed) {
       return { status: 'unavailable' }
+    }
+    if (action.actionKind !== 'edit') {
+      return { status: 'manual-inspection' }
     }
     const isUnresolved = action.phase === 'prepared'
       || action.phase === 'possibly-submitted'
@@ -3927,6 +3931,9 @@ export class DesktopAssistService {
         routeDigest: verifiedRoute.routeDigest,
         isLoopbackHttp: verifiedRoute.isLoopbackHttp,
         editAllowlist: this.policy.editAllowlist,
+        uiActionsEnabled: this.policy.uiActionsEnabled,
+        uiActionAllowlist: this.policy.uiActionAllowlist,
+        uiActionVerifyTimeoutMs: this.policy.uiActionVerifyTimeoutMs,
         allowedDocuments: canonicalAllowedDocuments,
         voiceInputEnabled: this.policy.voiceInputEnabled,
         globalPttHotkeyEnabled: this.policy.globalPttHotkeyEnabled,
@@ -4626,16 +4633,24 @@ function mapPresentationLabelToOutcome(
 ): DesktopAssistRecoveryActionOutcome {
   switch (label) {
     case 'Edit verified':
+    case 'Action verified':
       return 'verified'
     case 'Edit verified, task cancelled':
+    case 'Action verified, task cancelled':
       return 'verified-cancelled'
     case 'Edit verified, original session result unavailable':
+    case 'Action verified, original session result unavailable':
       return 'verified-unavailable'
     case 'Edit not submitted':
+    case 'Action not submitted':
       return 'not-submitted'
+    case 'Action requires your click':
+      return 'requires-user-click'
     case 'Edit declined':
+    case 'Action declined':
       return 'rejected'
     case 'Result unknown. Check the field':
+    case 'Action result unknown. Check the app window':
       return 'unresolved'
   }
 }

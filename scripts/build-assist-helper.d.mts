@@ -24,11 +24,30 @@ export interface ReadinessManifestMetadata {
 }
 
 export interface PilotManifestMetadata {
-  readonly sealedPilotProfile: 'p1-internal-pilot-v1'
+  readonly sealedPilotProfile: 'p2-internal-pilot-v1'
   readonly sealedPolicy: {
     readonly guideEnabled: true
     readonly editEnabled: true
     readonly imageAssistEnabled: false
+    readonly voiceInputEnabled: true
+    readonly globalPttHotkeyEnabled: true
+    readonly spokenFeedbackEnabled: true
+    readonly multiTurnEnabled: true
+    readonly uiActionsEnabled: true
+    readonly uiActionAllowlist: ReadonlyArray<{
+      readonly bundleId: string
+      readonly signingTeam: string
+      readonly minVersion: string
+      readonly maxVersion: string
+      readonly action: 'press' | 'toggle' | 'select'
+      readonly controlRole: string
+      readonly expectedEffect?: string
+      readonly expectedTargetIdentifier?: string
+      readonly match: {
+        readonly controlIdentifier?: string
+        readonly exactStaticLabels?: readonly string[]
+      }
+    }>
     readonly editAllowlist: ReadonlyArray<{
       readonly bundleId: string
       readonly signingTeam: string

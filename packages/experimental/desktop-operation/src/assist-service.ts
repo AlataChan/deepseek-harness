@@ -27,6 +27,7 @@ import {
   deriveVerifiedRoute,
   resolveAssistPolicyConfig,
   type DesktopAssistPolicyConfig,
+  type UiActionAllowlistEntry,
   type VerifiedAssistRoute,
 } from './assist-config.ts'
 import { parseStrictPngBase64 } from './assist-masked-attachments.ts'
@@ -34,6 +35,7 @@ import {
   type AssistActionPhase,
   type AssistActionsWriter,
   type AssistTaskRecord,
+  type AssistUiActionType,
 } from './assist-actions-store.ts'
 
 /** Reserved unlisted preset identity for sealed desktop assistance runs. */
@@ -44,6 +46,7 @@ export const DESKTOP_ASSIST_TOOL_NAMES = {
   observe: 'observe_app',
   point: 'point_to_control',
   edit: 'propose_edit',
+  uiAction: 'perform_ui_action',
 } as const
 
 /** Shared Host/helper lifecycle states for one assistance task. */
@@ -160,6 +163,10 @@ export interface SanitizedControlSummary {
   readonly focused: boolean
   readonly editable: boolean
   readonly isEmpty: boolean
+  readonly checked?: boolean | 'mixed'
+  readonly selected?: boolean
+  readonly expanded?: boolean
+  readonly uiActionQualified?: boolean
 }
 
 /** Sanitized per-window observation summary sent to the model. */
@@ -182,6 +189,10 @@ export interface HelperControlRecord {
   readonly focused: boolean
   readonly editable: boolean
   readonly isEmpty: boolean
+  readonly checked?: boolean | 'mixed'
+  readonly selected?: boolean
+  readonly expanded?: boolean
+  readonly insideTabGroup?: boolean
   readonly localValueSha256?: string
   readonly elementToken?: string
   readonly editRevision?: string
@@ -206,6 +217,21 @@ export interface HelperEditExecutionResult {
     | 'verified'
     | 'readback-mismatch'
     | 'readback-timeout'
+    | 'revoked-after-submission'
+    | 'ax-error'
+  readonly detail: string
+}
+
+/** Result of one helper guarded UI control action returned over the private socket. */
+export interface HelperUiActionExecutionResult {
+  readonly outcome:
+    | 'refused-before-submission'
+    | 'refused-requires-user-click'
+    | 'refused-quiet-period'
+    | 'refused-precondition'
+    | 'refused-revoked'
+    | 'verified'
+    | 'verify-timeout'
     | 'revoked-after-submission'
     | 'ax-error'
   readonly detail: string
@@ -282,6 +308,19 @@ export interface AssistHelperBridge {
     readonly newValue: string
     readonly expectedRevocationSeq: number
   }): Promise<HelperEditExecutionResult>
+  performUiAction?(input: {
+    readonly targetPid: number
+    readonly windowIndex: number
+    readonly expectedWindowTitle: string
+    readonly expectedDocument: string
+    readonly controlIdentifier: string
+    readonly controlTitle: string
+    readonly controlRole: string
+    readonly elementToken?: string
+    readonly action: AssistUiActionType
+    readonly desiredChecked?: boolean
+    readonly expectedRevocationSeq: number
+  }): Promise<HelperUiActionExecutionResult>
   notifyTurnCompleted?(input: {
     readonly sessionId: string
     readonly turnSeq: number
@@ -372,6 +411,113 @@ interface LocalControlBinding {
   readonly elementToken?: string
   readonly editRevision?: string
   readonly editable: boolean
+  readonly checked?: boolean | 'mixed'
+  readonly selected?: boolean
+  readonly expanded?: boolean
+  readonly insideTabGroup?: boolean
+}
+
+const DENYLIST_OUTBOUND_EN = /\b(?:send|submit|post|publish|share|reply all)\b/i
+const DENYLIST_OUTBOUND_ZH = /(?:发送|提交|发布|分享|全部回复)/
+const DENYLIST_DESTRUCTIVE_EN = /\b(?:delete|remove|trash|erase|format|empty|clear all|overwrite)\b/i
+const DENYLIST_DESTRUCTIVE_ZH = /(?:删除|移除|移到废纸篓|抹掉|清空|覆盖)/
+const DENYLIST_FINANCIAL_AUTH_EN = /\b(?:pay|buy|purchase|checkout|confirm order|authorize|grant|install|uninstall|quit)\b/i
+const DENYLIST_FINANCIAL_AUTH_ZH = /(?:支付|购买|结账|授权|安装|退出)/
+
+/**
+ * Defense-in-depth deterministic high-impact control firewall evaluated independently by both
+ * `assist-service.ts` (before persistence) and native `assist_ax.m` (before AX execution).
+ * Always overrides positive allowlist rules and forces `requires-user-click`.
+ * @param input - observed control role, subrole, identifier, static label, and sheet flag.
+ * @returns denylist match decision and matched category.
+ */
+export function isHighImpactDenylistedUiControl(input: {
+  readonly role: string
+  readonly subrole?: string
+  readonly identifier: string
+  readonly staticLabel: string
+  readonly inSheet?: boolean
+}): { readonly denylisted: boolean; readonly category?: string } {
+  if (
+    input.inSheet === true
+    || input.role === 'AXPopUpButton'
+    || input.role === 'AXMenuButton'
+    || input.role === 'AXSheet'
+    || input.role === 'AXSystemDialog'
+    || input.subrole === 'AXSystemDialog'
+  ) {
+    return { denylisted: true, category: 'system-modal-or-menu' }
+  }
+  const fields = [input.identifier, input.staticLabel]
+  for (const text of fields) {
+    if (text.length === 0) continue
+    if (DENYLIST_OUTBOUND_EN.test(text) || DENYLIST_OUTBOUND_ZH.test(text)) {
+      return { denylisted: true, category: 'outbound-send-publish' }
+    }
+    if (DENYLIST_DESTRUCTIVE_EN.test(text) || DENYLIST_DESTRUCTIVE_ZH.test(text)) {
+      return { denylisted: true, category: 'destructive-mutation' }
+    }
+    if (DENYLIST_FINANCIAL_AUTH_EN.test(text) || DENYLIST_FINANCIAL_AUTH_ZH.test(text)) {
+      return { denylisted: true, category: 'financial-auth-lifecycle' }
+    }
+  }
+  return { denylisted: false }
+}
+
+/**
+ * Evaluate fail-closed positive qualification of one observed control against `uiActionAllowlist`.
+ * Never accepts wildcards; requires a concrete `controlIdentifier` on rows and tabs.
+ * @param allowlist - validated sealed `uiActionAllowlist` rules.
+ * @param target - verified target application identity.
+ * @param action - requested UI action verb.
+ * @param control - observed control role, identifier, static label, and tab-group flag.
+ * @returns matching {@link UiActionAllowlistEntry} or `undefined`.
+ */
+export function matchUiActionAllowlistRule(
+  allowlist: readonly UiActionAllowlistEntry[],
+  target: {
+    readonly bundleId: string
+    readonly signingTeam: string
+    readonly version: string
+  },
+  action: AssistUiActionType,
+  control: {
+    readonly role: string
+    readonly identifier: string
+    readonly staticLabel: string
+    readonly insideTabGroup?: boolean
+  },
+): UiActionAllowlistEntry | undefined {
+  const isRowOrTab = control.role === 'AXRow'
+    || control.role === 'AXOutlineRow'
+    || control.role === 'AXTab'
+    || control.insideTabGroup === true
+  for (const rule of allowlist) {
+    if (rule.bundleId !== target.bundleId || rule.signingTeam !== target.signingTeam) continue
+    if (compareDottedVersions(target.version, rule.minVersion) < 0) continue
+    if (compareDottedVersions(target.version, rule.maxVersion) > 0) continue
+    if (rule.action !== action) continue
+    const roleMatches = rule.controlRole === control.role
+      || (control.insideTabGroup === true && rule.controlRole === 'AXTabGroup'
+        && (control.role === 'AXRadioButton' || control.role === 'AXButton' || control.role === 'AXTab'))
+    if (!roleMatches) continue
+
+    const reqId = rule.match.controlIdentifier?.trim() ?? ''
+    const exactLabels = rule.match.exactStaticLabels ?? []
+    if (isRowOrTab) {
+      if (reqId.length === 0 || reqId === '*' || reqId !== control.identifier) continue
+      return rule
+    }
+    if (reqId.length > 0) {
+      if (reqId === '*' || reqId !== control.identifier) continue
+      if (exactLabels.length > 0 && !exactLabels.includes(control.staticLabel)) continue
+      return rule
+    }
+    if (exactLabels.length > 0 && control.staticLabel.length > 0 && exactLabels.includes(control.staticLabel)) {
+      return rule
+    }
+  }
+  return undefined
 }
 
 const ANONYMOUS_USER_ID_FILE = '.anonymous-user-id'
@@ -516,6 +662,8 @@ export class DesktopAssistRuntime {
   private preDispatchGuardBound = false
   private awaitingModelDeliveryAfterEdit = false
   private verifiedEditCount = 0
+  private verifiedUiActionCount = 0
+  private uncertainUiActionLatch: { readonly turnSeq: number; readonly controlFingerprint: string } | undefined
   private inFlightToolCall = false
   private inFlightMutationCount = 0
   private readonly mutationDrainWaiters: Array<() => void> = []
@@ -593,6 +741,20 @@ export class DesktopAssistRuntime {
    * @returns active user instruction text.
    */
   getActiveInstructionText(): string { return this.activeInstructionText }
+
+  /**
+   * Count of durably verified guarded UI actions completed in this session.
+   * @returns non-negative verified UI action count.
+   */
+  getVerifiedUiActionCount(): number { return this.verifiedUiActionCount }
+
+  /**
+   * Current code-enforced anti-replay latch after an uncertain post-submission UI action.
+   * @returns active latch record or `undefined`.
+   */
+  getUncertainUiActionLatch(): { readonly turnSeq: number; readonly controlFingerprint: string } | undefined {
+    return this.uncertainUiActionLatch
+  }
 
   /**
    * Count of currently running AX mutation tool calls awaiting native readback and durable phase commit.
@@ -703,6 +865,9 @@ export class DesktopAssistRuntime {
       if (!input.resumeFromPaused) {
         return { ok: false, reason: 'paused_without_resume' }
       }
+      if (this.uncertainUiActionLatch !== undefined && input.turnSeq > this.uncertainUiActionLatch.turnSeq) {
+        this.uncertainUiActionLatch = undefined
+      }
       this.resumeFromNative(input.expectedRevocationSeq)
     } else {
       this.helperRevocationSeq = Math.max(this.helperRevocationSeq, input.expectedRevocationSeq)
@@ -724,9 +889,17 @@ export class DesktopAssistRuntime {
    */
   admittedToolNames(): readonly string[] {
     if (this.activeTicket === undefined) return []
-    return this.activeTicket.mode === 'edit'
-      ? [DESKTOP_ASSIST_TOOL_NAMES.observe, DESKTOP_ASSIST_TOOL_NAMES.point, DESKTOP_ASSIST_TOOL_NAMES.edit]
-      : [DESKTOP_ASSIST_TOOL_NAMES.observe, DESKTOP_ASSIST_TOOL_NAMES.point]
+    if (this.activeTicket.mode !== 'edit') {
+      return [DESKTOP_ASSIST_TOOL_NAMES.observe, DESKTOP_ASSIST_TOOL_NAMES.point]
+    }
+    return this.policy.uiActionsEnabled
+      ? [
+        DESKTOP_ASSIST_TOOL_NAMES.observe,
+        DESKTOP_ASSIST_TOOL_NAMES.point,
+        DESKTOP_ASSIST_TOOL_NAMES.edit,
+        DESKTOP_ASSIST_TOOL_NAMES.uiAction,
+      ]
+      : [DESKTOP_ASSIST_TOOL_NAMES.observe, DESKTOP_ASSIST_TOOL_NAMES.point, DESKTOP_ASSIST_TOOL_NAMES.edit]
   }
 
   /**
@@ -886,6 +1059,9 @@ export class DesktopAssistRuntime {
   resumeFromNative(revocationSeq?: number): void {
     if (this.state !== 'paused') {
       throw new Error(`desktop-assist: cannot resume from state '${this.state}'`)
+    }
+    if (this.uncertainUiActionLatch !== undefined) {
+      throw new Error('desktop-assist: bare Resume is blocked after an uncertain UI action; submit a new follow-up instruction')
     }
     if (typeof revocationSeq === 'number' && Number.isFinite(revocationSeq)) {
       if (revocationSeq < this.helperRevocationSeq) {
@@ -1082,7 +1258,30 @@ export class DesktopAssistRuntime {
             ...(ctrl.elementToken === undefined ? {} : { elementToken: ctrl.elementToken }),
             ...(ctrl.editRevision === undefined ? {} : { editRevision: ctrl.editRevision }),
             editable: ctrl.editable,
+            ...(ctrl.checked === undefined ? {} : { checked: ctrl.checked }),
+            ...(ctrl.selected === undefined ? {} : { selected: ctrl.selected }),
+            ...(ctrl.expanded === undefined ? {} : { expanded: ctrl.expanded }),
+            ...(ctrl.insideTabGroup === undefined ? {} : { insideTabGroup: ctrl.insideTabGroup }),
           })
+          let uiActionQualified: boolean | undefined
+          if (this.policy.uiActionsEnabled && !ctrl.editable) {
+            const deny = isHighImpactDenylistedUiControl({
+              role: ctrl.role,
+              identifier: ctrl.identifier,
+              staticLabel: ctrl.staticLabel,
+            })
+            const target = {
+              bundleId: ticket.targetBundleId,
+              signingTeam: ticket.targetSigningTeam,
+              version: ticket.targetVersion,
+            }
+            const matchedAny = !deny.denylisted && (
+              matchUiActionAllowlistRule(this.policy.uiActionAllowlist, target, 'press', ctrl) !== undefined
+              || matchUiActionAllowlistRule(this.policy.uiActionAllowlist, target, 'toggle', ctrl) !== undefined
+              || matchUiActionAllowlistRule(this.policy.uiActionAllowlist, target, 'select', ctrl) !== undefined
+            )
+            uiActionQualified = matchedAny
+          }
           controls.push({
             controlRef,
             windowRef,
@@ -1092,6 +1291,10 @@ export class DesktopAssistRuntime {
             focused: ctrl.focused,
             editable: ctrl.editable,
             isEmpty: ctrl.isEmpty,
+            ...(ctrl.checked === undefined ? {} : { checked: ctrl.checked }),
+            ...(ctrl.selected === undefined ? {} : { selected: ctrl.selected }),
+            ...(ctrl.expanded === undefined ? {} : { expanded: ctrl.expanded }),
+            ...(uiActionQualified === undefined ? {} : { uiActionQualified }),
           })
         }
 
@@ -1464,6 +1667,263 @@ export class DesktopAssistRuntime {
         binding.windowRef,
         false,
       )
+    } finally {
+      this.inFlightToolCall = false
+      this.inFlightMutationCount = Math.max(0, this.inFlightMutationCount - 1)
+      if (this.inFlightMutationCount === 0) {
+        this.flushMutationDrainWaiters()
+      }
+      if (this.pendingTeardownConfirmation && this.owningSessionId !== undefined) {
+        this.pendingTeardownConfirmation = false
+        this.writer.markTaskTeardownConfirmed(this.owningSessionId)
+      }
+    }
+  }
+
+  /**
+   * Execute `perform_ui_action` in Do it for me mode when `uiActionsEnabled` is `true`:
+   * - Validates mode, policy gate, `desiredChecked`, opaque `controlRef`, and anti-replay latch.
+   * - Runs defense-in-depth high-impact denylist BEFORE positive `uiActionAllowlist` qualification;
+   *   any denylisted or unqualified control performs ZERO AX clicks, records durable
+   *   `requires-user-click`, and highlights the control via `pointToControl`.
+   * - Persists durable `prepared` (`actionKind: 'ui_action'`) before helper submission and waits
+   *   for target-anchored postcondition verification inside `inFlightMutationCount`.
+   * - On post-submission uncertain outcome, sets `uncertainUiActionLatch`, pauses without replay,
+   *   and grants zero continuation observation permits.
+   * @param callerAgentId - owning Agent ID authorized to invoke the tool.
+   * @param input - tool call ID, opaque `controlRef`, action verb, optional `desiredChecked`, and abort signal.
+   * @returns schema-valid {@link ProposeEditToolResult}.
+   */
+  async executePerformUiAction(
+    callerAgentId: string | undefined,
+    input: {
+      readonly toolCallId: string
+      readonly controlRef: string
+      readonly action: AssistUiActionType
+      readonly desiredChecked?: boolean
+      readonly signal?: AbortSignal
+    },
+  ): Promise<ProposeEditToolResult> {
+    const { ticket, sessionId, generation } = this.assertToolCaller(callerAgentId)
+    if (ticket.mode !== 'edit' || !this.policy.uiActionsEnabled) {
+      throw new Error('desktop-assist: perform_ui_action is not registered or permitted by policy')
+    }
+    if (this.preDispatchGuardBound && this.awaitingModelDeliveryAfterEdit) {
+      return this.formatEditResult('none', 'rejected', 'Action declined', 'unknown', 'unknown', false)
+    }
+    if (input.action === 'toggle') {
+      if (typeof input.desiredChecked !== 'boolean') {
+        return this.formatEditResult('none', 'not-submitted', 'Action not submitted', 'unknown', 'unknown', false)
+      }
+    } else if (input.desiredChecked !== undefined) {
+      return this.formatEditResult('none', 'not-submitted', 'Action not submitted', 'unknown', 'unknown', false)
+    }
+
+    const binding = this.controlBindings.get(input.controlRef)
+    if (binding === undefined) {
+      return this.formatEditResult('none', 'rejected', 'Action declined', 'unknown', 'unknown', false)
+    }
+    this.controlBindings.clear()
+    this.awaitingModelDeliveryAfterEdit = true
+
+    const fieldLabel = binding.staticLabel || binding.identifier || binding.role
+    const controlFingerprint = `${String(binding.windowIndex)}:${binding.role}:${binding.identifier}:${binding.staticLabel}`
+    if (this.uncertainUiActionLatch !== undefined && this.uncertainUiActionLatch.controlFingerprint === controlFingerprint) {
+      return this.formatEditResult('none', 'not-submitted', 'Action not submitted', fieldLabel, binding.windowRef, false)
+    }
+
+    const triggerRequiresUserClick = async (actionId: string, evidence: string): Promise<ProposeEditToolResult> => {
+      this.tryPersistFinalPhase(actionId, 'requires-user-click', evidence)
+      const prompt = 'This action requires your click — highlighted for you'
+      try {
+        await this.helper.pointToControl({
+          windowIndex: binding.windowIndex,
+          controlIdentifier: binding.identifier,
+          controlTitle: binding.staticLabel,
+          label: prompt,
+          instruction: prompt,
+          staticLabel: binding.staticLabel,
+          ...(this.policy.spokenFeedbackEnabled ? { speakText: sanitizeAssistSpeakText(prompt) } : {}),
+        })
+      } catch {
+        /* Highlight failure never escalates into an auto-click. */
+      }
+      return this.formatEditResult(actionId, 'requires-user-click', 'Action requires your click', fieldLabel, binding.windowRef, false)
+    }
+
+    const denyCheck = isHighImpactDenylistedUiControl({
+      role: binding.role,
+      identifier: binding.identifier,
+      staticLabel: binding.staticLabel,
+    })
+    const matchedRule = denyCheck.denylisted
+      ? undefined
+      : matchUiActionAllowlistRule(
+        this.policy.uiActionAllowlist,
+        {
+          bundleId: ticket.targetBundleId,
+          signingTeam: ticket.targetSigningTeam,
+          version: ticket.targetVersion,
+        },
+        input.action,
+        binding,
+      )
+
+    if (denyCheck.denylisted || matchedRule === undefined) {
+      const actionId = `act_${randomUUID()}`
+      const reason = denyCheck.denylisted
+        ? `high-impact denylist override (${denyCheck.category ?? 'blocked'})`
+        : 'control failed positive uiActionAllowlist qualification'
+      try {
+        this.writer.persistPrepared({
+          actionId,
+          sessionId,
+          toolCallId: input.toolCallId,
+          actionKind: 'ui_action',
+          uiActionType: input.action,
+          ...(input.action === 'toggle' ? { desiredChecked: input.desiredChecked } : {}),
+          fieldLabel,
+          windowRef: binding.windowRef,
+          controlRef: binding.controlRef,
+          ...(binding.documentId.length > 0 ? { documentId: binding.documentId } : {}),
+          ...(binding.identifier.length > 0 ? { controlIdentifier: binding.identifier } : {}),
+          sanitizedEvidence: reason,
+          createdAtMs: this.nowMs(),
+          updatedAtMs: this.nowMs(),
+        })
+      } catch {
+        return this.formatEditResult('none', 'requires-user-click', 'Action requires your click', fieldLabel, binding.windowRef, false)
+      }
+      return await triggerRequiresUserClick(actionId, reason)
+    }
+
+    if (this.drainingTurnSeq !== undefined || input.signal?.aborted) {
+      return this.formatEditResult('none', 'not-submitted', 'Action not submitted', fieldLabel, binding.windowRef, false)
+    }
+    if (this.helper.performUiAction === undefined) {
+      return this.formatEditResult('none', 'not-submitted', 'Action not submitted', fieldLabel, binding.windowRef, false)
+    }
+
+    this.inFlightToolCall = true
+    this.inFlightMutationCount += 1
+    const actionId = `act_${randomUUID()}`
+    try {
+      try {
+        this.writer.persistPrepared({
+          actionId,
+          sessionId,
+          toolCallId: input.toolCallId,
+          actionKind: 'ui_action',
+          uiActionType: input.action,
+          ...(input.action === 'toggle' ? { desiredChecked: input.desiredChecked } : {}),
+          fieldLabel,
+          windowRef: binding.windowRef,
+          controlRef: binding.controlRef,
+          ...(binding.documentId.length > 0 ? { documentId: binding.documentId } : {}),
+          ...(binding.identifier.length > 0 ? { controlIdentifier: binding.identifier } : {}),
+          sanitizedEvidence: 'prepared UI action before helper submission',
+          createdAtMs: this.nowMs(),
+          updatedAtMs: this.nowMs(),
+        })
+      } catch {
+        const lateRow = this.writer.getAction(actionId)
+        if (lateRow !== undefined) {
+          const finalizedLate = this.tryPersistFinalPhase(actionId, 'not-submitted', 'late prepared commit cancelled before helper submission')
+          if (!finalizedLate) {
+            this.uncertainUiActionLatch = { turnSeq: this.activeTurnSeq, controlFingerprint }
+            this.transitionIfNotTerminated('unresolved')
+            return this.formatEditResult(actionId, 'unknown', 'Action result unknown. Check the app window', fieldLabel, binding.windowRef, false)
+          }
+        }
+        return this.formatEditResult(actionId, 'not-submitted', 'Action not submitted', fieldLabel, binding.windowRef, false)
+      }
+
+      this.transitionIfNotTerminated('delivering')
+      const nativeResult = await this.helper.performUiAction({
+        targetPid: ticket.targetPid,
+        windowIndex: binding.windowIndex,
+        expectedWindowTitle: binding.windowTitle,
+        expectedDocument: binding.documentId,
+        controlIdentifier: binding.identifier,
+        controlTitle: binding.staticLabel,
+        controlRole: binding.role,
+        ...(binding.elementToken === undefined ? {} : { elementToken: binding.elementToken }),
+        action: input.action,
+        ...(input.desiredChecked === undefined ? {} : { desiredChecked: input.desiredChecked }),
+        expectedRevocationSeq: this.helperRevocationSeq,
+      })
+
+      if (nativeResult.outcome === 'refused-requires-user-click') {
+        if (this.state !== 'terminated' && this.state !== 'paused' && this.grantGeneration === generation) {
+          this.transition('active')
+        }
+        return await triggerRequiresUserClick(actionId, nativeResult.detail)
+      }
+
+      if (
+        nativeResult.outcome === 'refused-before-submission'
+        || nativeResult.outcome === 'refused-quiet-period'
+        || nativeResult.outcome === 'refused-precondition'
+        || nativeResult.outcome === 'refused-revoked'
+      ) {
+        const finalizedNotSubmitted = this.tryPersistFinalPhase(actionId, 'not-submitted', nativeResult.detail)
+        if (!finalizedNotSubmitted) {
+          this.uncertainUiActionLatch = { turnSeq: this.activeTurnSeq, controlFingerprint }
+          this.transitionIfNotTerminated('unresolved')
+          return this.formatEditResult(actionId, 'unknown', 'Action result unknown. Check the app window', fieldLabel, binding.windowRef, false)
+        }
+        if (this.state !== 'terminated' && this.state !== 'paused' && this.grantGeneration === generation) {
+          if (nativeResult.outcome === 'refused-revoked') {
+            this.revokeAndPause()
+          } else {
+            this.transition('active')
+          }
+        }
+        return this.formatEditResult(actionId, 'not-submitted', 'Action not submitted', fieldLabel, binding.windowRef, false)
+      }
+
+      this.transitionIfNotTerminated('verifying')
+      if (nativeResult.outcome === 'verified' && !input.signal?.aborted && this.grantGeneration === generation && this.state !== 'terminated') {
+        try {
+          this.writer.persistFinalPhase(actionId, 'verified', nativeResult.detail, this.nowMs())
+        } catch {
+          const onDisk = this.writer.getAction(actionId)
+          if (onDisk?.phase === 'verified') {
+            this.verifiedUiActionCount += 1
+            this.transition('active')
+            this.controlBindings.clear()
+            this.issueObservationPermit()
+            return this.formatEditResult(actionId, 'verified', 'Action verified', fieldLabel, binding.windowRef, false, {
+              verifiedCount: this.verifiedUiActionCount,
+            })
+          }
+          this.tryPersistFinalPhase(actionId, 'unknown', 'durable verified UI action write failed')
+          this.uncertainUiActionLatch = { turnSeq: this.activeTurnSeq, controlFingerprint }
+          this.transitionIfNotTerminated('unresolved')
+          return this.formatEditResult(actionId, 'unknown', 'Action result unknown. Check the app window', fieldLabel, binding.windowRef, false)
+        }
+        this.verifiedUiActionCount += 1
+        this.transition('active')
+        this.controlBindings.clear()
+        this.issueObservationPermit()
+        return this.formatEditResult(actionId, 'verified', 'Action verified', fieldLabel, binding.windowRef, false, {
+          verifiedCount: this.verifiedUiActionCount,
+        })
+      }
+
+      /* Post-submission timeout, AX error, or revocation: latch anti-replay, pause without auto-replay,
+         and grant zero continuation observation permits. */
+      this.tryPersistFinalPhase(actionId, 'unknown', nativeResult.detail)
+      this.uncertainUiActionLatch = { turnSeq: this.activeTurnSeq, controlFingerprint }
+      if (this.state !== 'terminated' && this.state !== 'paused') {
+        this.revokeAndPause()
+      }
+      return this.formatEditResult(actionId, 'unknown', 'Action result unknown. Check the app window', fieldLabel, binding.windowRef, false)
+    } catch (_execError: unknown) {
+      this.tryPersistFinalPhase(actionId, 'unknown', 'interrupted after prepared UI action')
+      this.uncertainUiActionLatch = { turnSeq: this.activeTurnSeq, controlFingerprint }
+      this.transitionIfNotTerminated('unresolved')
+      return this.formatEditResult(actionId, 'unknown', 'Action result unknown. Check the app window', fieldLabel, binding.windowRef, false)
     } finally {
       this.inFlightToolCall = false
       this.inFlightMutationCount = Math.max(0, this.inFlightMutationCount - 1)
@@ -1852,6 +2312,19 @@ export class DesktopAssistRuntime {
               requestedValue: { type: 'string' },
             },
             required: ['controlRef', 'requestedValue'],
+            additionalProperties: false,
+          },
+        },
+        perform_ui_action: {
+          description: 'Execute one positively qualified in-window UI control action (press, toggle, or select) by opaque controlRef.',
+          input_schema: {
+            type: 'object',
+            properties: {
+              controlRef: { type: 'string' },
+              action: { type: 'string', enum: ['press', 'toggle', 'select'] },
+              desiredChecked: { type: 'boolean' },
+            },
+            required: ['controlRef', 'action'],
             additionalProperties: false,
           },
         },

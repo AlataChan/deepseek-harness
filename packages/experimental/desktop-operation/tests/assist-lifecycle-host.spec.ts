@@ -540,6 +540,7 @@ describe('DesktopAssistService readiness, history, reconciliation, and refusal p
         actionId: 'act-1',
         sessionId: 'sess-1',
         toolCallId: 'call-1',
+        actionKind: 'edit',
         phase: 'verified',
         fieldLabel: 'Title',
         windowRef: 'win-1',
@@ -737,7 +738,7 @@ const seedBoundTaskRow = (dshHome, sessionId, mode) => {
   const db = new DatabaseSync(dbPath)
   try {
     const rec = {
-      schemaRevision: 3,
+      schemaRevision: 4,
       sessionId,
       createdAtMs: Date.now(),
       appDisplayName: 'Fake Fixture',
@@ -1204,7 +1205,7 @@ const seedTask = (dshHome, sessionId) => {
     db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
       sessionId,
       JSON.stringify({
-        schemaRevision: 3,
+        schemaRevision: 4,
         sessionId,
         createdAtMs: Date.now(),
         appDisplayName: 'Linkage Fixture',
@@ -1395,7 +1396,7 @@ const seedTask = (dshHome, sessionId) => {
     db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
       sessionId,
       JSON.stringify({
-        schemaRevision: 3,
+        schemaRevision: 4,
         sessionId,
         createdAtMs: Date.now(),
         appDisplayName: 'Native Events Fixture',
@@ -1681,7 +1682,7 @@ const seedTask = (dshHome, sessionId) => {
     db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
       sessionId,
       JSON.stringify({
-        schemaRevision: 3,
+        schemaRevision: 4,
         sessionId,
         createdAtMs: Date.now(),
         appDisplayName: 'Partial Cleanup Fixture',
@@ -1873,7 +1874,7 @@ const seedTask = (dshHome, sessionId) => {
     db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
       sessionId,
       JSON.stringify({
-        schemaRevision: 3,
+        schemaRevision: 4,
         sessionId,
         createdAtMs: Date.now(),
         appDisplayName: 'Audit45 Fixture',
@@ -2096,7 +2097,7 @@ const seedTask = (dshHome, sessionId) => {
     db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
       sessionId,
       JSON.stringify({
-        schemaRevision: 3,
+        schemaRevision: 4,
         sessionId,
         createdAtMs: Date.now(),
         appDisplayName: 'Lease2 Fixture',
@@ -2341,7 +2342,7 @@ const seedTask = (dshHome, sessionId) => {
     db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
       sessionId,
       JSON.stringify({
-        schemaRevision: 3,
+        schemaRevision: 4,
         sessionId,
         createdAtMs: Date.now(),
         appDisplayName: 'Lease3 Fixture',
@@ -2667,7 +2668,7 @@ const seedTask = (dshHome, sessionId) => {
     db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
       sessionId,
       JSON.stringify({
-        schemaRevision: 3,
+        schemaRevision: 4,
         sessionId,
         createdAtMs: Date.now(),
         appDisplayName: 'Telemetry Fixture',
