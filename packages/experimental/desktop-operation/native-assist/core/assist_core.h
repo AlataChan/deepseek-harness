@@ -64,6 +64,8 @@ typedef enum {
   ASSIST_CONTROL_NEXT = 7,
   ASSIST_CONTROL_DISAMBIGUATE = 8,
   ASSIST_CONTROL_RECOVERY = 9,
+  ASSIST_CONTROL_PTT = 10,
+  ASSIST_CONTROL_VOICE_CANCEL = 11,
 } AssistControlKind;
 
 typedef enum {
@@ -74,6 +76,7 @@ typedef enum {
   ASSIST_INPUT_GRANT_REJECTED = 4,
   ASSIST_INPUT_TARGET_INTERFERENCE = 5,
   ASSIST_INPUT_OTHER_APP_BENIGN = 6,
+  ASSIST_INPUT_HELPER_CONTROL = 7,
 } AssistInputDecision;
 
 typedef enum {
@@ -265,6 +268,9 @@ AssistInputDecision assist_classify_input_event(
 
 bool assist_observer_start(int32_t target_app_pid, bool enable_emergency_shortcut);
 void assist_observer_stop(void);
+void assist_observer_set_ptt_shortcut(int32_t keycode, uint64_t required_cg_modifier_mask, bool enabled);
+void assist_observer_set_escape_cancel_armed(bool armed);
+bool assist_classify_hotkey_exemption(int64_t cg_event_type, int64_t keycode, uint64_t cg_flags);
 void assist_observer_trigger_stop(void);
 void assist_observer_trigger_takeover(void);
 bool assist_observer_resume(void);

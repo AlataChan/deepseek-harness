@@ -76,17 +76,29 @@ it('refuses a native signer failure and verifies runtime, timestamp and team on 
   const app = mkdtempSync(join(tmpdir(), 'desktop-signatures-'))
   try {
     mkdirSync(join(app, 'Contents/Resources/resources'), { recursive: true })
+    mkdirSync(join(app, 'Contents/Helpers'), { recursive: true })
     const node = join(app, 'Contents/Resources/resources/node')
+    const helper = join(app, 'Contents/Helpers/octopus-assist-helper')
+    const diag = join(app, 'Contents/Helpers/octopus-assist-diagnostic-fixture')
     writeFileSync(node, Buffer.from('cffaedfe00000000', 'hex'))
+    writeFileSync(helper, Buffer.from('cffaedfe00000000', 'hex'))
+    writeFileSync(diag, Buffer.from('cffaedfe00000000', 'hex'))
     native.mockReturnValue({ status: 1, stderr: 'injected signing failure' })
     expect(() => { signDesktopMachO(app, 'Developer ID', 'TEAM', 'node.plist') }).toThrow(/Signing native code failed/)
     expect(native).toHaveBeenCalledTimes(1)
     native.mockReset().mockReturnValue({ status: 0, stderr: 'TeamIdentifier=TEAM\nflags=0x10000(runtime)\nTimestamp=Oct 18\n' })
     signDesktopMachO(app, 'Developer ID', 'TEAM', 'node.plist')
     expect(native.mock.calls.every(call => call[0] === '/usr/bin/codesign')).toBe(true)
-    expect(native.mock.calls[0]?.[1]).toContain('--entitlements')
-    expect(native.mock.calls[0]?.[1]).toContain('node.plist')
-    expect(native.mock.calls[1]?.[1]).toEqual(['--verify', '--strict', node])
+    const signCalls = native.mock.calls.filter(call => call[1].includes('--force'))
+    const nodeSignCall = signCalls.find(call => call[1].at(-1) === node)
+    const helperSignCall = signCalls.find(call => call[1].at(-1) === helper)
+    const diagSignCall = signCalls.find(call => call[1].at(-1) === diag)
+    expect(nodeSignCall?.[1]).toContain('--entitlements')
+    expect(nodeSignCall?.[1]).toContain('node.plist')
+    expect(helperSignCall?.[1]).toContain('--entitlements')
+    expect(helperSignCall?.[1].some(arg => arg.endsWith('desktop-assist-helper-entitlements.plist'))).toBe(true)
+    expect(diagSignCall?.[1]).not.toContain('--entitlements')
+    expect(native.mock.calls.some(call => call[1].join(' ') === `--verify --strict ${node}`)).toBe(true)
     for (const stderr of ['TeamIdentifier=OTHER\nflags=runtime\nTimestamp=t', 'TeamIdentifier=TEAM\nTimestamp=t', 'TeamIdentifier=TEAM\nflags=runtime']) {
       native.mockReturnValue({ status: 0, stderr })
       expect(() => { signDesktopMachO(app, 'Developer ID', 'TEAM', 'node.plist') }).toThrow(/lacks the required Developer ID/)
@@ -195,9 +207,13 @@ describe('static bundle and assist verification without --deep reliance or bundl
         'Timestamp=Dec 22',
       ].join('\n')
 
+      let helperEntitlementsXml = '<plist><dict><key>com.apple.security.device.audio-input</key><true/></dict></plist>'
       native.mockImplementation((cmd, args) => {
         if (cmd === '/usr/bin/codesign') {
           if (args.includes('-r-')) return { status: 0, stdout: 'designated => identifier "x"', stderr: '' }
+          if (args.includes('--entitlements')) {
+            return { status: 0, stdout: helperEntitlementsXml, stderr: '' }
+          }
           const target = String(args.at(-1))
           if (target === helper) return { status: 0, stdout: '', stderr: makeDetail('com.octopus.dsh.assist-helper') }
           if (target === diag) return { status: 0, stdout: '', stderr: makeDetail('com.octopus.dsh.assist-diagnostic-fixture') }
@@ -212,6 +228,14 @@ describe('static bundle and assist verification without --deep reliance or bundl
       const staticRes = verifyAssistHelperAfterSeal(app, 'public', 'PUBTEAM1', { allowBundledExecution: false })
       expect(staticRes.nodeVerified).toBe(true)
       expect(native.mock.calls.every(call => call[0] === '/usr/bin/codesign')).toBe(true)
+      expect(native.mock.calls.some(call => call[1].includes('--entitlements') && call[1].at(-1) === helper)).toBe(true)
+
+      /* Reject missing audio-input entitlement or forbidden JIT entitlement on public helper. */
+      helperEntitlementsXml = '<plist><dict></dict></plist>'
+      expect(() => { verifyAssistHelperAfterSeal(app, 'public', 'PUBTEAM1', { allowBundledExecution: false }) }).toThrow(/audio-input/)
+      helperEntitlementsXml = '<plist><dict><key>com.apple.security.device.audio-input</key><true/><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>'
+      expect(() => { verifyAssistHelperAfterSeal(app, 'public', 'PUBTEAM1', { allowBundledExecution: false }) }).toThrow(/forbidden code-signing entitlement/)
+      helperEntitlementsXml = '<plist><dict><key>com.apple.security.device.audio-input</key><true/></dict></plist>'
 
       /* Mounted post-keychain public verification executes bundled node and helper --verify-seal with public-developer-id and --team-id. */
       native.mockClear()

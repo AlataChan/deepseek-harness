@@ -65,6 +65,8 @@ it('finishes macOS assembly before importing a non-extractable codesign-only key
   expect(script).toContain('/usr/bin/codesign --force --entitlements "$REPO_ROOT/scripts/desktop-app-entitlements.plist" "${SIGN_ARGS[@]}" "$APP_BUNDLE"')
   const app = readFileSync('scripts/desktop-app-entitlements.plist', 'utf8')
   expect(app.match(/<key>.*?<\/key>/g)).toEqual(['<key>com.apple.security.device.audio-input</key>'])
+  const helperEntitlements = readFileSync('scripts/desktop-assist-helper-entitlements.plist', 'utf8')
+  expect(helperEntitlements.match(/<key>.*?<\/key>/g)).toEqual(['<key>com.apple.security.device.audio-input</key>'])
   const node = readFileSync('scripts/desktop-node-entitlements.plist', 'utf8')
   expect(node).toContain('com.apple.security.cs.allow-jit')
   expect(node).toContain('com.apple.security.cs.disable-library-validation')

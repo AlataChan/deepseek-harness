@@ -25,6 +25,12 @@ static _Atomic uint64_t g_last_revocation_latency_ns = 0;
 static _Atomic int32_t g_target_pid = 0;
 static _Atomic bool g_emergency_shortcut_enabled = false;
 static _Atomic bool g_edit_in_flight = false;
+static _Atomic bool g_ptt_shortcut_enabled = false;
+static _Atomic int32_t g_ptt_keycode = -1;
+static _Atomic uint64_t g_ptt_modifier_mask = 0;
+static _Atomic bool g_ptt_chord_tainted = false;
+static _Atomic bool g_ptt_mod_active = false;
+static _Atomic bool g_escape_cancel_armed = false;
 
 static pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_pause_origin_ns = 0;
@@ -96,6 +102,9 @@ AssistInputDecision assist_classify_input_event(
   if (control_kind == ASSIST_CONTROL_TAKEOVER) {
     return ASSIST_INPUT_REVOKE_PAUSE;
   }
+  if (control_kind == ASSIST_CONTROL_VOICE_CANCEL) {
+    return ASSIST_INPUT_HELPER_CONTROL;
+  }
 
   /* Rule 2: Grant / advance controls require fresh intentional input on the helper's own
      matching control with f41 == 0 and f87 != 0, rejecting AX-without-CGEvent and synthetic/unattributed input. */
@@ -103,7 +112,8 @@ AssistInputDecision assist_classify_input_event(
       || control_kind == ASSIST_CONTROL_RESUME
       || control_kind == ASSIST_CONTROL_NEXT
       || control_kind == ASSIST_CONTROL_DISAMBIGUATE
-      || control_kind == ASSIST_CONTROL_RECOVERY) {
+      || control_kind == ASSIST_CONTROL_RECOVERY
+      || control_kind == ASSIST_CONTROL_PTT) {
     if (is_ax_without_cgevent) {
       return ASSIST_INPUT_GRANT_REJECTED;
     }
@@ -192,6 +202,77 @@ static int32_t hit_test_window_pid(CGPoint pt) {
   return owner_pid;
 }
 
+void assist_observer_set_ptt_shortcut(int32_t keycode, uint64_t required_cg_modifier_mask, bool enabled) {
+  const uint64_t relevant_mods = (uint64_t)(
+    kCGEventFlagMaskAlternate
+    | kCGEventFlagMaskControl
+    | kCGEventFlagMaskShift
+    | kCGEventFlagMaskCommand
+  );
+  if (!enabled || keycode < 0 || (required_cg_modifier_mask & relevant_mods) == 0) {
+    atomic_store(&g_ptt_shortcut_enabled, false);
+    atomic_store(&g_ptt_keycode, -1);
+    atomic_store(&g_ptt_modifier_mask, 0);
+    atomic_store(&g_ptt_chord_tainted, false);
+    atomic_store(&g_ptt_mod_active, false);
+    return;
+  }
+  atomic_store(&g_ptt_keycode, keycode);
+  atomic_store(&g_ptt_modifier_mask, required_cg_modifier_mask & relevant_mods);
+  atomic_store(&g_ptt_chord_tainted, false);
+  atomic_store(&g_ptt_mod_active, false);
+  atomic_store(&g_ptt_shortcut_enabled, true);
+}
+
+void assist_observer_set_escape_cancel_armed(bool armed) {
+  atomic_store(&g_escape_cancel_armed, armed);
+}
+
+bool assist_classify_hotkey_exemption(int64_t cg_event_type, int64_t keycode, uint64_t cg_flags) {
+  const uint64_t relevant_mods = (uint64_t)(
+    kCGEventFlagMaskAlternate
+    | kCGEventFlagMaskControl
+    | kCGEventFlagMaskShift
+    | kCGEventFlagMaskCommand
+  );
+  uint64_t active_mods = cg_flags & relevant_mods;
+
+  if (atomic_load(&g_escape_cancel_armed)
+      && (cg_event_type == kCGEventKeyDown || cg_event_type == kCGEventKeyUp)
+      && keycode == 53
+      && active_mods == 0) {
+    return true;
+  }
+
+  if (atomic_load(&g_ptt_shortcut_enabled)) {
+    int32_t req_keycode = atomic_load(&g_ptt_keycode);
+    uint64_t req_mods = atomic_load(&g_ptt_modifier_mask) & relevant_mods;
+    if (cg_event_type == kCGEventKeyDown || cg_event_type == kCGEventKeyUp) {
+      if (keycode == req_keycode && active_mods == req_mods) {
+        atomic_store(&g_ptt_chord_tainted, false);
+        return true;
+      }
+      atomic_store(&g_ptt_chord_tainted, true);
+      return false;
+    }
+    if (cg_event_type == kCGEventFlagsChanged) {
+      if (active_mods == 0) {
+        bool was_tainted = atomic_exchange(&g_ptt_chord_tainted, false);
+        bool was_ptt_mod = atomic_exchange(&g_ptt_mod_active, false);
+        return !was_tainted && was_ptt_mod;
+      }
+      if (req_mods != 0 && (active_mods & ~req_mods) == 0 && !atomic_load(&g_ptt_chord_tainted)) {
+        atomic_store(&g_ptt_mod_active, true);
+        return true;
+      }
+      atomic_store(&g_ptt_mod_active, false);
+      atomic_store(&g_ptt_chord_tainted, true);
+      return false;
+    }
+  }
+  return false;
+}
+
 static CGEventRef event_tap_callback(
   CGEventTapProxy proxy,
   CGEventType type,
@@ -230,6 +311,15 @@ static CGEventRef event_tap_callback(
       }
       atomic_store(&g_last_revocation_latency_ns, assist_monotonic_ns() - event_start_ns);
       pthread_mutex_unlock(&g_state_lock);
+      return event;
+    }
+  }
+
+  /* Armed helper voice hotkeys (Carbon-consumed PTT chord and active-voice Escape) do not pause. */
+  if (type == kCGEventKeyDown || type == kCGEventKeyUp || type == kCGEventFlagsChanged) {
+    int64_t hk_keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    uint64_t hk_flags = (uint64_t)CGEventGetFlags(event);
+    if (assist_classify_hotkey_exemption((int64_t)type, hk_keycode, hk_flags)) {
       return event;
     }
   }
@@ -343,6 +433,8 @@ bool assist_observer_start(int32_t target_app_pid, bool enable_emergency_shortcu
   }
   atomic_store(&g_target_pid, target_app_pid);
   atomic_store(&g_emergency_shortcut_enabled, enable_emergency_shortcut);
+  assist_observer_set_ptt_shortcut(-1, 0, false);
+  assist_observer_set_escape_cancel_armed(false);
   pthread_mutex_lock(&g_state_lock);
   if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag)) {
     pthread_mutex_unlock(&g_state_lock);
@@ -379,6 +471,8 @@ bool assist_observer_start(int32_t target_app_pid, bool enable_emergency_shortcu
 }
 
 void assist_observer_stop(void) {
+  assist_observer_set_ptt_shortcut(-1, 0, false);
+  assist_observer_set_escape_cancel_armed(false);
   pthread_mutex_lock(&g_observer_lock);
   bool running = g_observer_running;
   CFRunLoopRef rl = g_observer_runloop;

@@ -266,6 +266,7 @@ export interface AssistHelperBridge {
     readonly label: string
     readonly instruction?: string
     readonly staticLabel?: string
+    readonly speakText?: string
   }): Promise<{ readonly ok: boolean; readonly fallbackToText: boolean; readonly detail: string }>
   proposeEdit(input: {
     readonly targetPid: number
@@ -281,6 +282,35 @@ export interface AssistHelperBridge {
     readonly newValue: string
     readonly expectedRevocationSeq: number
   }): Promise<HelperEditExecutionResult>
+  notifyTurnCompleted?(input: {
+    readonly sessionId: string
+    readonly turnSeq: number
+    readonly outcome: 'completed' | 'error'
+    readonly verifiedEdits: number
+    readonly verifiedActions: number
+    readonly summary: string
+    readonly speakText: string
+  }, timeoutMs?: number): Promise<void>
+  notifyTurnSettled?(input: {
+    readonly sessionId: string
+    readonly turnSeq: number
+    readonly settledState: 'paused' | 'unresolved'
+    readonly settledReason: 'clean' | 'uncertain_ui_action' | 'unresolved'
+  }, timeoutMs?: number): Promise<void>
+}
+
+/**
+ * Sanitize and bound text spoken aloud by native macOS `AVSpeechSynthesizer` (`<= 160` chars,
+ * control characters stripped, collapsed single-line whitespace).
+ * @param raw - candidate guidance or summary text.
+ * @returns bounded plain spoken text.
+ */
+export function sanitizeAssistSpeakText(raw: string): string {
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned.length <= 160 ? cleaned : cleaned.slice(0, 160).trim()
 }
 
 /** Schema-valid finalized result returned by `propose_edit.execute()` including on cancellation. */
@@ -487,6 +517,12 @@ export class DesktopAssistRuntime {
   private awaitingModelDeliveryAfterEdit = false
   private verifiedEditCount = 0
   private inFlightToolCall = false
+  private inFlightMutationCount = 0
+  private readonly mutationDrainWaiters: Array<() => void> = []
+  private activeTurnSeq = 1
+  private activeInstructionText = ''
+  private drainingTurnSeq: number | undefined
+  private awaitingFollowup = false
   private pendingTeardownConfirmation = false
   private readonly windowRevisions = new Map<number, number>()
   private readonly controlBindings = new Map<string, LocalControlBinding>()
@@ -545,6 +581,142 @@ export class DesktopAssistRuntime {
    * @returns active revocation {@link AbortSignal}.
    */
   getRevocationSignal(): AbortSignal { return this.revocationController.signal }
+
+  /**
+   * Current active turn sequence number (starts at `1` for the initial task).
+   * @returns monotonic turn sequence number.
+   */
+  getActiveTurnSeq(): number { return this.activeTurnSeq }
+
+  /**
+   * Current active instruction text (Turn 1 `ticket.taskText` or the latest accepted follow-up text).
+   * @returns active user instruction text.
+   */
+  getActiveInstructionText(): string { return this.activeInstructionText }
+
+  /**
+   * Count of currently running AX mutation tool calls awaiting native readback and durable phase commit.
+   * @returns non-negative in-flight mutation count.
+   */
+  getInFlightMutationCount(): number { return this.inFlightMutationCount }
+
+  /**
+   * Whether the active turn is draining for push-to-talk barge-in without revoking an in-flight mutation.
+   * @returns `true` while a turn drain is active.
+   */
+  isTurnDraining(): boolean { return this.drainingTurnSeq !== undefined }
+
+  /**
+   * Whether the paired session finished a turn under `multiTurnEnabled` and is waiting for a follow-up.
+   * @returns `true` when in `awaiting_followup`.
+   */
+  isAwaitingFollowup(): boolean { return this.awaitingFollowup }
+
+  /** Mark the session as waiting for the next multi-turn follow-up without granting an observation permit. */
+  markAwaitingFollowup(): void {
+    this.awaitingFollowup = true
+    this.observationPermitUsed = true
+  }
+
+  private flushMutationDrainWaiters(): void {
+    if (this.mutationDrainWaiters.length === 0) return
+    const waiters = this.mutationDrainWaiters.splice(0, this.mutationDrainWaiters.length)
+    for (const notify of waiters) {
+      notify()
+    }
+  }
+
+  /**
+   * Begin a non-revoking push-to-talk barge-in drain for the active turn. Blocks not-yet-started
+   * tool calls immediately without aborting `revocationController` or advancing `grantGeneration`
+   * so any running mutation completes readback and durable commit cleanly before the worker cancels
+   * the turn.
+   * @param turnSeq - turn sequence being interrupted.
+   * @returns whether the worker can cancel immediately or must await `waitForMutationDrain`.
+   */
+  beginBargeInDrain(turnSeq: number): {
+    readonly immediateCancel: boolean
+    readonly waitForMutationDrain?: Promise<void>
+  } {
+    if (this.state !== 'active' && this.state !== 'delivering' && this.state !== 'verifying') {
+      return { immediateCancel: true }
+    }
+    if (!Number.isSafeInteger(turnSeq) || turnSeq < this.activeTurnSeq) {
+      return { immediateCancel: false }
+    }
+    this.drainingTurnSeq = turnSeq
+    this.observationPermitUsed = true
+    this.awaitingFollowup = false
+    if (this.inFlightMutationCount === 0) {
+      return { immediateCancel: true }
+    }
+    const waitForMutationDrain = new Promise<void>((resolveWait) => {
+      this.mutationDrainWaiters.push(resolveWait)
+    })
+    return { immediateCancel: false, waitForMutationDrain }
+  }
+
+  /**
+   * Clear the barge-in drain flag after the drained turn settles out of `AgentLoop`.
+   * @param turnSeq - turn sequence that finished settling.
+   */
+  finishBargeInDrain(turnSeq: number): void {
+    if (this.drainingTurnSeq === turnSeq) {
+      this.drainingTurnSeq = undefined
+    }
+  }
+
+  /**
+   * Validate and accept a hardware-attributed follow-up turn under the existing paired app grant,
+   * updating `activeInstructionText`, `activeTurnSeq`, and granting one fresh observation permit.
+   * @param input - validated follow-up turn payload from the native helper.
+   * @returns acceptance status and refusal reason when rejected fail-closed.
+   */
+  acceptFollowupTurn(input: {
+    readonly turnSeq: number
+    readonly supersedesTurnSeq?: number
+    readonly text: string
+    readonly inputModality: 'voice' | 'bar-text'
+    readonly expectedRevocationSeq: number
+    readonly resumeFromPaused: boolean
+  }): { readonly ok: boolean; readonly reason?: string } {
+    if (!this.policy.multiTurnEnabled) {
+      return { ok: false, reason: 'multi_turn_disabled' }
+    }
+    if (this.state === 'terminated' || this.state === 'stopping' || this.state === 'unresolved') {
+      return { ok: false, reason: 'session_terminal' }
+    }
+    if (this.drainingTurnSeq !== undefined) {
+      return { ok: false, reason: 'turn_still_draining' }
+    }
+    if (!Number.isSafeInteger(input.turnSeq) || input.turnSeq <= this.activeTurnSeq) {
+      return { ok: false, reason: 'stale_turn_seq' }
+    }
+    if (!Number.isSafeInteger(input.expectedRevocationSeq) || input.expectedRevocationSeq < this.helperRevocationSeq) {
+      return { ok: false, reason: 'stale_revocation_seq' }
+    }
+    const trimmed = input.text.trim()
+    if (trimmed.length === 0) {
+      return { ok: false, reason: 'empty_text' }
+    }
+    if (this.state === 'paused') {
+      if (!input.resumeFromPaused) {
+        return { ok: false, reason: 'paused_without_resume' }
+      }
+      this.resumeFromNative(input.expectedRevocationSeq)
+    } else {
+      this.helperRevocationSeq = Math.max(this.helperRevocationSeq, input.expectedRevocationSeq)
+      this.grantGeneration += 1
+      this.revocationController = new AbortController()
+      this.issueObservationPermit()
+    }
+    this.activeTurnSeq = input.turnSeq
+    this.activeInstructionText = trimmed
+    this.awaitingFollowup = false
+    this.awaitingModelDeliveryAfterEdit = false
+    this.controlBindings.clear()
+    return { ok: true }
+  }
 
   /**
    * Fixed tool names admitted for the currently bound mode.
@@ -652,6 +824,10 @@ export class DesktopAssistRuntime {
         this.owningSessionId = sessionId
         this.activeTicket = ticket
         this.verifiedRoute = expected
+        this.activeTurnSeq = 1
+        this.activeInstructionText = ticket.taskText
+        this.drainingTurnSeq = undefined
+        this.awaitingFollowup = false
         this.grantGeneration += 1
         this.revocationController = new AbortController()
         this.transition('active')
@@ -693,8 +869,11 @@ export class DesktopAssistRuntime {
     }
     this.grantGeneration += 1
     this.observationPermitUsed = true
+    this.drainingTurnSeq = undefined
+    this.awaitingFollowup = false
     this.controlBindings.clear()
     this.transition('paused')
+    this.flushMutationDrainWaiters()
     if (!this.revocationController.signal.aborted) {
       this.revocationController.abort(new LlmError('desktop-assist: grant revoked and paused', 'ABORTED'))
     }
@@ -717,6 +896,8 @@ export class DesktopAssistRuntime {
       this.helperRevocationSeq = revocationSeq
     }
     this.grantGeneration += 1
+    this.drainingTurnSeq = undefined
+    this.awaitingFollowup = false
     this.revocationController = new AbortController()
     this.transition('active')
     this.issueObservationPermit()
@@ -739,8 +920,11 @@ export class DesktopAssistRuntime {
     }
     this.grantGeneration += 1
     this.observationPermitUsed = true
+    this.drainingTurnSeq = undefined
+    this.awaitingFollowup = false
     this.controlBindings.clear()
     this.transition('terminated')
+    this.flushMutationDrainWaiters()
     if (!this.revocationController.signal.aborted) {
       this.revocationController.abort(new LlmError('desktop-assist: grant revoked and terminated', 'ABORTED'))
     }
@@ -813,7 +997,7 @@ export class DesktopAssistRuntime {
     | { readonly status: 'waiting' }
   > {
     const { ticket, generation } = this.assertToolCaller(callerAgentId)
-    if (this.observationPermitUsed || this.observationPermitGeneration !== generation) {
+    if (this.drainingTurnSeq !== undefined || this.observationPermitUsed || this.observationPermitGeneration !== generation) {
       return { status: 'waiting' }
     }
     this.observationPermitUsed = true
@@ -1021,12 +1205,16 @@ export class DesktopAssistRuntime {
     input: { readonly controlRef: string; readonly instruction: string },
   ): Promise<{ readonly ok: boolean; readonly fallbackToText: boolean; readonly detail: string }> {
     const { generation } = this.assertToolCaller(callerAgentId)
+    if (this.drainingTurnSeq !== undefined) {
+      return { ok: false, fallbackToText: true, detail: 'turn draining for barge-in' }
+    }
     const binding = this.controlBindings.get(input.controlRef)
     if (binding === undefined) {
       return { ok: false, fallbackToText: true, detail: 'stale or unknown controlRef' }
     }
     this.inFlightToolCall = true
     try {
+      const speakText = this.policy.spokenFeedbackEnabled ? sanitizeAssistSpeakText(input.instruction) : undefined
       const result = await this.helper.pointToControl({
         windowIndex: binding.windowIndex,
         controlIdentifier: binding.identifier,
@@ -1034,6 +1222,7 @@ export class DesktopAssistRuntime {
         label: input.instruction,
         instruction: input.instruction,
         staticLabel: binding.staticLabel,
+        ...(speakText !== undefined && speakText.length > 0 ? { speakText } : {}),
       })
       if (this.grantGeneration !== generation || this.state !== 'active') {
         return { ok: false, fallbackToText: true, detail: 'revoked during point_to_control' }
@@ -1099,11 +1288,12 @@ export class DesktopAssistRuntime {
       return this.formatEditResult('none', 'rejected', 'Edit declined', binding.staticLabel, binding.windowRef, false)
     }
 
-    if (input.signal?.aborted) {
+    if (this.drainingTurnSeq !== undefined || input.signal?.aborted) {
       return this.formatEditResult('none', 'not-submitted', 'Edit not submitted', binding.staticLabel, binding.windowRef, false)
     }
 
     this.inFlightToolCall = true
+    this.inFlightMutationCount += 1
     const actionId = `act_${randomUUID()}`
     try {
       /* 1. Durable `prepared` write inside execute() BEFORE authorizing helper. */
@@ -1276,6 +1466,10 @@ export class DesktopAssistRuntime {
       )
     } finally {
       this.inFlightToolCall = false
+      this.inFlightMutationCount = Math.max(0, this.inFlightMutationCount - 1)
+      if (this.inFlightMutationCount === 0) {
+        this.flushMutationDrainWaiters()
+      }
       if (this.pendingTeardownConfirmation && this.owningSessionId !== undefined) {
         this.pendingTeardownConfirmation = false
         this.writer.markTaskTeardownConfirmed(this.owningSessionId)

@@ -280,6 +280,8 @@ export function buildAssistHelper(outDir, extraManifestFiles = [], resourcesOutD
       '-framework', 'CoreGraphics',
       '-framework', 'ImageIO',
       '-framework', 'UniformTypeIdentifiers',
+      '-framework', 'AVFoundation',
+      '-framework', 'Carbon',
       '-Xlinker', '-weak_framework',
       '-Xlinker', 'ScreenCaptureKit',
       '-Xlinker', '-sectcreate',

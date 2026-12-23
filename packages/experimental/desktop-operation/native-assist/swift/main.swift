@@ -1,4 +1,6 @@
+import AVFoundation
 import AppKit
+import Carbon.HIToolbox
 import CryptoKit
 import Foundation
 import Security
@@ -68,6 +70,15 @@ struct LaunchConfig: Codable {
   let editAllowlist: [AllowlistRuleConfig]?
   /// Optional task-scoped document allowlist enforced BEFORE AX traversal and value reads.
   let allowedDocuments: [String]?
+  let voiceInputEnabled: Bool?
+  let globalPttHotkeyEnabled: Bool?
+  let pttShortcut: String?
+  let spokenFeedbackEnabled: Bool?
+  let multiTurnEnabled: Bool?
+  let maxPttDurationMs: Int32?
+  let barTranscribeTimeoutMs: Int32?
+  let transcriptPreviewMs: Int32?
+  let idleFollowupTimeoutMs: Int32?
   let workerEnvExtra: [String: String]?
   /// Validated absolute `$DSH_HOME` passed to the sealed single-task worker.
   let dshHome: String?
@@ -158,6 +169,7 @@ final class AssistControlState: @unchecked Sendable {
   private var _qualificationTelemetryEnabled = false
   private var _lastObserverTelemetryKey: String? = nil
   private var _pendingWorkerEvents: [RecordedControlTransition] = []
+  private var _pendingRawWorkerFrames: [[String: Any]] = []
   private var _pendingHostEvents: [RecordedControlTransition] = []
   let wakeReadFd: Int32
   private let wakeWriteFd: Int32
@@ -401,6 +413,146 @@ final class AssistControlState: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return _workerReady
+  }
+
+  var isPausedState: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return _paused
+  }
+
+  /// Queue a non-revoking push-to-talk barge-in drain to the worker WITHOUT setting `g_paused_flag`
+  /// or advancing `g_revocation_seq` so any running AX mutation finishes readback cleanly.
+  @discardableResult
+  func queueBargeInDrain(turnSeq: Int) -> Bool {
+    lock.lock()
+    guard _running && _workerReady && !_paused && !_hostStopQueued else {
+      lock.unlock()
+      return false
+    }
+    _observationPermitAvailable = false
+    _pendingRawWorkerFrames.append([
+      "type": "control_event",
+      "action": "barge_in_drain",
+      "turnSeq": turnSeq,
+    ])
+    lock.unlock()
+    signalWake()
+    return true
+  }
+
+  /// Record a synchronized 5-layer `barge_in_pause` across C observer (`g_paused_flag = true`),
+  /// `main.swift` (`_paused = true`), supervisor/Host (`control_event: barge_in_pause`), and worker
+  /// (`control_event: takeover` with `paused: true`) in both `guide` and `edit` modes.
+  @discardableResult
+  func recordBargeInPause() -> (recorded: Bool, revocationSeq: UInt64) {
+    lock.lock()
+    var cur = AssistObserverSnapshot()
+    assist_observer_snapshot(&cur)
+    let (_, newlyStopped) = reconcileObserverLocked(cur, emitStopToHost: true)
+    if !_running || cur.stop_flag || cur.ownership_lost_flag || _hostStopQueued {
+      lock.unlock()
+      if newlyStopped { signalWake() }
+      return (false, cur.revocation_seq)
+    }
+    if _paused {
+      let seq = max(_lastConsumedPauseSeq, cur.revocation_seq)
+      lock.unlock()
+      return (false, seq)
+    }
+    assist_observer_trigger_takeover()
+    let fallbackNs = assist_monotonic_ns()
+    var afterSnap = AssistObserverSnapshot()
+    assist_observer_snapshot(&afterSnap)
+    let pauseNs = afterSnap.pause_origin_ns > 0 ? afterSnap.pause_origin_ns : fallbackNs
+    let pauseSeq = afterSnap.pause_origin_seq > 0 ? afterSnap.pause_origin_seq : afterSnap.revocation_seq
+    _paused = true
+    _observationPermitAvailable = false
+    _lastConsumedPauseSeq = max(_lastConsumedPauseSeq, pauseSeq)
+    let rec = appendHostEventLocked(
+      event: "control_event",
+      action: "barge_in_pause",
+      workerAction: "barge_in_pause",
+      rawMonotonicNs: pauseNs,
+      rawRevocationSeq: pauseSeq,
+      pausedSnapshot: true
+    )
+    _pendingWorkerEvents.append(rec)
+    lock.unlock()
+    signalWake()
+    return (true, pauseSeq)
+  }
+
+  /// Atomically execute real 5-layer native resume (`assist_observer_resume()` + `control_event: resume`
+  /// to BOTH supervisor/Host and worker) when dispatching a follow-up from `paused`, then queue
+  /// `submit_followup_turn` at the fresh `revocation_seq`.
+  func prepareFollowupSubmission(
+    turnSeq: Int,
+    supersedesTurnSeq: Int?,
+    text: String,
+    inputModality: String
+  ) -> (ok: Bool, resumedFromPaused: Bool, expectedRevocationSeq: UInt64) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return (false, false, 0) }
+    lock.lock()
+    var cur = AssistObserverSnapshot()
+    assist_observer_snapshot(&cur)
+    let (_, newlyStopped) = reconcileObserverLocked(cur, emitStopToHost: true)
+    if !_running || !_workerReady || cur.stop_flag || cur.ownership_lost_flag || _hostStopQueued {
+      lock.unlock()
+      if newlyStopped { signalWake() }
+      return (false, false, cur.revocation_seq)
+    }
+    let wasPaused = _paused
+    var effectiveSeq = cur.revocation_seq
+    if wasPaused {
+      let resumed = assist_observer_resume()
+      guard resumed else {
+        lock.unlock()
+        return (false, false, cur.revocation_seq)
+      }
+      let resumeNs = assist_monotonic_ns()
+      var afterSnap = AssistObserverSnapshot()
+      assist_observer_snapshot(&afterSnap)
+      effectiveSeq = afterSnap.revocation_seq
+      _paused = false
+      _observationPermitAvailable = true
+      _lastConsumedPauseSeq = max(_lastConsumedPauseSeq, effectiveSeq)
+      _ = appendHostEventLocked(
+        event: "control_event",
+        action: "resume",
+        workerAction: nil,
+        rawMonotonicNs: resumeNs,
+        rawRevocationSeq: effectiveSeq,
+        pausedSnapshot: false
+      )
+    } else {
+      _observationPermitAvailable = true
+    }
+    var frame: [String: Any] = [
+      "type": "turn_event",
+      "op": "submit_followup_turn",
+      "turnSeq": turnSeq,
+      "text": trimmed,
+      "inputModality": inputModality,
+      "expectedRevocationSeq": effectiveSeq,
+      "resumeFromPaused": wasPaused,
+    ]
+    if let sup = supersedesTurnSeq {
+      frame["supersedesTurnSeq"] = sup
+    }
+    _pendingRawWorkerFrames.append(frame)
+    lock.unlock()
+    signalWake()
+    return (true, wasPaused, effectiveSeq)
+  }
+
+  func drainRawWorkerFrames() -> [[String: Any]] {
+    lock.lock()
+    let copy = _pendingRawWorkerFrames
+    _pendingRawWorkerFrames.removeAll(keepingCapacity: true)
+    lock.unlock()
+    return copy
   }
 
   func setQualificationTelemetryEnabled(_ enabled: Bool) {
@@ -751,6 +903,604 @@ struct TestAttribution: Codable {
   let forceTextOnly: Bool?
 }
 
+/// Optional Carbon `RegisterEventHotKey` consumer for user-selected Push-to-Talk chords and transient
+/// active-voice `Escape` cancellation while `CGEventTapCreate` remains strictly listen-only.
+@MainActor
+final class AssistCarbonHotkeyManager {
+  private static let pttHotKeyId: UInt32 = 1
+  private static let escHotKeyId: UInt32 = 2
+  private static let signature: OSType = 0x4F435450 // 'OCTP'
+
+  private var handlerRef: EventHandlerRef?
+  private var pttHotKeyRef: EventHotKeyRef?
+  private var escHotKeyRef: EventHotKeyRef?
+  private var onPttDown: (() -> Void)?
+  private var onPttUp: (() -> Void)?
+  private var onEscapeCancel: (() -> Void)?
+  private var selfPtr: UnsafeMutableRawPointer?
+
+  func install(
+    pttShortcut: String,
+    enableGlobalPtt: Bool,
+    onPttDown: @escaping () -> Void,
+    onPttUp: @escaping () -> Void,
+    onEscapeCancel: @escaping () -> Void
+  ) {
+    self.onPttDown = onPttDown
+    self.onPttUp = onPttUp
+    self.onEscapeCancel = onEscapeCancel
+
+    var eventTypes = [
+      EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+      EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
+    ]
+    let unmanaged = Unmanaged.passUnretained(self).toOpaque()
+    selfPtr = unmanaged
+    let status = InstallEventHandler(
+      GetApplicationEventTarget(),
+      { _, eventRef, userData in
+        guard let eventRef = eventRef, let userData = userData else { return OSStatus(eventNotHandledErr) }
+        var hkId = EventHotKeyID()
+        let paramRc = GetEventParameter(
+          eventRef,
+          EventParamName(kEventParamDirectObject),
+          EventParamType(typeEventHotKeyID),
+          nil,
+          MemoryLayout<EventHotKeyID>.size,
+          nil,
+          &hkId
+        )
+        guard paramRc == noErr, hkId.signature == AssistCarbonHotkeyManager.signature else {
+          return OSStatus(eventNotHandledErr)
+        }
+        let kind = GetEventKind(eventRef)
+        let mgr = Unmanaged<AssistCarbonHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+        DispatchQueue.main.async {
+          MainActor.assumeIsolated {
+            if hkId.id == AssistCarbonHotkeyManager.pttHotKeyId {
+              if kind == UInt32(kEventHotKeyPressed) {
+                mgr.onPttDown?()
+              } else if kind == UInt32(kEventHotKeyReleased) {
+                mgr.onPttUp?()
+              }
+            } else if hkId.id == AssistCarbonHotkeyManager.escHotKeyId && kind == UInt32(kEventHotKeyPressed) {
+              mgr.onEscapeCancel?()
+            }
+          }
+        }
+        return noErr
+      },
+      eventTypes.count,
+      &eventTypes,
+      unmanaged,
+      &handlerRef
+    )
+    guard status == noErr else { return }
+
+    if enableGlobalPtt, let parsed = Self.parseShortcut(pttShortcut) {
+      let hkId = EventHotKeyID(signature: Self.signature, id: Self.pttHotKeyId)
+      var ref: EventHotKeyRef?
+      let reg = RegisterEventHotKey(parsed.keyCode, parsed.carbonMods, hkId, GetApplicationEventTarget(), 0, &ref)
+      if reg == noErr, let ref = ref {
+        pttHotKeyRef = ref
+        assist_observer_set_ptt_shortcut(Int32(parsed.keyCode), parsed.cgMods, true)
+      }
+    }
+  }
+
+  func setEscapeCancelArmed(_ armed: Bool) {
+    if armed {
+      if escHotKeyRef == nil {
+        let hkId = EventHotKeyID(signature: Self.signature, id: Self.escHotKeyId)
+        var ref: EventHotKeyRef?
+        let reg = RegisterEventHotKey(UInt32(kVK_Escape), 0, hkId, GetApplicationEventTarget(), 0, &ref)
+        if reg == noErr, let ref = ref {
+          escHotKeyRef = ref
+        }
+      }
+      assist_observer_set_escape_cancel_armed(true)
+    } else {
+      assist_observer_set_escape_cancel_armed(false)
+      if let ref = escHotKeyRef {
+        UnregisterEventHotKey(ref)
+        escHotKeyRef = nil
+      }
+    }
+  }
+
+  func tearDown() {
+    assist_observer_set_escape_cancel_armed(false)
+    assist_observer_set_ptt_shortcut(-1, 0, false)
+    if let ref = escHotKeyRef {
+      UnregisterEventHotKey(ref)
+      escHotKeyRef = nil
+    }
+    if let ref = pttHotKeyRef {
+      UnregisterEventHotKey(ref)
+      pttHotKeyRef = nil
+    }
+    if let handler = handlerRef {
+      RemoveEventHandler(handler)
+      handlerRef = nil
+    }
+    selfPtr = nil
+  }
+
+  private static func parseShortcut(_ raw: String) -> (keyCode: UInt32, carbonMods: UInt32, cgMods: UInt64)? {
+    switch raw {
+    case "Alt+Space":
+      return (UInt32(kVK_Space), UInt32(optionKey), UInt64(CGEventFlags.maskAlternate.rawValue))
+    case "Ctrl+Alt+Space":
+      return (
+        UInt32(kVK_Space),
+        UInt32(controlKey | optionKey),
+        UInt64(CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue)
+      )
+    case "Shift+Alt+Space":
+      return (
+        UInt32(kVK_Space),
+        UInt32(shiftKey | optionKey),
+        UInt64(CGEventFlags.maskShift.rawValue | CGEventFlags.maskAlternate.rawValue)
+      )
+    default:
+      return nil
+    }
+  }
+}
+
+/// Thread-safe Push-to-Talk, preview pill, barge-in drain, and idle/pause voice state coordinator
+/// shared across AppKit floating bar UI, Carbon hotkeys, supervisor stdin transcription results,
+/// and worker IPC events.
+final class AssistVoiceCoordinator: @unchecked Sendable {
+  private let lock = NSLock()
+  private let controlState: AssistControlState
+  private let multiTurnEnabled: Bool
+  private let voiceInputEnabled: Bool
+  private let maxPttDurationMs: Int32
+  private let barTranscribeTimeoutMs: Int32
+  private let transcriptPreviewMs: Int32
+  private let idleFollowupTimeoutMs: Int32
+  private let micPermissionHint: String
+  private let recorder = AssistVolatilePttRecorder()
+  private let onUiState: @Sendable (_ phase: String, _ preview: String, _ awaitingFollowup: Bool, _ hint: String?) -> Void
+  private let onPausedChanged: @Sendable (_ paused: Bool) -> Void
+  private let onStopSpeech: @Sendable () -> Void
+  private let onSpeakText: @Sendable (_ text: String) -> Void
+  private let onSetEscapeArmed: @Sendable (_ armed: Bool) -> Void
+  private let emitHost: @Sendable ([String: Any]) -> Void
+
+  private var phase: String = "idle"
+  private var returnState: String = "awaiting_followup"
+  private var inAwaitingFollowup: Bool = false
+  private var activeTurnSeq: Int = 1
+  private var nextTurnSeq: Int = 2
+  private var drainingTurnSeq: Int? = nil
+  private var turnSettledReceived: Bool = false
+  private var settledReason: String = "clean"
+  private var pendingTranscribeReqId: String? = nil
+  private var previewTranscript: String = ""
+  private var previewGen: UInt64 = 0
+  private var idleStartedNs: UInt64? = nil
+  private var voiceHint: String? = nil
+
+  init(
+    controlState: AssistControlState,
+    multiTurnEnabled: Bool,
+    voiceInputEnabled: Bool,
+    maxPttDurationMs: Int32,
+    barTranscribeTimeoutMs: Int32,
+    transcriptPreviewMs: Int32,
+    idleFollowupTimeoutMs: Int32,
+    micPermissionHint: String,
+    emitHost: @escaping @Sendable ([String: Any]) -> Void,
+    onUiState: @escaping @Sendable (_ phase: String, _ preview: String, _ awaitingFollowup: Bool, _ hint: String?) -> Void,
+    onPausedChanged: @escaping @Sendable (_ paused: Bool) -> Void,
+    onStopSpeech: @escaping @Sendable () -> Void,
+    onSpeakText: @escaping @Sendable (_ text: String) -> Void,
+    onSetEscapeArmed: @escaping @Sendable (_ armed: Bool) -> Void
+  ) {
+    self.controlState = controlState
+    self.multiTurnEnabled = multiTurnEnabled
+    self.voiceInputEnabled = voiceInputEnabled
+    self.maxPttDurationMs = maxPttDurationMs
+    self.barTranscribeTimeoutMs = barTranscribeTimeoutMs
+    self.transcriptPreviewMs = transcriptPreviewMs
+    self.idleFollowupTimeoutMs = idleFollowupTimeoutMs
+    self.micPermissionHint = micPermissionHint
+    self.emitHost = emitHost
+    self.onUiState = onUiState
+    self.onPausedChanged = onPausedChanged
+    self.onStopSpeech = onStopSpeech
+    self.onSpeakText = onSpeakText
+    self.onSetEscapeArmed = onSetEscapeArmed
+  }
+
+  private func publishUiLocked() {
+    let p = phase
+    let pv = previewTranscript
+    let aw = inAwaitingFollowup
+    let h = voiceHint
+    onUiState(p, pv, aw, h)
+    let escArmed = (p == "capturing_ptt" || p == "transcribing_ptt" || p == "previewing_transcript" || p == "settling_interrupted_turn")
+    onSetEscapeArmed(escArmed)
+  }
+
+  var isDrainingPrimaryLocked: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return phase == "draining_to_pause" || phase == "settling_interrupted_turn"
+  }
+
+  func beginPtt(useRealAudio: Bool = true) {
+    onStopSpeech()
+    guard multiTurnEnabled, voiceInputEnabled, controlState.isWorkerReady, controlState.isRunning else {
+      return
+    }
+    var cancelOldReqId: String? = nil
+    var shouldQueueDrainTurnSeq: Int? = nil
+
+    lock.lock()
+    if phase == "capturing_ptt" {
+      lock.unlock()
+      return
+    }
+    if let oldReq = pendingTranscribeReqId {
+      cancelOldReqId = oldReq
+      pendingTranscribeReqId = nil
+    }
+    previewGen += 1
+    previewTranscript = ""
+    voiceHint = nil
+
+    if controlState.isPausedState {
+      returnState = "paused"
+    } else if inAwaitingFollowup {
+      returnState = "awaiting_followup"
+      idleStartedNs = nil
+    } else {
+      returnState = "draining_to_pause"
+      if drainingTurnSeq == nil {
+        drainingTurnSeq = activeTurnSeq
+        turnSettledReceived = false
+        settledReason = "clean"
+        shouldQueueDrainTurnSeq = activeTurnSeq
+      }
+    }
+    phase = "capturing_ptt"
+    publishUiLocked()
+    lock.unlock()
+
+    if let oldReq = cancelOldReqId {
+      emitHost(["event": "cancel_bar_audio", "requestId": oldReq])
+    }
+    if let drainSeq = shouldQueueDrainTurnSeq {
+      _ = controlState.queueBargeInDrain(turnSeq: drainSeq)
+    }
+
+    if useRealAudio {
+      let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+      if micStatus == .denied || micStatus == .restricted {
+        lock.lock()
+        voiceHint = micPermissionHint
+        revertToReturnStateLocked()
+        publishUiLocked()
+        lock.unlock()
+        return
+      }
+      let startRes = recorder.start(maxDurationMs: maxPttDurationMs) { [weak self] in
+        self?.finishPttCapture()
+      }
+      if !startRes.ok {
+        lock.lock()
+        voiceHint = startRes.error ?? micPermissionHint
+        revertToReturnStateLocked()
+        publishUiLocked()
+        lock.unlock()
+      }
+    }
+  }
+
+  func finishPttCapture(overrideWavBase64: String? = nil) {
+    lock.lock()
+    guard phase == "capturing_ptt" else {
+      lock.unlock()
+      return
+    }
+    let wavB64 = overrideWavBase64 ?? recorder.stopAndEncodeWavBase64()
+    guard let wav = wavB64, !wav.isEmpty else {
+      revertToReturnStateLocked()
+      publishUiLocked()
+      lock.unlock()
+      return
+    }
+    let reqId = "ptt_\(UUID().uuidString)"
+    let curTurnSeq = activeTurnSeq
+    pendingTranscribeReqId = reqId
+    phase = "transcribing_ptt"
+    publishUiLocked()
+    lock.unlock()
+
+    emitHost([
+      "event": "transcribe_bar_audio",
+      "requestId": reqId,
+      "audioBase64": wav,
+      "turnSeq": curTurnSeq,
+    ])
+
+    let timeoutMs = Int(max(500, barTranscribeTimeoutMs))
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(timeoutMs)) { [weak self] in
+      self?.handleTranscribeResult(requestId: reqId, ok: false, text: nil, error: "transcription_timeout")
+    }
+  }
+
+  func handleTranscribeResult(requestId: String, ok: Bool, text: String?, error: String?) {
+    var shouldSchedulePreviewGen: UInt64? = nil
+    lock.lock()
+    guard pendingTranscribeReqId == requestId, phase == "transcribing_ptt" else {
+      lock.unlock()
+      return
+    }
+    pendingTranscribeReqId = nil
+    let trimmed = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !ok || trimmed.isEmpty {
+      revertToReturnStateLocked()
+      publishUiLocked()
+      lock.unlock()
+      return
+    }
+    previewGen += 1
+    let gen = previewGen
+    previewTranscript = trimmed
+    phase = "previewing_transcript"
+    shouldSchedulePreviewGen = gen
+    publishUiLocked()
+    lock.unlock()
+
+    if let gen = shouldSchedulePreviewGen {
+      let delayMs = Int(max(0, transcriptPreviewMs))
+      if delayMs == 0 {
+        commitPreviewIfCurrent(gen: gen)
+      } else {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+          self?.commitPreviewIfCurrent(gen: gen)
+        }
+      }
+    }
+  }
+
+  private func commitPreviewIfCurrent(gen: UInt64) {
+    var dispatchArgs: (text: String, supersedes: Int?)? = nil
+    lock.lock()
+    guard phase == "previewing_transcript", previewGen == gen, !previewTranscript.isEmpty else {
+      lock.unlock()
+      return
+    }
+    if let drainSeq = drainingTurnSeq {
+      if !turnSettledReceived {
+        phase = "settling_interrupted_turn"
+        publishUiLocked()
+        lock.unlock()
+        return
+      }
+      if settledReason != "clean" {
+        previewTranscript = ""
+        drainingTurnSeq = nil
+        turnSettledReceived = false
+        phase = "idle"
+        publishUiLocked()
+        lock.unlock()
+        return
+      }
+      dispatchArgs = (previewTranscript, drainSeq)
+    } else {
+      dispatchArgs = (previewTranscript, nil)
+    }
+    lock.unlock()
+
+    if let args = dispatchArgs {
+      dispatchFollowup(text: args.text, supersedesTurnSeq: args.supersedes, inputModality: "voice")
+    }
+  }
+
+  func cancelVoiceCaptureOrPreview() {
+    onStopSpeech()
+    recorder.abortAndZero()
+    var cancelReqId: String? = nil
+    lock.lock()
+    if let req = pendingTranscribeReqId {
+      cancelReqId = req
+      pendingTranscribeReqId = nil
+    }
+    previewGen += 1
+    previewTranscript = ""
+    revertToReturnStateLocked()
+    publishUiLocked()
+    lock.unlock()
+
+    if let req = cancelReqId {
+      emitHost(["event": "cancel_bar_audio", "requestId": req])
+    }
+  }
+
+  private func revertToReturnStateLocked() {
+    if drainingTurnSeq != nil {
+      if turnSettledReceived {
+        drainingTurnSeq = nil
+        turnSettledReceived = false
+        phase = "idle"
+      } else {
+        phase = "draining_to_pause"
+      }
+    } else if returnState == "awaiting_followup" && inAwaitingFollowup && !controlState.isPausedState {
+      phase = "idle"
+      idleStartedNs = assist_monotonic_ns()
+    } else {
+      phase = "idle"
+    }
+  }
+
+  func handleTurnCompleted(turnSeq: Int, speakText: String) {
+    var shouldSpeak = false
+    lock.lock()
+    activeTurnSeq = max(activeTurnSeq, turnSeq)
+    nextTurnSeq = max(nextTurnSeq, activeTurnSeq + 1)
+    if multiTurnEnabled && !controlState.isPausedState && drainingTurnSeq == nil {
+      inAwaitingFollowup = true
+      if phase == "idle" {
+        idleStartedNs = assist_monotonic_ns()
+      }
+      shouldSpeak = !speakText.isEmpty
+      publishUiLocked()
+    }
+    lock.unlock()
+    if shouldSpeak {
+      onSpeakText(speakText)
+    }
+  }
+
+  func handleTurnSettled(turnSeq: Int, settledState: String, settledReason: String) {
+    if settledState == "unresolved" {
+      onStopSpeech()
+      recorder.abortAndZero()
+      lock.lock()
+      previewGen += 1
+      previewTranscript = ""
+      drainingTurnSeq = nil
+      turnSettledReceived = false
+      phase = "idle"
+      publishUiLocked()
+      lock.unlock()
+      return
+    }
+
+    let pauseRes = controlState.recordBargeInPause()
+    controlState.flushHostEvents(emitHost)
+    if pauseRes.recorded || controlState.isPausedState {
+      onPausedChanged(true)
+    }
+
+    var dispatchArgs: (text: String, supersedes: Int)? = nil
+    lock.lock()
+    turnSettledReceived = true
+    self.settledReason = settledReason
+    if phase == "draining_to_pause" {
+      drainingTurnSeq = nil
+      turnSettledReceived = false
+      phase = "idle"
+      publishUiLocked()
+    } else if phase == "settling_interrupted_turn" {
+      if settledReason == "clean" && !previewTranscript.isEmpty {
+        dispatchArgs = (previewTranscript, turnSeq)
+      } else {
+        previewGen += 1
+        previewTranscript = ""
+        drainingTurnSeq = nil
+        turnSettledReceived = false
+        phase = "idle"
+        publishUiLocked()
+      }
+    }
+    lock.unlock()
+
+    if let args = dispatchArgs {
+      dispatchFollowup(text: args.text, supersedesTurnSeq: args.supersedes, inputModality: "voice")
+    }
+  }
+
+  func dispatchFollowup(text: String, supersedesTurnSeq: Int?, inputModality: String) {
+    guard multiTurnEnabled else { return }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    lock.lock()
+    let targetSeq = max(nextTurnSeq, activeTurnSeq + 1)
+    lock.unlock()
+
+    let res = controlState.prepareFollowupSubmission(
+      turnSeq: targetSeq,
+      supersedesTurnSeq: supersedesTurnSeq,
+      text: trimmed,
+      inputModality: inputModality
+    )
+    controlState.flushHostEvents(emitHost)
+    guard res.ok else { return }
+
+    lock.lock()
+    activeTurnSeq = targetSeq
+    nextTurnSeq = targetSeq + 1
+    inAwaitingFollowup = false
+    idleStartedNs = nil
+    drainingTurnSeq = nil
+    turnSettledReceived = false
+    settledReason = "clean"
+    previewGen += 1
+    previewTranscript = ""
+    phase = "idle"
+    publishUiLocked()
+    lock.unlock()
+
+    if res.resumedFromPaused {
+      onPausedChanged(false)
+    }
+  }
+
+  func handleExternalPauseOrTakeover() {
+    onStopSpeech()
+    lock.lock()
+    inAwaitingFollowup = false
+    idleStartedNs = nil
+    if phase != "idle" && drainingTurnSeq == nil {
+      returnState = "paused"
+    }
+    publishUiLocked()
+    lock.unlock()
+  }
+
+  func handleExternalResume() {
+    lock.lock()
+    inAwaitingFollowup = false
+    idleStartedNs = nil
+    drainingTurnSeq = nil
+    turnSettledReceived = false
+    phase = "idle"
+    publishUiLocked()
+    lock.unlock()
+  }
+
+  func checkIdleExpiry(nowNs: UInt64) -> Bool {
+    guard multiTurnEnabled else { return false }
+    lock.lock()
+    defer { lock.unlock() }
+    guard inAwaitingFollowup, phase == "idle", !controlState.isPausedState, let started = idleStartedNs else {
+      return false
+    }
+    let elapsedMs = Int64((nowNs - started) / 1_000_000)
+    return elapsedMs >= Int64(idleFollowupTimeoutMs)
+  }
+
+  func abortAllAndZero() {
+    onStopSpeech()
+    recorder.abortAndZero()
+    var cancelReqId: String? = nil
+    lock.lock()
+    if let req = pendingTranscribeReqId {
+      cancelReqId = req
+      pendingTranscribeReqId = nil
+    }
+    previewGen += 1
+    previewTranscript = ""
+    inAwaitingFollowup = false
+    idleStartedNs = nil
+    drainingTurnSeq = nil
+    turnSettledReceived = false
+    phase = "idle"
+    publishUiLocked()
+    lock.unlock()
+    if let req = cancelReqId {
+      emitHost(["event": "cancel_bar_audio", "requestId": req])
+    }
+  }
+}
+
 func parseSigningModeStrict(_ raw: String) -> AssistSigningMode? {
   if raw == "internal-adhoc" { return ASSIST_SIGNING_INTERNAL_ADHOC }
   if raw == "public-developer-id" { return ASSIST_SIGNING_PUBLIC_DEVELOPER_ID }
@@ -964,6 +1714,19 @@ func emitJSON(_ obj: Any) {
   }
 }
 
+func probeMicrophoneAuthorizationStatus() -> String {
+  switch AVCaptureDevice.authorizationStatus(for: .audio) {
+  case .authorized:
+    return "authorized"
+  case .denied, .restricted:
+    return "denied"
+  case .notDetermined:
+    return "not-determined"
+  @unknown default:
+    return "not-determined"
+  }
+}
+
 func runProbePermissions() {
   MacOSCompat.logStartupSummary()
   var perms = AssistPermissions()
@@ -975,6 +1738,7 @@ func runProbePermissions() {
       "accessibility": perms.accessibility,
       "screenRecording": perms.screen_recording,
       "inputMonitoring": perms.input_monitoring,
+      "microphone": probeMicrophoneAuthorizationStatus(),
     ],
     "macosCompat": [
       "osMajor": strat.osMajor,
@@ -1015,6 +1779,7 @@ func runProbe(filterPid: Int32) {
       "accessibility": perms.accessibility,
       "screenRecording": perms.screen_recording,
       "inputMonitoring": perms.input_monitoring,
+      "microphone": probeMicrophoneAuthorizationStatus(),
     ],
     "macosCompat": [
       "osMajor": strat.osMajor,
@@ -1535,10 +2300,14 @@ func makeNativeControlBarPanel(
   model: NativeControlBarModel,
   onPrimaryAction: @escaping () -> Void,
   onStopAction: @escaping () -> Void,
-  onDisambiguateWindow: @escaping (AmbiguousWindowChoice) -> Void
+  onDisambiguateWindow: @escaping (AmbiguousWindowChoice) -> Void,
+  onPttPressDown: @escaping () -> Void,
+  onPttPressUp: @escaping () -> Void,
+  onCancelVoice: @escaping () -> Void,
+  onToggleMute: @escaping () -> Void
 ) -> NSPanel {
   let panel = NSPanel(
-    contentRect: NSRect(x: 0, y: 0, width: 380, height: 64),
+    contentRect: NSRect(x: 0, y: 0, width: 420, height: 72),
     styleMask: [.nonactivatingPanel, .titled, .utilityWindow, .hudWindow],
     backing: .buffered,
     defer: false
@@ -1551,7 +2320,11 @@ func makeNativeControlBarPanel(
     model: model,
     onPrimary: onPrimaryAction,
     onStop: onStopAction,
-    onDisambiguateWindow: onDisambiguateWindow
+    onDisambiguateWindow: onDisambiguateWindow,
+    onPttPressDown: onPttPressDown,
+    onPttPressUp: onPttPressUp,
+    onCancelVoice: onCancelVoice,
+    onToggleMute: onToggleMute
   )
   panel.contentView = NSHostingView(rootView: view)
   return panel
@@ -1897,6 +2670,9 @@ func runServe(configPath: String) {
   /* Publish verified helper identity & subordinate PGID to supervisor BEFORE blocking on Start modal! */
   let heartbeatBudgetNs = UInt64(max(100, cfg.heartbeatMs * cfg.heartbeatMissLimit)) * 1_000_000
   let controlState = AssistControlState(initialUpstreamDeadlineNs: assist_monotonic_ns() + heartbeatBudgetNs)
+  let voiceCoordinatorLock = NSLock()
+  var liveVoiceCoordinator: AssistVoiceCoordinator? = nil
+  var liveTestPrimaryClickHandler: (() -> Void)? = nil
   let verifiedTauriPid = (seal["tauriPid"] as? Int32) ?? -1
   let verifiedTauriStartSec = (seal["tauriStartSec"] as? UInt64) ?? 0
   let verifiedTauriStartUsec = (seal["tauriStartUsec"] as? UInt64) ?? 0
@@ -1961,10 +2737,53 @@ func runServe(configPath: String) {
               break
             }
           }
+        } else if msgType == "transcribe_bar_audio_result" {
+          let reqId = (obj["requestId"] as? String) ?? ""
+          let okVal = (obj["ok"] as? Bool) ?? false
+          let textVal = obj["text"] as? String
+          let errVal = obj["error"] as? String
+          voiceCoordinatorLock.lock()
+          let vc = liveVoiceCoordinator
+          voiceCoordinatorLock.unlock()
+          vc?.handleTranscribeResult(requestId: reqId, ok: okVal, text: textVal, error: errVal)
         } else if msgType == "stop" {
+          voiceCoordinatorLock.lock()
+          let vc = liveVoiceCoordinator
+          voiceCoordinatorLock.unlock()
+          vc?.abortAllAndZero()
           controlState.requestStop(clean: true)
           break
         }
+        #if OCTOPUS_ALLOW_TEST_HARNESS
+        if msgType == "test_ptt_begin" {
+          voiceCoordinatorLock.lock()
+          let vc = liveVoiceCoordinator
+          voiceCoordinatorLock.unlock()
+          vc?.beginPtt(useRealAudio: false)
+        } else if msgType == "test_ptt_finish_wav" {
+          let wavB64 = (obj["audioBase64"] as? String) ?? ""
+          voiceCoordinatorLock.lock()
+          let vc = liveVoiceCoordinator
+          voiceCoordinatorLock.unlock()
+          vc?.finishPttCapture(overrideWavBase64: wavB64)
+        } else if msgType == "test_ptt_cancel_escape" {
+          voiceCoordinatorLock.lock()
+          let vc = liveVoiceCoordinator
+          voiceCoordinatorLock.unlock()
+          vc?.cancelVoiceCaptureOrPreview()
+        } else if msgType == "test_followup_text" {
+          let txt = (obj["text"] as? String) ?? ""
+          voiceCoordinatorLock.lock()
+          let vc = liveVoiceCoordinator
+          voiceCoordinatorLock.unlock()
+          vc?.dispatchFollowup(text: txt, supersedesTurnSeq: nil, inputModality: "bar-text")
+        } else if msgType == "test_bar_primary_click" {
+          voiceCoordinatorLock.lock()
+          let clickCb = liveTestPrimaryClickHandler
+          voiceCoordinatorLock.unlock()
+          clickCb?()
+        }
+        #endif
       }
     }
     /* Yield briefly so an already-buffered Stop line on stdin is observed before Start/spawn! */
@@ -2373,6 +3192,11 @@ func runServe(configPath: String) {
     "shutdownGraceMs": cfg.shutdownGraceMs,
     "observerHealthy": tapStarted,
     "confirmTitle": i18n.text("confirm.title"),
+    "voiceInputEnabled": cfg.voiceInputEnabled == true,
+    "spokenFeedbackEnabled": cfg.spokenFeedbackEnabled == true,
+    "multiTurnEnabled": cfg.multiTurnEnabled == true,
+    "pausedLeaseTimeoutMs": max(1_000, cfg.pausedLeaseTimeoutMs ?? 120_000),
+    "idleFollowupTimeoutMs": max(1_000, cfg.idleFollowupTimeoutMs ?? 300_000),
   ]
   CaptureMask.applyLaunchImagePolicyToTicket(&ticketPayload, resolved: resolvedLaunchImage)
 
@@ -2490,8 +3314,12 @@ func runServe(configPath: String) {
     @escaping @Sendable (String) -> Void,
     @escaping @Sendable () -> Void,
     @escaping @Sendable (HighlightDisplayRequest?) -> Void,
-    @escaping @Sendable (Bool) -> Void
-  ) -> @Sendable () -> Void = { onObserverPaused, onStatusText, onWorkerReady, onHighlightUpdate, onAmbiguousWindows in
+    @escaping @Sendable (Bool) -> Void,
+    @escaping @Sendable (String) -> Void,
+    @escaping @Sendable (_ turnSeq: Int, _ speakText: String) -> Void,
+    @escaping @Sendable (_ turnSeq: Int, _ settledState: String, _ settledReason: String) -> Void,
+    @escaping @Sendable () -> Void
+  ) -> @Sendable () -> Void = { onObserverPaused, onStatusText, onWorkerReady, onHighlightUpdate, onAmbiguousWindows, onSpeakText, onTurnCompleted, onTurnSettled, onPeriodicTick in
     return {
     var localTxSeq = initialTxSeq
     var localRxSeq = initialRxSeq
@@ -2504,6 +3332,7 @@ func runServe(configPath: String) {
       if controlState.syncCurrentObserverState() {
         onObserverPaused(true)
       }
+      onPeriodicTick()
       if controlState.isQualificationTelemetryEnabled {
         var healthSnap = AssistObserverSnapshot()
         assist_observer_snapshot(&healthSnap)
@@ -2533,6 +3362,17 @@ func runServe(configPath: String) {
           "paused": ev.pausedSnapshot,
         ]
         if let d = try? JSONSerialization.data(withJSONObject: evObj) {
+          let sent = d.withUnsafeBytes { p in
+            assist_send_frame(helperSockVal, localTxSeq, FRAME_TYPE_JSON, p.bindMemory(to: UInt8.self).baseAddress, UInt32(d.count), min(250, heartbeatMsVal))
+          }
+          localTxSeq += 1
+          if !sent { return false }
+        }
+      }
+      let rawFrames = controlState.drainRawWorkerFrames()
+      for rawFrame in rawFrames {
+        guard controlState.isRunning else { return false }
+        if let d = try? JSONSerialization.data(withJSONObject: rawFrame) {
           let sent = d.withUnsafeBytes { p in
             assist_send_frame(helperSockVal, localTxSeq, FRAME_TYPE_JSON, p.bindMemory(to: UInt8.self).baseAddress, UInt32(d.count), min(250, heartbeatMsVal))
           }
@@ -2649,6 +3489,7 @@ func runServe(configPath: String) {
 
       var snap = AssistObserverSnapshot()
       assist_observer_snapshot(&snap)
+      let reqIdValue = reqObj["requestId"]
       var respObj: [String: Any] = ["ok": false, "error": "unknown_op"]
 
       switch op {
@@ -2829,6 +3670,8 @@ func runServe(configPath: String) {
               respObj = ["ok": false, "error": "revoked_during_observation", "revocationSeq": postSnap.revocation_seq, "windows": []]
             } else if let d = s.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
               var textOnlyResp = parsed
+              textOnlyResp["type"] = "rpc_reply"
+              if let rid = reqIdValue { textOnlyResp["requestId"] = rid }
               let visualScopeComplete = (textOnlyResp.removeValue(forKey: "_visualScopeComplete") as? Bool) ?? false
               let rawWindows = (parsed["windows"] as? [[String: Any]]) ?? []
               let (sanitizedWindows, visualCandidates) = CaptureMask.extractVisualCandidatesAndSanitizeWindows(rawWindows: rawWindows)
@@ -2920,7 +3763,8 @@ func runServe(configPath: String) {
                     return perms.accessibility && perms.screen_recording
                   },
                   buildRevokedData: { revSeq in
-                    let revObj: [String: Any] = ["ok": false, "error": "revoked_during_observation", "revocationSeq": revSeq, "windows": []]
+                    var revObj: [String: Any] = ["type": "rpc_reply", "ok": false, "error": "revoked_during_observation", "revocationSeq": revSeq, "windows": []]
+                    if let rid = reqIdValue { revObj["requestId"] = rid }
                     return (try? JSONSerialization.data(withJSONObject: revObj)) ?? Data()
                   },
                   sendData: { payload in
@@ -2972,9 +3816,13 @@ func runServe(configPath: String) {
         } else {
           let instruction = ((reqObj["instruction"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
           let label = ((reqObj["staticLabel"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          let speakText = ((reqObj["speakText"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
           let displayStep = instruction.isEmpty ? label : String(instruction.prefix(120))
           if !displayStep.isEmpty {
             onStatusText(displayStep)
+          }
+          if !speakText.isEmpty {
+            onSpeakText(speakText)
           }
           let elemToken = ((reqObj["elementToken"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
           let cid = ((reqObj["controlIdentifier"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3204,6 +4052,17 @@ func runServe(configPath: String) {
         assist_observer_snapshot(&postSnap)
         respObj = ["ok": false, "error": "worker_resume_forbidden", "paused": postSnap.paused_flag, "revocationSeq": postSnap.revocation_seq]
         #endif
+      case "turn_completed":
+        let completedSeq = (reqObj["turnSeq"] as? Int) ?? 1
+        let speakText = (reqObj["speakText"] as? String) ?? ""
+        onTurnCompleted(completedSeq, speakText)
+        respObj = ["ok": true, "turnSeq": completedSeq]
+      case "turn_settled":
+        let settledSeq = (reqObj["turnSeq"] as? Int) ?? 1
+        let settledState = (reqObj["settledState"] as? String) ?? "paused"
+        let settledReason = (reqObj["settledReason"] as? String) ?? "clean"
+        onTurnSettled(settledSeq, settledState, settledReason)
+        respObj = ["ok": true, "turnSeq": settledSeq]
       case "stop":
         controlState.requestStop(clean: true)
         var postSnap = AssistObserverSnapshot()
@@ -3211,6 +4070,11 @@ func runServe(configPath: String) {
         respObj = ["ok": true, "revocationSeq": postSnap.revocation_seq, "latencyNs": postSnap.last_revocation_latency_ns]
       default:
         respObj = ["ok": false, "error": "unsupported op: \(op)"]
+      }
+
+      respObj["type"] = "rpc_reply"
+      if let rid = reqIdValue {
+        respObj["requestId"] = rid
       }
 
       if controlState.isQualificationTelemetryEnabled {
@@ -3290,7 +4154,16 @@ func runServe(configPath: String) {
   /* Production interactive runs bind the floating non-activating NativeControlBarView panel,
      click-through AssistHighlightOverlayController, 15 Hz CGWindowList tracker, 60 fps spring-damped
      visibleFrame clamping, and paused-lease countdown on the main thread! */
-  let pausedLeaseTimeoutMsVal = max(10_000, cfg.pausedLeaseTimeoutMs ?? 120_000)
+  let pausedLeaseTimeoutMsVal = max(1_000, cfg.pausedLeaseTimeoutMs ?? 120_000)
+  let cfgMultiTurn = cfg.multiTurnEnabled == true
+  let cfgVoiceInput = cfg.voiceInputEnabled == true
+  let cfgGlobalPttHotkey = cfg.globalPttHotkeyEnabled == true
+  let cfgPttShortcut = cfg.pttShortcut ?? "none"
+  let cfgSpokenFeedback = cfg.spokenFeedbackEnabled == true
+  let cfgMaxPttMs = cfg.maxPttDurationMs ?? 60_000
+  let cfgBarTranscribeTimeoutMs = cfg.barTranscribeTimeoutMs ?? 15_000
+  let cfgTranscriptPreviewMs = cfg.transcriptPreviewMs ?? 1_200
+  let cfgIdleFollowupMs = cfg.idleFollowupTimeoutMs ?? 300_000
   let initialTapHealthy = tapStarted
   if cfg.testConfirmAttribution == nil {
     MainActor.assumeIsolated {
@@ -3301,9 +4174,15 @@ func runServe(configPath: String) {
         appName: cfg.appName,
         mode: cfgMode,
         imagePolicy: effectiveImagePolicy,
-        progressText: i18n.text(cfgMode == "edit" ? "confirm.modeEdit" : "confirm.modeGuide")
+        progressText: i18n.text(cfgMode == "edit" ? "confirm.modeEdit" : "confirm.modeGuide"),
+        multiTurnEnabled: cfgMultiTurn,
+        voiceInputEnabled: cfgVoiceInput,
+        spokenFeedbackEnabled: cfgSpokenFeedback,
+        pttShortcutLabel: (cfgMultiTurn && cfgVoiceInput && cfgGlobalPttHotkey && cfgPttShortcut != "none") ? cfgPttShortcut : nil
       )
       barModel.observerDegraded = !initialTapHealthy
+      let speechSynth = AssistSpeechSynthesizer(enabled: cfgSpokenFeedback, locale: cfg.locale)
+      let hotkeyMgr = AssistCarbonHotkeyManager()
       let highlightController = AssistHighlightOverlayController()
       var activeGuidedStep: HighlightDisplayRequest? = nil
       var pausedStartedNs: UInt64? = nil
@@ -3340,6 +4219,7 @@ func runServe(configPath: String) {
       @MainActor
       func applyBarPauseTransition(_ paused: Bool) {
         if paused {
+          speechSynth.stopImmediately()
           highlightController.hide()
           if pausedStartedNs == nil {
             pausedStartedNs = assist_monotonic_ns()
@@ -3352,15 +4232,88 @@ func runServe(configPath: String) {
         }
       }
 
+      let voiceCoord = AssistVoiceCoordinator(
+        controlState: controlState,
+        multiTurnEnabled: cfgMultiTurn,
+        voiceInputEnabled: cfgVoiceInput,
+        maxPttDurationMs: cfgMaxPttMs,
+        barTranscribeTimeoutMs: cfgBarTranscribeTimeoutMs,
+        transcriptPreviewMs: cfgTranscriptPreviewMs,
+        idleFollowupTimeoutMs: cfgIdleFollowupMs,
+        micPermissionHint: i18n.text("bar.micPermissionHint"),
+        emitHost: { obj in emitJSON(obj) },
+        onUiState: { phase, preview, awaiting, hint in
+          DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+              barModel.voicePhase = phase
+              barModel.previewTranscript = preview
+              barModel.awaitingFollowup = awaiting
+              barModel.voiceHint = hint
+            }
+          }
+        },
+        onPausedChanged: { paused in
+          DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+              applyBarPauseTransition(paused)
+            }
+          }
+        },
+        onStopSpeech: {
+          DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+              speechSynth.stopImmediately()
+            }
+          }
+        },
+        onSpeakText: { text in
+          DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+              speechSynth.speak(text)
+            }
+          }
+        },
+        onSetEscapeArmed: { armed in
+          DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+              hotkeyMgr.setEscapeCancelArmed(armed)
+            }
+          }
+        }
+      )
+      voiceCoordinatorLock.lock()
+      liveVoiceCoordinator = voiceCoord
+      voiceCoordinatorLock.unlock()
+
+      hotkeyMgr.install(
+        pttShortcut: cfgPttShortcut,
+        enableGlobalPtt: cfgMultiTurn && cfgVoiceInput && cfgGlobalPttHotkey && initialTapHealthy,
+        onPttDown: {
+          speechSynth.stopImmediately()
+          voiceCoord.beginPtt(useRealAudio: true)
+        },
+        onPttUp: {
+          voiceCoord.finishPttCapture()
+        },
+        onEscapeCancel: {
+          voiceCoord.cancelVoiceCaptureOrPreview()
+        }
+      )
+
       let barPanel = makeNativeControlBarPanel(
         model: barModel,
         onPrimaryAction: {
+          if voiceCoord.isDrainingPrimaryLocked { return }
           let visiblePaused = barModel.isPaused
           let controlKind: AssistControlKind = visiblePaused
             ? ASSIST_CONTROL_RESUME
             : (cfgMode == "edit" ? ASSIST_CONTROL_TAKEOVER : ASSIST_CONTROL_NEXT)
           guard verifyNativeControlAttribution(controlKind) else {
             return
+          }
+          if !visiblePaused && cfgMode == "edit" {
+            speechSynth.stopImmediately()
+            voiceCoord.handleExternalPauseOrTakeover()
           }
           /* In Guide me mode, locally check empty -> filled milestone before advancing; if still empty,
              ask "Done with this step?" once and advance cleanly on confirmation! */
@@ -3397,10 +4350,16 @@ func runServe(configPath: String) {
             activeGuidedStep = nil
           }
           let outcome = controlState.handlePrimaryBarClick(mode: cfgMode, visiblePaused: visiblePaused)
+          if outcome.action == "resume" {
+            voiceCoord.handleExternalResume()
+          }
           applyBarPauseTransition(outcome.pausedAfter)
           controlState.flushHostEvents(emitJSON)
         },
         onStopAction: {
+          speechSynth.stopImmediately()
+          voiceCoord.abortAllAndZero()
+          hotkeyMgr.tearDown()
           highlightController.hide()
           activeGuidedStep = nil
           _ = controlState.requestStop(clean: true, emitToHost: true)
@@ -3417,6 +4376,23 @@ func runServe(configPath: String) {
             "windowId": choice.id,
             "windowIndex": choice.index,
           ])
+        },
+        onPttPressDown: {
+          guard verifyNativeControlAttribution(ASSIST_CONTROL_PTT) else {
+            return
+          }
+          speechSynth.stopImmediately()
+          voiceCoord.beginPtt(useRealAudio: true)
+        },
+        onPttPressUp: {
+          voiceCoord.finishPttCapture()
+        },
+        onCancelVoice: {
+          voiceCoord.cancelVoiceCaptureOrPreview()
+        },
+        onToggleMute: {
+          barModel.isSpeechMuted.toggle()
+          speechSynth.setMuted(barModel.isSpeechMuted)
         }
       )
 
@@ -3443,12 +4419,23 @@ func runServe(configPath: String) {
             let elapsedMs = Int64((assist_monotonic_ns() - startedNs) / 1_000_000)
             let remMs = Int64(pausedLeaseTimeoutMsVal) - elapsedMs
             if remMs <= 0 {
+              speechSynth.stopImmediately()
+              voiceCoord.abortAllAndZero()
+              hotkeyMgr.tearDown()
               highlightController.hide()
               _ = controlState.requestStop(clean: true, emitToHost: true)
               controlState.flushHostEvents(emitJSON)
               return
             }
             barModel.pausedRemainingSeconds = Int((remMs + 999) / 1_000)
+          } else if voiceCoord.checkIdleExpiry(nowNs: assist_monotonic_ns()) {
+            speechSynth.stopImmediately()
+            voiceCoord.abortAllAndZero()
+            hotkeyMgr.tearDown()
+            highlightController.hide()
+            _ = controlState.requestStop(clean: true, emitToHost: true)
+            controlState.flushHostEvents(emitJSON)
+            return
           }
 
           if barModel.isPaused || obsSnap.stop_flag || obsSnap.ownership_lost_flag {
@@ -3553,6 +4540,9 @@ func runServe(configPath: String) {
       barPanel.orderFront(nil)
       let runIpcLoop = makeIpcLoop(
         { paused in
+          if paused {
+            voiceCoord.handleExternalPauseOrTakeover()
+          }
           DispatchQueue.main.async {
             MainActor.assumeIsolated {
               applyBarPauseTransition(paused)
@@ -3602,7 +4592,21 @@ func runServe(configPath: String) {
               refreshAmbiguousWindowChoices(isAmbiguous)
             }
           }
-        }
+        },
+        { speakText in
+          DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+              speechSynth.speak(speakText)
+            }
+          }
+        },
+        { turnSeq, speakText in
+          voiceCoord.handleTurnCompleted(turnSeq: turnSeq, speakText: speakText)
+        },
+        { turnSeq, settledState, settledReason in
+          voiceCoord.handleTurnSettled(turnSeq: turnSeq, settledState: settledState, settledReason: settledReason)
+        },
+        { }
       )
       DispatchQueue.global(qos: .userInitiated).async {
         runIpcLoop()
@@ -3610,6 +4614,9 @@ func runServe(configPath: String) {
           MainActor.assumeIsolated {
             trackerTimer.invalidate()
             dampTimer.invalidate()
+            hotkeyMgr.tearDown()
+            voiceCoord.abortAllAndZero()
+            speechSynth.stopImmediately()
             NotificationCenter.default.removeObserver(screenObserver)
             highlightController.hide()
             barPanel.orderOut(nil)
@@ -3632,8 +4639,99 @@ func runServe(configPath: String) {
       app.run()
     }
   } else {
-    let runIpcLoop = makeIpcLoop({ _ in }, { _ in }, { }, { _ in }, { _ in })
+    final class HeadlessPauseTracker: @unchecked Sendable {
+      private let lock = NSLock()
+      private var pausedStartedNs: UInt64? = nil
+      func setPaused(_ paused: Bool) {
+        lock.lock()
+        if paused {
+          if pausedStartedNs == nil { pausedStartedNs = assist_monotonic_ns() }
+        } else {
+          pausedStartedNs = nil
+        }
+        lock.unlock()
+      }
+      func readStartNs() -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return pausedStartedNs
+      }
+    }
+    let pauseTracker = HeadlessPauseTracker()
+    let voiceCoord = AssistVoiceCoordinator(
+      controlState: controlState,
+      multiTurnEnabled: cfgMultiTurn,
+      voiceInputEnabled: cfgVoiceInput,
+      maxPttDurationMs: cfgMaxPttMs,
+      barTranscribeTimeoutMs: cfgBarTranscribeTimeoutMs,
+      transcriptPreviewMs: cfgTranscriptPreviewMs,
+      idleFollowupTimeoutMs: cfgIdleFollowupMs,
+      micPermissionHint: i18n.text("bar.micPermissionHint"),
+      emitHost: { obj in emitJSON(obj) },
+      onUiState: { _, _, _, _ in },
+      onPausedChanged: { paused in
+        pauseTracker.setPaused(paused)
+      },
+      onStopSpeech: { },
+      onSpeakText: { _ in },
+      onSetEscapeArmed: { armed in
+        assist_observer_set_escape_cancel_armed(armed)
+      }
+    )
+    voiceCoordinatorLock.lock()
+    liveVoiceCoordinator = voiceCoord
+    liveTestPrimaryClickHandler = {
+      if voiceCoord.isDrainingPrimaryLocked { return }
+      let visiblePaused = controlState.isPausedState
+      let outcome = controlState.handlePrimaryBarClick(mode: cfgMode, visiblePaused: visiblePaused)
+      if outcome.action == "resume" {
+        voiceCoord.handleExternalResume()
+      } else if outcome.pausedAfter {
+        voiceCoord.handleExternalPauseOrTakeover()
+      }
+      pauseTracker.setPaused(outcome.pausedAfter)
+      controlState.flushHostEvents(emitJSON)
+    }
+    voiceCoordinatorLock.unlock()
+
+    let runIpcLoop = makeIpcLoop(
+      { paused in
+        if paused {
+          voiceCoord.handleExternalPauseOrTakeover()
+          pauseTracker.setPaused(true)
+        }
+      },
+      { _ in },
+      { },
+      { _ in },
+      { _ in },
+      { _ in },
+      { turnSeq, speakText in
+        voiceCoord.handleTurnCompleted(turnSeq: turnSeq, speakText: speakText)
+      },
+      { turnSeq, settledState, settledReason in
+        voiceCoord.handleTurnSettled(turnSeq: turnSeq, settledState: settledState, settledReason: settledReason)
+      },
+      {
+        let nowNs = assist_monotonic_ns()
+        if let pStart = pauseTracker.readStartNs(), controlState.isPausedState {
+          let elapsedMs = Int64((nowNs - pStart) / 1_000_000)
+          if elapsedMs >= Int64(pausedLeaseTimeoutMsVal) {
+            voiceCoord.abortAllAndZero()
+            _ = controlState.requestStop(clean: true, emitToHost: true)
+            controlState.flushHostEvents(emitJSON)
+            return
+          }
+        }
+        if voiceCoord.checkIdleExpiry(nowNs: nowNs) {
+          voiceCoord.abortAllAndZero()
+          _ = controlState.requestStop(clean: true, emitToHost: true)
+          controlState.flushHostEvents(emitJSON)
+        }
+      }
+    )
     runIpcLoop()
+    voiceCoord.abortAllAndZero()
   }
 
   controlState.flushHostEvents(emitJSON)

@@ -79,14 +79,25 @@ export function prepareDesktopMachO(app: string): void {
  * @param identity - explicitly selected Developer ID identity.
  * @param team - expected Developer ID team.
  * @param entitlements - entitlements for the embedded Node runtime.
+ * @param helperEntitlements - optional entitlements for `Contents/Helpers/octopus-assist-helper`.
  */
-export function signDesktopMachO(app: string, identity: string, team: string, entitlements: string): void {
+export function signDesktopMachO(
+  app: string,
+  identity: string,
+  team: string,
+  entitlements: string,
+  helperEntitlements?: string,
+): void {
   if (!identity || !team) throw new Error('Developer ID identity and team are required')
   const node = join(app, 'Contents/Resources/resources/node')
+  const helper = join(app, 'Contents/Helpers/octopus-assist-helper')
+  const resolvedHelperEntitlements = helperEntitlements
+    ?? fileURLToPath(new URL('./desktop-assist-helper-entitlements.plist', import.meta.url))
   const contents = join(app, 'Contents')
   for (const path of [...machOFiles(contents), ...nestedCodeBundles(contents)]) {
     const args = ['--force', '--sign', identity, '--options', 'runtime', '--timestamp']
     if (path === node) args.push('--entitlements', entitlements)
+    else if (path === helper) args.push('--entitlements', resolvedHelperEntitlements)
     const signed = spawnSync('/usr/bin/codesign', [...args, path], { encoding: 'utf8' })
     if (signed.status !== 0) throw new Error(`Signing native code failed: ${path}: ${signed.stderr}`)
     const verified = spawnSync('/usr/bin/codesign', ['--verify', '--strict', path], { encoding: 'utf8' })
@@ -261,6 +272,17 @@ export function verifyAssistHelperAfterSeal(
 
   const helperCdHash = checkSignedIdentity(helperPath, 'com.octopus.dsh.assist-helper')
   checkSignedIdentity(diagnosticPath, 'com.octopus.dsh.assist-diagnostic-fixture')
+
+  if (mode === 'public') {
+    const entCheck = spawnSync('/usr/bin/codesign', ['--display', '--entitlements', ':-', helperPath], { encoding: 'utf8' })
+    const entOut = `${entCheck.stdout ?? ''}\n${entCheck.stderr ?? ''}`
+    if (entCheck.status !== 0 || !entOut.includes('<key>com.apple.security.device.audio-input</key>')) {
+      throw new Error(`Public assist helper lacks com.apple.security.device.audio-input entitlement (${helperPath}):\n${entOut}`)
+    }
+    if (entOut.includes('com.apple.security.cs.allow-jit') || entOut.includes('com.apple.security.cs.disable-library-validation')) {
+      throw new Error(`Public assist helper carries forbidden code-signing entitlement (${helperPath}):\n${entOut}`)
+    }
+  }
 
   /* Static check of bundled Node codesign identity (zero execution of bundled code!). */
   const nodeDisplay = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', nodePath], { encoding: 'utf8' })

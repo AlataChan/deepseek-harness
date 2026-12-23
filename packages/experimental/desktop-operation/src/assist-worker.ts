@@ -74,11 +74,22 @@ import {
   DesktopAssistRuntime,
   loadAssistManagedCredential,
   readAssistAnonymousUserId,
+  sanitizeAssistSpeakText,
   type AssistHelperBridge,
   type AssistLaunchTicket,
   type HelperEditExecutionResult,
   type HelperWindowRecord,
 } from './assist-service.ts'
+
+/** Hardware-attributed follow-up turn dispatched by the native helper under an active paired grant. */
+export interface AssistFollowupTurnEvent {
+  readonly turnSeq: number
+  readonly supersedesTurnSeq?: number
+  readonly text: string
+  readonly inputModality: 'voice' | 'bar-text'
+  readonly expectedRevocationSeq: number
+  readonly resumeFromPaused: boolean
+}
 
 function readExactFd(fd: number, byteLength: number): Buffer {
   const buf = Buffer.alloc(byteLength)
@@ -236,7 +247,13 @@ export function createAsyncSocketHelperBridge(
   onShutdown?: () => void,
   options?: {
     readonly mode?: 'guide' | 'edit'
-    readonly onControlEvent?: (action: 'next' | 'resume' | 'takeover', revocationSeq?: number, paused?: boolean) => void
+    readonly onControlEvent?: (
+      action: 'next' | 'resume' | 'takeover' | 'barge_in_drain' | 'barge_in_pause',
+      revocationSeq?: number,
+      paused?: boolean,
+      turnSeq?: number,
+    ) => void
+    readonly onTurnEvent?: (event: AssistFollowupTurnEvent) => void
     readonly heartbeatIntervalMs?: number
   },
 ): AssistHelperBridge & {
@@ -249,6 +266,21 @@ export function createAsyncSocketHelperBridge(
     readonly summary: string
     readonly error?: string
   }, timeoutMs?: number): Promise<void>
+  notifyTurnCompleted(input: {
+    readonly sessionId: string
+    readonly turnSeq: number
+    readonly outcome: 'completed' | 'error'
+    readonly verifiedEdits: number
+    readonly verifiedActions: number
+    readonly summary: string
+    readonly speakText: string
+  }, timeoutMs?: number): Promise<void>
+  notifyTurnSettled(input: {
+    readonly sessionId: string
+    readonly turnSeq: number
+    readonly settledState: 'paused' | 'unresolved'
+    readonly settledReason: 'clean' | 'uncertain_ui_action' | 'unresolved'
+  }, timeoutMs?: number): Promise<void>
   sendStopAndAwaitAck(timeoutMs?: number, minRevocationSeq?: number): Promise<Record<string, unknown>>
   isClosed(): boolean
   close(): void
@@ -257,7 +289,9 @@ export function createAsyncSocketHelperBridge(
   let rxBuf: Buffer = Buffer.alloc(0)
   let closed = false
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined
+  let nextRequestId = 0
   let pending: {
+    readonly requestId: number
     resolve: (obj: Record<string, unknown>) => void
     reject: (err: Error) => void
   } | undefined
@@ -368,21 +402,76 @@ export function createAsyncSocketHelperBridge(
           continue
         }
         const obj = parsed as Record<string, unknown>
-        if (obj.type === 'control_event' && (obj.action === 'next' || obj.action === 'resume' || obj.action === 'takeover')) {
-          const paused = typeof obj.paused === 'boolean' ? obj.paused : undefined
-          if (typeof obj.revocationSeq !== 'number' || !Number.isFinite(obj.revocationSeq) || obj.revocationSeq < 0) {
-            /* Reject advancing control events that lack a valid numeric revocationSeq; fail closed when paused! */
-            if (obj.action === 'takeover' || paused === true) {
-              options?.onControlEvent?.('takeover', undefined, paused)
+        if (obj.type === 'control_event') {
+          if (obj.action === 'barge_in_drain') {
+            const turnSeq = typeof obj.turnSeq === 'number' && Number.isSafeInteger(obj.turnSeq) && obj.turnSeq >= 1
+              ? obj.turnSeq
+              : undefined
+            if (turnSeq !== undefined) {
+              options?.onControlEvent?.('barge_in_drain', undefined, undefined, turnSeq)
             }
             continue
           }
-          options?.onControlEvent?.(obj.action, obj.revocationSeq, paused)
+          if (
+            obj.action === 'next'
+            || obj.action === 'resume'
+            || obj.action === 'takeover'
+            || obj.action === 'barge_in_pause'
+          ) {
+            const paused = typeof obj.paused === 'boolean' ? obj.paused : undefined
+            if (typeof obj.revocationSeq !== 'number' || !Number.isFinite(obj.revocationSeq) || obj.revocationSeq < 0) {
+              /* Reject advancing control events that lack a valid numeric revocationSeq; fail closed when paused! */
+              if (obj.action === 'takeover' || obj.action === 'barge_in_pause' || paused === true) {
+                options?.onControlEvent?.(obj.action === 'barge_in_pause' ? 'barge_in_pause' : 'takeover', undefined, paused ?? true)
+              }
+              continue
+            }
+            options?.onControlEvent?.(obj.action, obj.revocationSeq, paused)
+            continue
+          }
+          continue
+        }
+        if (obj.type === 'turn_event') {
+          if (
+            obj.op === 'submit_followup_turn'
+            && typeof obj.turnSeq === 'number'
+            && Number.isSafeInteger(obj.turnSeq)
+            && obj.turnSeq >= 2
+            && typeof obj.text === 'string'
+            && (obj.inputModality === 'voice' || obj.inputModality === 'bar-text')
+            && typeof obj.expectedRevocationSeq === 'number'
+            && Number.isSafeInteger(obj.expectedRevocationSeq)
+            && obj.expectedRevocationSeq >= 0
+            && typeof obj.resumeFromPaused === 'boolean'
+          ) {
+            const supersedes = typeof obj.supersedesTurnSeq === 'number'
+              && Number.isSafeInteger(obj.supersedesTurnSeq)
+              && obj.supersedesTurnSeq >= 1
+              ? obj.supersedesTurnSeq
+              : undefined
+            options?.onTurnEvent?.({
+              turnSeq: obj.turnSeq,
+              ...(supersedes === undefined ? {} : { supersedesTurnSeq: supersedes }),
+              text: obj.text,
+              inputModality: obj.inputModality,
+              expectedRevocationSeq: obj.expectedRevocationSeq,
+              resumeFromPaused: obj.resumeFromPaused,
+            })
+          }
           continue
         }
         const cur = pending
+        if (cur === undefined) {
+          continue
+        }
+        if (obj.requestId !== undefined && obj.requestId !== cur.requestId) {
+          failPending(new Error(
+            `desktop-assist-worker: mismatched rpc_reply requestId (${String(obj.requestId)} !== ${String(cur.requestId)})`,
+          ))
+          continue
+        }
         pending = undefined
-        cur?.resolve(obj)
+        cur.resolve(obj)
       } catch (err: unknown) {
         failPending(err instanceof Error ? err : new Error(String(err)))
       }
@@ -405,6 +494,7 @@ export function createAsyncSocketHelperBridge(
     }
     return new Promise((resolveReq, rejectReq) => {
       let timer: ReturnType<typeof setTimeout> | undefined
+      const requestId = ++nextRequestId
       const finishResolve = (obj: Record<string, unknown>): void => {
         if (timer !== undefined) clearTimeout(timer)
         resolveReq(obj)
@@ -413,7 +503,7 @@ export function createAsyncSocketHelperBridge(
         if (timer !== undefined) clearTimeout(timer)
         rejectReq(err)
       }
-      const entry = { resolve: finishResolve, reject: finishReject }
+      const entry = { requestId, resolve: finishResolve, reject: finishReject }
       pending = entry
       if (timeoutMs !== undefined) {
         timer = setTimeout(() => {
@@ -426,7 +516,10 @@ export function createAsyncSocketHelperBridge(
         timer.unref()
       }
       try {
-        const frame = sequencer.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify(req), 'utf8'))
+        const frame = sequencer.encodeNext(
+          ASSIST_FRAME_TYPE_JSON,
+          Buffer.from(JSON.stringify({ ...req, requestId }), 'utf8'),
+        )
         sock.write(frame)
       } catch (err: unknown) {
         if (pending === entry) pending = undefined
@@ -461,6 +554,7 @@ export function createAsyncSocketHelperBridge(
         label: input.label,
         instruction: input.instruction ?? input.label,
         staticLabel: input.staticLabel ?? input.controlTitle,
+        ...(input.speakText === undefined ? {} : { speakText: input.speakText }),
       })
       return {
         ok: resp.ok === true,
@@ -533,6 +627,27 @@ export function createAsyncSocketHelperBridge(
         const errText = typeof ack.error === 'string' ? ack.error : 'unknown'
         throw new Error(`desktop-assist-worker: helper rejected worker_result (${errText})`)
       }
+    },
+    async notifyTurnCompleted(input, timeoutMs: number = 1500) {
+      await requestJson({
+        op: 'turn_completed',
+        sessionId: input.sessionId,
+        turnSeq: input.turnSeq,
+        outcome: input.outcome,
+        verifiedEdits: input.verifiedEdits,
+        verifiedActions: input.verifiedActions,
+        summary: input.summary,
+        speakText: input.speakText,
+      }, timeoutMs)
+    },
+    async notifyTurnSettled(input, timeoutMs: number = 1500) {
+      await requestJson({
+        op: 'turn_settled',
+        sessionId: input.sessionId,
+        turnSeq: input.turnSeq,
+        settledState: input.settledState,
+        settledReason: input.settledReason,
+      }, timeoutMs)
     },
     async sendStopAndAwaitAck(timeoutMs: number = 1500, minRevocationSeq: number = 0) {
       const ack = await requestJson({ op: 'stop' }, timeoutMs)
@@ -733,6 +848,10 @@ export async function runSealedAssistWorkerSession(options: {
   /** When true (supervised Host mode), leave teardownConfirmed=false for the true Host owner to set after physical teardown. */
   readonly deferTeardownConfirmationToOwner?: boolean
   readonly onRuntimeReady?: (runtime: DesktopAssistRuntime) => void
+  readonly onTaskControlReady?: (controls: {
+    readonly triggerBargeInDrain: (turnSeq: number) => void
+    readonly submitFollowupTurn: (event: AssistFollowupTurnEvent) => void
+  }) => void
   readonly onWorkerInitialized?: (sessionId: string) => Promise<void> | void
   readonly onBeforeStop?: (result: {
     readonly sessionId: string
@@ -1160,6 +1279,37 @@ export async function runSealedAssistWorkerSession(options: {
     }
     boundAbortSignal.addEventListener('abort', onRevoke, { once: true })
 
+    let activeTurnDrainedSeq: number | undefined
+    const pendingFollowups: AssistFollowupTurnEvent[] = []
+    let idleFollowupTimer: ReturnType<typeof setTimeout> | undefined
+    const clearIdleFollowupTimer = (): void => {
+      if (idleFollowupTimer !== undefined) {
+        clearTimeout(idleFollowupTimer)
+        idleFollowupTimer = undefined
+      }
+    }
+    const triggerBargeInDrain = (turnSeq: number): void => {
+      const drain = activeRuntime.beginBargeInDrain(turnSeq)
+      if (activeRuntime.isTurnDraining()) {
+        activeTurnDrainedSeq = turnSeq
+      }
+      if (drain.immediateCancel) {
+        handle.agent.cancel({ kind: 'user' })
+      } else if (drain.waitForMutationDrain !== undefined) {
+        void drain.waitForMutationDrain.then(() => {
+          handle.agent.cancel({ kind: 'user' })
+        })
+      }
+      notifyRuntimeStateChanged()
+    }
+    const submitFollowupTurn = (event: AssistFollowupTurnEvent): void => {
+      if (!options.policy.multiTurnEnabled) return
+      pendingFollowups.push(event)
+      clearIdleFollowupTimer()
+      notifyRuntimeStateChanged()
+    }
+    options.onTaskControlReady?.({ triggerBargeInDrain, submitFollowupTurn })
+
     /* Signal helper ONLY AFTER credentials, anonymous ID, and closed Cordis runtime initialized cleanly! */
     await options.onWorkerInitialized?.(options.sessionId)
 
@@ -1202,16 +1352,17 @@ export async function runSealedAssistWorkerSession(options: {
         }
       }
     }, { global: true })
-    const waitWhilePaused = (): Promise<'resumed' | 'terminated'> =>
-      new Promise<'resumed' | 'terminated'>((resolveWait) => {
-        const onStateChange = (): void => {
-          const st = activeRuntime.getState()
-          if (st === 'paused') return
-          stateListeners.delete(onStateChange)
-          resolveWait(st === 'active' ? 'resumed' : 'terminated')
+    const waitForControlSignal = (shouldWake: () => boolean): Promise<void> => {
+      if (shouldWake()) return Promise.resolve()
+      return new Promise<void>((resolveWait) => {
+        const onChange = (): void => {
+          if (!shouldWake()) return
+          stateListeners.delete(onChange)
+          resolveWait()
         }
-        stateListeners.add(onStateChange)
+        stateListeners.add(onChange)
       })
+    }
 
     try {
       const authorizedUserTexts = new Set<string>()
@@ -1231,7 +1382,7 @@ export async function runSealedAssistWorkerSession(options: {
           && !activeRuntime.getRevocationSignal().aborted
         ) {
           observedWindows = obs.windows.length
-          const initialUserMessageText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows)}`
+          const initialUserMessageText = `${activeRuntime.getActiveInstructionText()}\n\nObservation:\n${JSON.stringify(obs.windows)}`
           authorizedUserTexts.add(initialUserMessageText)
           nextUserMessageText = initialUserMessageText
           if (obs.pendingMaskedView !== undefined) {
@@ -1241,17 +1392,16 @@ export async function runSealedAssistWorkerSession(options: {
         }
       }
 
-      /* Run active turns; if native Take over pauses the task (even before startup, during
-         observation, or with an immediate Resume while HTTP is still aborting), keep the
-         session alive, wait for native Resume or pausedLeaseTimeoutMs expiry (measured from
-         takeover), observe fresh state, and continue with exact authorized logged observations. */
+      /* Run active turns; support native Take over / Resume, non-revoking barge-in drain settlement,
+         and multi-turn voice/text follow-ups without ever reverting to Turn 1's ticket.taskText. */
       while (true) {
         if (nextUserMessageText !== undefined) {
+          clearIdleFollowupTimer()
           lastTurnGrantGeneration = activeRuntime.getGrantGeneration()
           currentPreDispatchGuard = activeRuntime.createPreDispatchGuard(anonId, {
             expectedApiKey: cred.apiKey,
             expectedSystemPrompt: systemPrompt,
-            expectedTaskText: options.ticket.taskText,
+            expectedTaskText: activeRuntime.getActiveInstructionText(),
             authorizedUserTexts,
           })
           syncAbortSignal()
@@ -1269,11 +1419,87 @@ export async function runSealedAssistWorkerSession(options: {
           await idlePromise
         }
 
-        while (activeRuntime.getState() === 'paused') {
-          await waitWhilePaused()
+        /* 1. If a non-revoking barge-in drain just settled this turn, flush JSONL and emit turn_settled. */
+        if (activeTurnDrainedSeq !== undefined) {
+          const drainedSeq = activeTurnDrainedSeq
+          activeTurnDrainedSeq = undefined
+          try {
+            await flushSession()
+            activeImageCoordinator?.markFlushedLoggedOccurrences()
+          } catch (flushErr: unknown) {
+            turnEndKind = 'error'
+            turnEndError = `durable session flush failed: ${errorDetail(flushErr)}`
+            activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+          }
+          activeRuntime.finishBargeInDrain(drainedSeq)
+          const settledState = activeRuntime.getState() === 'unresolved' ? 'unresolved' : 'paused'
+          const settledReason = settledState === 'unresolved' ? 'unresolved' : 'clean'
+          await options.helper.notifyTurnSettled?.({
+            sessionId: options.sessionId,
+            turnSeq: drainedSeq,
+            settledState,
+            settledReason,
+          })
+          if (settledState === 'unresolved' || activeRuntime.getState() === 'terminated') {
+            break
+          }
+          await waitForControlSignal(() => (
+            activeRuntime.getState() === 'paused'
+            || activeRuntime.getState() === 'terminated'
+            || activeRuntime.getState() === 'unresolved'
+            || pendingFollowups.length > 0
+            || activeRuntime.getGrantGeneration() !== lastTurnGrantGeneration
+          ))
         }
 
-        /* Handle BOTH delayed Resume (after waiting in 'paused') AND immediate Resume that
+        /* 2. Wait while paused until resumed, terminated, or a follow-up with resumeFromPaused arrives. */
+        while (activeRuntime.getState() === 'paused' && pendingFollowups.length === 0) {
+          await waitForControlSignal(() => (
+            activeRuntime.getState() !== 'paused' || pendingFollowups.length > 0
+          ))
+        }
+
+        if (activeRuntime.getState() === 'terminated' || activeRuntime.getState() === 'unresolved') {
+          break
+        }
+
+        /* 3. Process queued follow-up turn (voice or bar-text) under the existing paired grant. */
+        if (pendingFollowups.length > 0) {
+          const nextEvent = pendingFollowups.shift()
+          if (nextEvent === undefined) continue
+          const accepted = activeRuntime.acceptFollowupTurn(nextEvent)
+          if (!accepted.ok) {
+            continue
+          }
+          finalText = ''
+          lastTurnEndKind = undefined
+          lastTurnEndError = undefined
+          syncAbortSignal()
+          await flushDurableSessionLog('observe_app')
+          if (activeRuntime.getState() !== 'active') continue
+          const followupObsGen = activeRuntime.getGrantGeneration()
+          lastTurnGrantGeneration = followupObsGen
+          const followupObs = await activeRuntime.executeObserveApp(owningAgentId)
+          if (
+            followupObs.status === 'observed'
+            && activeRuntime.getState() === 'active'
+            && activeRuntime.getGrantGeneration() === followupObsGen
+            && !activeRuntime.getRevocationSignal().aborted
+          ) {
+            observedWindows = followupObs.windows.length
+            const followupText = `${activeRuntime.getActiveInstructionText()}\n\nObservation:\n${JSON.stringify(followupObs.windows)}`
+            authorizedUserTexts.add(followupText)
+            nextUserMessageText = followupText
+            if (followupObs.pendingMaskedView !== undefined) {
+              activeImageCoordinator?.stagePending(followupObs.pendingMaskedView)
+              nextUserMessageImageRef = followupObs.pendingMaskedView.ref
+            }
+            continue
+          }
+          continue
+        }
+
+        /* 4. Handle BOTH delayed Resume (after waiting in 'paused') AND immediate Resume that
            already advanced grantGeneration back to 'active' before idlePromise settled! */
         if (activeRuntime.getState() === 'active' && activeRuntime.getGrantGeneration() !== lastTurnGrantGeneration) {
           syncAbortSignal()
@@ -1289,7 +1515,7 @@ export async function runSealedAssistWorkerSession(options: {
             && !activeRuntime.getRevocationSignal().aborted
           ) {
             observedWindows = resumedObs.windows.length
-            const resumedText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(resumedObs.windows)}`
+            const resumedText = `${activeRuntime.getActiveInstructionText()}\n\nObservation:\n${JSON.stringify(resumedObs.windows)}`
             authorizedUserTexts.add(resumedText)
             nextUserMessageText = resumedText
             if (resumedObs.pendingMaskedView !== undefined) {
@@ -1304,6 +1530,54 @@ export async function runSealedAssistWorkerSession(options: {
           ) {
             continue
           }
+        }
+
+        /* 5. Multi-turn awaiting_followup: notify helper and stay open until follow-up, pause, or stop. */
+        if (
+          options.policy.multiTurnEnabled
+          && activeRuntime.getState() === 'active'
+          && !activeRuntime.getRevocationSignal().aborted
+          && lastTurnEndKind !== 'aborted'
+        ) {
+          try {
+            await flushSession()
+            activeImageCoordinator?.markFlushedLoggedOccurrences()
+          } catch (flushErr: unknown) {
+            turnEndKind = 'error'
+            turnEndError = `durable session flush failed: ${errorDetail(flushErr)}`
+            activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+            break
+          }
+          const completedTurnSeq = activeRuntime.getActiveTurnSeq()
+          const completedSummary = finalText
+          const completedOutcome = lastTurnEndKind === 'error' ? 'error' : 'completed'
+          activeRuntime.markAwaitingFollowup()
+          await options.helper.notifyTurnCompleted?.({
+            sessionId: options.sessionId,
+            turnSeq: completedTurnSeq,
+            outcome: completedOutcome,
+            verifiedEdits,
+            verifiedActions: 0,
+            summary: completedSummary,
+            speakText: sanitizeAssistSpeakText(completedSummary),
+          })
+          const workerIdleCeilingMs = options.policy.idleFollowupTimeoutMs
+            + options.policy.maxPttDurationMs
+            + options.policy.barTranscribeTimeoutMs
+            + options.policy.transcriptPreviewMs
+          clearIdleFollowupTimer()
+          idleFollowupTimer = setTimeout(() => {
+            idleFollowupTimer = undefined
+            activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+          }, workerIdleCeilingMs)
+          idleFollowupTimer.unref()
+          await waitForControlSignal(() => (
+            pendingFollowups.length > 0
+            || activeRuntime.getState() !== 'active'
+            || activeRuntime.getGrantGeneration() !== lastTurnGrantGeneration
+          ))
+          clearIdleFollowupTimer()
+          continue
         }
         break
       }
@@ -1320,6 +1594,7 @@ export async function runSealedAssistWorkerSession(options: {
         turnEndError = lastTurnEndError
       }
     } finally {
+      clearIdleFollowupTimer()
       activeImageCoordinator?.recordRemainingOrphans()
       pendingToolRenderRef = undefined
       clearPauseLease()
@@ -1545,10 +1820,25 @@ export async function executeAssistWorkerCli(
       ? 'masked'
       : 'text-only'
 
+    const ticketPausedLeaseTimeoutMs = typeof ticketPayload.pausedLeaseTimeoutMs === 'number'
+      && Number.isSafeInteger(ticketPayload.pausedLeaseTimeoutMs)
+      && ticketPayload.pausedLeaseTimeoutMs >= 1000
+      ? ticketPayload.pausedLeaseTimeoutMs
+      : undefined
+    const ticketIdleFollowupTimeoutMs = typeof ticketPayload.idleFollowupTimeoutMs === 'number'
+      && Number.isSafeInteger(ticketPayload.idleFollowupTimeoutMs)
+      && ticketPayload.idleFollowupTimeoutMs >= 1000
+      ? ticketPayload.idleFollowupTimeoutMs
+      : undefined
     const requestedPolicy: Partial<DesktopAssistPolicyConfig> = {
       guideEnabled: true,
       editEnabled: mode === 'edit',
       imageAssistEnabled: effectiveImagePolicy === 'masked',
+      voiceInputEnabled: ticketPayload.voiceInputEnabled === true,
+      spokenFeedbackEnabled: ticketPayload.spokenFeedbackEnabled === true,
+      multiTurnEnabled: ticketPayload.multiTurnEnabled === true,
+      ...(ticketPausedLeaseTimeoutMs === undefined ? {} : { pausedLeaseTimeoutMs: ticketPausedLeaseTimeoutMs }),
+      ...(ticketIdleFollowupTimeoutMs === undefined ? {} : { idleFollowupTimeoutMs: ticketIdleFollowupTimeoutMs }),
       ...(ticketHeartbeatMs === undefined ? {} : { helperHeartbeatMs: ticketHeartbeatMs }),
       ...(ticketHeartbeatMissLimit === undefined ? {} : { helperHeartbeatMissLimit: ticketHeartbeatMissLimit }),
       ...(ticketShutdownGraceMs === undefined ? {} : { helperShutdownGraceMs: ticketShutdownGraceMs }),
@@ -1668,6 +1958,10 @@ export async function executeAssistWorkerCli(
     }
 
     let liveRuntime: DesktopAssistRuntime | undefined
+    let taskControls: {
+      readonly triggerBargeInDrain: (turnSeq: number) => void
+      readonly submitFollowupTurn: (event: AssistFollowupTurnEvent) => void
+    } | undefined
     let runtimeCommitted = false
     let pendingPaused = false
     let pendingRevocationSeq: number | undefined
@@ -1704,7 +1998,13 @@ export async function executeAssistWorkerCli(
       {
         mode,
         heartbeatIntervalMs: Math.max(20, Math.floor(policy.helperHeartbeatMs / 2)),
-        onControlEvent: (action, revSeq, paused) => {
+        onControlEvent: (action, revSeq, paused, turnSeq) => {
+          if (action === 'barge_in_drain') {
+            if (runtimeCommitted && turnSeq !== undefined) {
+              taskControls?.triggerBargeInDrain(turnSeq)
+            }
+            return
+          }
           if (!runtimeCommitted || liveRuntime === undefined) {
             if (hasPreCommitLeaseExpired()) {
               preCommitLeaseExpired = true
@@ -1712,7 +2012,7 @@ export async function executeAssistWorkerCli(
               liveRuntime?.revokeAndTerminate({ markTeardownConfirmed: false })
               return
             }
-            if (action === 'takeover' || paused === true) {
+            if (action === 'takeover' || action === 'barge_in_pause' || paused === true) {
               pendingPaused = true
               if (revSeq !== undefined && (pendingRevocationSeq === undefined || revSeq > pendingRevocationSeq)) {
                 pendingRevocationSeq = revSeq
@@ -1735,12 +2035,12 @@ export async function executeAssistWorkerCli(
           try {
             const minSeq = liveRuntime.getLastObservedRevocationSeq()
             const state = liveRuntime.getState()
-            if (action === 'takeover') {
+            if (action === 'takeover' || action === 'barge_in_pause') {
               if (revSeq !== undefined && revSeq < minSeq) return
               if (paused === false && state === 'active' && revSeq !== undefined && revSeq <= minSeq) {
                 return
               }
-              invokeRuntimeRevokeAndPause(liveRuntime, revSeq, paused)
+              invokeRuntimeRevokeAndPause(liveRuntime, revSeq, paused ?? true)
               return
             }
             if (paused === true) {
@@ -1767,6 +2067,12 @@ export async function executeAssistWorkerCli(
             }
           } catch {
             /* Ignore out-of-state control event if runtime already transitioned to stopping/terminated. */
+          }
+        },
+        onTurnEvent: (event) => {
+          if (runtimeCommitted) {
+            clearCliPauseLease()
+            taskControls?.submitFollowupTurn(event)
           }
         },
       },
@@ -1829,6 +2135,9 @@ export async function executeAssistWorkerCli(
             clearCliPauseLease()
             rt.revokeAndTerminate({ markTeardownConfirmed: false })
           }
+        },
+        onTaskControlReady: (controls) => {
+          taskControls = controls
         },
         onWorkerInitialized: async (sid) => {
           runtimeCommitted = true

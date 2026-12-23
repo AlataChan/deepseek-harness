@@ -80,6 +80,7 @@ import type {
   DesktopAssistPermissionState,
   DesktopAssistPrepareQuickAppResult,
   DesktopAssistPrivacyPane,
+  DesktopAssistPttShortcut,
   DesktopAssistQuickAppTarget,
   DesktopAssistResponsibleBuildInfo,
   DesktopAssistRunningAppCandidate,
@@ -175,7 +176,7 @@ export type AssistLaunchRefusalCode =
   | 'LAUNCH_FAILED'
 
 /** Native control bar or observer transition action emitted by the signed helper. */
-export type DesktopAssistControlAction = 'next' | 'takeover' | 'resume' | 'stop' | 'observer_pause'
+export type DesktopAssistControlAction = 'next' | 'takeover' | 'resume' | 'stop' | 'observer_pause' | 'barge_in_pause'
 
 /** Top-level correlation envelope stamped by the owning Host launch onto opt-in qualification telemetry. */
 export interface DesktopAssistTelemetryEnvelope {
@@ -255,6 +256,7 @@ export interface DesktopAssistLaunchRequest {
   readonly allowedDocuments?: readonly string[]
   readonly preferTextOnly?: boolean
   readonly locale?: 'en' | 'zh'
+  readonly pttShortcut?: DesktopAssistPttShortcut
   readonly signingMode?: AssistSigningVerificationMode
   readonly expectedTeamId?: string
   /**
@@ -3205,6 +3207,20 @@ export class DesktopAssistService {
       let terminalResultReceived = false
       let terminalResultSettled = false
       let terminalResult: DesktopAssistTerminalResult | undefined
+      const activeBarTranscriptions = new Map<string, {
+        readonly controller: AbortController
+        readonly timer: ReturnType<typeof setTimeout>
+        timedOut: boolean
+        cancelled: boolean
+      }>()
+      const abortAllBarTranscriptions = (): void => {
+        for (const entry of activeBarTranscriptions.values()) {
+          entry.cancelled = true
+          clearTimeout(entry.timer)
+          entry.controller.abort()
+        }
+        activeBarTranscriptions.clear()
+      }
       const buildTelemetryEnvelope = (
         rawMonotonicNs: unknown,
         rawControlGeneration?: unknown,
@@ -3305,6 +3321,7 @@ export class DesktopAssistService {
         || value === 'resume'
         || value === 'stop'
         || value === 'observer_pause'
+        || value === 'barge_in_pause'
       )
 
       /* 5. Wait for verified `helper_published` on status-fd within helperHandshakeTimeoutMs BEFORE admitting launch! */
@@ -3448,6 +3465,14 @@ export class DesktopAssistService {
                   )
                   return
                 }
+              } else if (action === 'barge_in_pause') {
+                if (nativePaused) {
+                  rejectStatusViolation(
+                    'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                    'duplicate control_event (barge_in_pause) while already paused',
+                  )
+                  return
+                }
               } else if (action === 'resume') {
                 if (!handshakeSeen || !nativePaused) {
                   rejectStatusViolation(
@@ -3457,7 +3482,10 @@ export class DesktopAssistService {
                   return
                 }
               }
-              const requireFreshGeneration = action === 'observer_pause' || action === 'takeover' || action === 'resume'
+              const requireFreshGeneration = action === 'observer_pause'
+                || action === 'takeover'
+                || action === 'barge_in_pause'
+                || action === 'resume'
               const coords = validateNativeSequence(
                 ev.monotonicNs,
                 ev.revocationSeq,
@@ -3473,7 +3501,8 @@ export class DesktopAssistService {
               }
               if (action === 'stop') {
                 nativeStopSeen = true
-              } else if (action === 'takeover' || action === 'observer_pause') {
+                abortAllBarTranscriptions()
+              } else if (action === 'takeover' || action === 'observer_pause' || action === 'barge_in_pause') {
                 nativePaused = true
               } else if (action === 'resume') {
                 nativePaused = false
@@ -3676,7 +3705,93 @@ export class DesktopAssistService {
                   ...(rawWr.error === undefined ? {} : { error: rawWr.error }),
                 })
               })
+            } else if (ev.type === 'transcribe_bar_audio') {
+              const requestId = typeof ev.requestId === 'string' ? ev.requestId : ''
+              const audioBase64 = typeof ev.audioBase64 === 'string' ? ev.audioBase64 : ''
+              if (
+                !this.policy.voiceInputEnabled
+                || !this.policy.multiTurnEnabled
+                || nativeStopSeen
+                || !handshakeSeen
+                || isStatusTerminal()
+              ) {
+                sendControl({
+                  type: 'transcribe_bar_audio_result',
+                  requestId,
+                  ok: false,
+                  error: 'voice input disabled or session unavailable',
+                })
+                return
+              }
+              const existing = activeBarTranscriptions.get(requestId)
+              if (existing !== undefined) {
+                existing.cancelled = true
+                clearTimeout(existing.timer)
+                existing.controller.abort()
+                activeBarTranscriptions.delete(requestId)
+              }
+              const controller = new AbortController()
+              const entry = {
+                controller,
+                timedOut: false,
+                cancelled: false,
+                timer: setTimeout(() => {
+                  entry.timedOut = true
+                  controller.abort()
+                }, this.policy.barTranscribeTimeoutMs),
+              }
+              entry.timer.unref()
+              activeBarTranscriptions.set(requestId, entry)
+              void this.voiceController.transcribeAudio({ audioBase64 }, controller.signal).then(
+                (res) => {
+                  clearTimeout(entry.timer)
+                  if (activeBarTranscriptions.get(requestId) === entry) {
+                    activeBarTranscriptions.delete(requestId)
+                  }
+                  if (entry.cancelled || nativeStopSeen) return
+                  if (res.ok) {
+                    sendControl({
+                      type: 'transcribe_bar_audio_result',
+                      requestId,
+                      ok: true,
+                      text: res.text,
+                    })
+                  } else {
+                    sendControl({
+                      type: 'transcribe_bar_audio_result',
+                      requestId,
+                      ok: false,
+                      error: res.reason,
+                    })
+                  }
+                },
+                (err: unknown) => {
+                  clearTimeout(entry.timer)
+                  if (activeBarTranscriptions.get(requestId) === entry) {
+                    activeBarTranscriptions.delete(requestId)
+                  }
+                  if (entry.cancelled || nativeStopSeen) return
+                  sendControl({
+                    type: 'transcribe_bar_audio_result',
+                    requestId,
+                    ok: false,
+                    error: entry.timedOut
+                      ? `bar transcription timed out after ${String(this.policy.barTranscribeTimeoutMs)} ms`
+                      : (err instanceof Error ? err.message : String(err)),
+                  })
+                },
+              )
+            } else if (ev.type === 'cancel_bar_audio') {
+              const requestId = typeof ev.requestId === 'string' ? ev.requestId : ''
+              const existing = activeBarTranscriptions.get(requestId)
+              if (existing !== undefined) {
+                existing.cancelled = true
+                clearTimeout(existing.timer)
+                existing.controller.abort()
+                activeBarTranscriptions.delete(requestId)
+              }
             } else if (ev.type === 'error') {
+              abortAllBarTranscriptions()
               supervisorErrorSeen = true
               const errMsg = typeof ev.reason === 'string' ? ev.reason : 'supervisor reported launch error'
               const errCode = typeof ev.code === 'string' ? ev.code : undefined
@@ -3698,6 +3813,7 @@ export class DesktopAssistService {
         }
 
         void exited.then((code) => {
+          abortAllBarTranscriptions()
           const msg = `Supervisor exited with code ${String(code)} before helper handshake completed`
           finishPub({ ok: false, reason: msg })
           settleHandshakeReady({ ok: false, error: msg })
@@ -3812,6 +3928,17 @@ export class DesktopAssistService {
         isLoopbackHttp: verifiedRoute.isLoopbackHttp,
         editAllowlist: this.policy.editAllowlist,
         allowedDocuments: canonicalAllowedDocuments,
+        voiceInputEnabled: this.policy.voiceInputEnabled,
+        globalPttHotkeyEnabled: this.policy.globalPttHotkeyEnabled,
+        pttShortcut: (this.policy.voiceInputEnabled && this.policy.globalPttHotkeyEnabled)
+          ? (request.pttShortcut ?? 'none')
+          : 'none',
+        spokenFeedbackEnabled: this.policy.spokenFeedbackEnabled,
+        multiTurnEnabled: this.policy.multiTurnEnabled,
+        maxPttDurationMs: this.policy.maxPttDurationMs,
+        barTranscribeTimeoutMs: this.policy.barTranscribeTimeoutMs,
+        transcriptPreviewMs: this.policy.transcriptPreviewMs,
+        idleFollowupTimeoutMs: this.policy.idleFollowupTimeoutMs,
       }
 
       sendControl({
@@ -4411,6 +4538,7 @@ export class DesktopAssistService {
       allowedDocuments,
       preferTextOnly: input.preferTextOnly,
       locale: input.locale,
+      ...(input.pttShortcut === undefined ? {} : { pttShortcut: input.pttShortcut }),
       onEvent: (ev) => {
         if (this.activeRunView !== undefined) {
           this.activeRunView = applyAssistHostEventToRunView(this.activeRunView, ev)
@@ -5143,7 +5271,7 @@ export function applyAssistHostEventToRunView(
     return { ...cur, status: 'running' }
   }
   if (ev.type === 'control_event') {
-    if (ev.action === 'takeover' || ev.action === 'observer_pause') {
+    if (ev.action === 'takeover' || ev.action === 'observer_pause' || ev.action === 'barge_in_pause') {
       return { ...cur, status: 'paused' }
     }
     if (ev.action === 'resume') {

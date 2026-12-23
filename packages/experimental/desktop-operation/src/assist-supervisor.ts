@@ -551,6 +551,7 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
   confirmSubordinatePgid(pgid: number): boolean
   isAbsenceConfirmed(): boolean
   sendShellPong(): void
+  sendJsonControl(msg: Record<string, unknown>): void
   sendStop(): void
   stop(): Promise<void>
 } {
@@ -729,6 +730,9 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
     isAbsenceConfirmed: isGroupAndChildGone,
     sendShellPong(): void {
       writeChildStdin('{"type":"shell_pong"}\n', false)
+    },
+    sendJsonControl(msg: Record<string, unknown>): void {
+      writeChildStdin(`${JSON.stringify(msg)}\n`, false)
     },
     sendStop(): void {
       writeChildStdin('{"type":"stop"}\n', true)
@@ -1217,12 +1221,13 @@ export async function executeAssistSupervisorCli(
           }
           const isAllowedControlAction = (
             value: unknown,
-          ): value is 'next' | 'takeover' | 'resume' | 'stop' | 'observer_pause' => (
+          ): value is 'next' | 'takeover' | 'resume' | 'stop' | 'observer_pause' | 'barge_in_pause' => (
             value === 'next'
             || value === 'takeover'
             || value === 'resume'
             || value === 'stop'
             || value === 'observer_pause'
+            || value === 'barge_in_pause'
           )
 
           helperRl = createInterface({ input: currentLaunch.child.stdout, crlfDelay: Infinity })
@@ -1302,7 +1307,10 @@ export async function executeAssistSupervisorCli(
                 })
                 return
               }
-              const isRevocation = action === 'stop' || action === 'takeover' || action === 'observer_pause'
+              const isRevocation = action === 'stop'
+                || action === 'takeover'
+                || action === 'observer_pause'
+                || action === 'barge_in_pause'
               if (stage === 'starting' || stage === 'completed') {
                 initiateTerminalStop(currentLaunch, {
                   type: 'error',
@@ -1348,6 +1356,14 @@ export async function executeAssistSupervisorCli(
                   })
                   return
                 }
+              } else if (action === 'barge_in_pause') {
+                if (paused) {
+                  initiateTerminalStop(currentLaunch, {
+                    type: 'error',
+                    reason: 'helper emitted duplicate control_event (barge_in_pause) while already paused',
+                  })
+                  return
+                }
               } else if (action === 'resume') {
                 if (stage !== 'ready' || !paused) {
                   initiateTerminalStop(currentLaunch, {
@@ -1358,7 +1374,10 @@ export async function executeAssistSupervisorCli(
                 }
               }
               if (!isRevocation && !currentLaunch.watchdog.verifyLiveAtIngress()) return
-              const requireFreshGeneration = action === 'observer_pause' || action === 'takeover' || action === 'resume'
+              const requireFreshGeneration = action === 'observer_pause'
+                || action === 'takeover'
+                || action === 'barge_in_pause'
+                || action === 'resume'
               const coords = isValidNativeEventCoords(
                 ev.monotonicNs,
                 ev.revocationSeq,
@@ -1375,7 +1394,7 @@ export async function executeAssistSupervisorCli(
               if (action === 'stop') {
                 nativeStopEmitted = true
                 clearConsentTimer()
-              } else if (action === 'takeover' || action === 'observer_pause') {
+              } else if (action === 'takeover' || action === 'observer_pause' || action === 'barge_in_pause') {
                 paused = true
               } else if (action === 'resume') {
                 paused = false
@@ -1529,6 +1548,38 @@ export async function executeAssistSupervisorCli(
                 observerDegradedOrStopped: ev.observerDegradedOrStopped,
                 editBlocked: ev.editBlocked,
               })
+            } else if (ev.event === 'transcribe_bar_audio') {
+              if (stage !== 'ready' || nativeStopEmitted) return
+              if (!currentLaunch.watchdog.verifyLiveAtIngress()) return
+              const requestId = typeof ev.requestId === 'string' ? ev.requestId : ''
+              const audioBase64 = typeof ev.audioBase64 === 'string' ? ev.audioBase64 : ''
+              const turnSeq = typeof ev.turnSeq === 'number' && Number.isSafeInteger(ev.turnSeq) && ev.turnSeq >= 1
+                ? ev.turnSeq
+                : 1
+              if (requestId.length === 0 || requestId.length > 128 || audioBase64.length === 0 || audioBase64.length > 2_600_000) {
+                currentLaunch.sendJsonControl({
+                  type: 'transcribe_bar_audio_result',
+                  requestId,
+                  ok: false,
+                  error: 'invalid or oversized floating-bar audio payload',
+                })
+                return
+              }
+              emitStatus({
+                type: 'transcribe_bar_audio',
+                requestId,
+                audioBase64,
+                turnSeq,
+              })
+            } else if (ev.event === 'cancel_bar_audio') {
+              if (stage !== 'ready' || nativeStopEmitted) return
+              const requestId = typeof ev.requestId === 'string' ? ev.requestId : ''
+              if (requestId.length > 0 && requestId.length <= 128) {
+                emitStatus({
+                  type: 'cancel_bar_audio',
+                  requestId,
+                })
+              }
             } else if (ev.event === 'heartbeat') {
               currentLaunch.watchdog.recordDownstreamHeartbeat()
               if (telemetryEnabled && !cliState.shuttingDown && (stage === 'consent' || stage === 'ready')) {
@@ -1558,6 +1609,16 @@ export async function executeAssistSupervisorCli(
       } else if (msg.type === 'shell_pong' && launched !== undefined) {
         if (!cliState.shuttingDown && checkStageDeadline(launched) && launched.watchdog.recordShellPong()) {
           launched.sendShellPong()
+        }
+      } else if (msg.type === 'transcribe_bar_audio_result' && launched !== undefined) {
+        if (!cliState.shuttingDown && typeof msg.requestId === 'string' && typeof msg.ok === 'boolean') {
+          launched.sendJsonControl({
+            type: 'transcribe_bar_audio_result',
+            requestId: msg.requestId,
+            ok: msg.ok,
+            ...(typeof msg.text === 'string' ? { text: msg.text } : {}),
+            ...(typeof msg.error === 'string' ? { error: msg.error } : {}),
+          })
         }
       } else if (msg.type === 'stop' && launched !== undefined) {
         beginTerminalShutdown()
