@@ -897,13 +897,36 @@ assert.equal(roster.some(r => r.id === 'desktop-operation'), true, 'legacy deskt
 assert.equal(roster.some(r => r.id === 'desktop-assist'), false, 'desktop-assist must stay unlisted')
 if (isPilotManifest) {
   assert.equal(ctx.desktopAssist.policy.guideEnabled, true, 'pilot sealed bundle should enable guideEnabled')
-  assert.equal(ctx.desktopAssist.policy.editEnabled, true, 'pilot sealed bundle should enable editEnabled')
   assert.equal(ctx.desktopAssist.policy.imageAssistEnabled, false, 'writable profile must NOT widen pilot imageAssistEnabled')
+  assert.equal(ctx.desktopAssist.policy.editAllowlist.length, 0, 'writable unapproved editAllowlist must intersect to empty')
+  assert.equal(ctx.desktopAssist.policy.editEnabled, false, 'empty intersected editAllowlist must fail closed editEnabled=false')
+
+  const ctxPilotDefault = new Context()
+  ctxPilotDefault.baseUrl = pathToFileURL(join(harnessNm, '_anchor.mjs')).href
+  await ctxPilotDefault.plugin(Loader)
+  await ctxPilotDefault.plugin(SessionProjectionRegistry)
+  await ctxPilotDefault.plugin(AgentRegistry)
+  await ctxPilotDefault.plugin(AgentPresetRegistry, { default: 'standard' })
+  const pilotDefaultFiber = ctxPilotDefault.plugin({
+    name: 'desktop-operation',
+    inject: ['agentPresets'],
+    apply: desktopOp.apply,
+  }, desktopOp.Config({
+    appDataDirectory: appData,
+    assetDirectory: join(home, 'missing-assets'),
+    statusTimeoutMs: 500,
+  }))
+  await pilotDefaultFiber
+  assert.equal(ctxPilotDefault.desktopAssist.policy.guideEnabled, true, 'default pilot policy should enable guideEnabled')
+  assert.equal(ctxPilotDefault.desktopAssist.policy.editEnabled, true, 'default pilot policy should enable editEnabled')
+  assert.equal(ctxPilotDefault.desktopAssist.policy.imageAssistEnabled, false, 'default pilot policy must keep imageAssistEnabled=false')
   assert.equal(
-    ctx.desktopAssist.policy.editAllowlist.some(e => e.bundleId === 'dev.octopus.two-window'),
-    false,
-    'writable profile must NOT inject unapproved bundleId into pilot editAllowlist',
+    ctxPilotDefault.desktopAssist.policy.editAllowlist.some(e => e.bundleId === 'com.apple.TextEdit'),
+    true,
+    'default pilot policy should include com.apple.TextEdit in editAllowlist',
   )
+  await pilotDefaultFiber.dispose()
+  await ctxPilotDefault.fiber.dispose()
 } else {
   assert.equal(ctx.desktopAssist.policy.guideEnabled, false, 'writable profile must NOT widen guideEnabled')
   assert.equal(ctx.desktopAssist.policy.editEnabled, false, 'writable profile must NOT widen editEnabled')
