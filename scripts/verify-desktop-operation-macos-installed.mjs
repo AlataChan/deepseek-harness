@@ -835,7 +835,7 @@ export async function verifyInstalledMacosDesktopAssist(appTarget, options = {})
       seededScript,
       `
 import assert from 'node:assert/strict'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
@@ -843,6 +843,14 @@ import { pathToFileURL } from 'node:url'
 const harnessNm = process.argv[2]
 const home = process.argv[3]
 const appData = process.argv[4]
+const manifestPath = process.argv[6] || ''
+let isPilotManifest = false
+if (manifestPath) {
+  try {
+    const parsedManifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    isPilotManifest = parsedManifest && parsedManifest.sealedPilotProfile === 'p1-internal-pilot-v1'
+  } catch { /* fallback to strict default-off assertions */ }
+}
 const req = createRequire(join(harnessNm, '_anchor.cjs'))
 const importPkg = (name) => import(pathToFileURL(req.resolve(name)).href)
 
@@ -887,10 +895,21 @@ await fiber
 const roster = await ctx.agentPresets.list()
 assert.equal(roster.some(r => r.id === 'desktop-operation'), true, 'legacy desktop-operation preset must stay listed')
 assert.equal(roster.some(r => r.id === 'desktop-assist'), false, 'desktop-assist must stay unlisted')
-assert.equal(ctx.desktopAssist.policy.guideEnabled, false, 'writable profile must NOT widen guideEnabled')
-assert.equal(ctx.desktopAssist.policy.editEnabled, false, 'writable profile must NOT widen editEnabled')
-assert.equal(ctx.desktopAssist.policy.imageAssistEnabled, false, 'writable profile must NOT widen imageAssistEnabled')
-assert.equal(ctx.desktopAssist.policy.editAllowlist.length, 0, 'writable profile must NOT widen editAllowlist')
+if (isPilotManifest) {
+  assert.equal(ctx.desktopAssist.policy.guideEnabled, true, 'pilot sealed bundle should enable guideEnabled')
+  assert.equal(ctx.desktopAssist.policy.editEnabled, true, 'pilot sealed bundle should enable editEnabled')
+  assert.equal(ctx.desktopAssist.policy.imageAssistEnabled, false, 'writable profile must NOT widen pilot imageAssistEnabled')
+  assert.equal(
+    ctx.desktopAssist.policy.editAllowlist.some(e => e.bundleId === 'dev.octopus.two-window'),
+    false,
+    'writable profile must NOT inject unapproved bundleId into pilot editAllowlist',
+  )
+} else {
+  assert.equal(ctx.desktopAssist.policy.guideEnabled, false, 'writable profile must NOT widen guideEnabled')
+  assert.equal(ctx.desktopAssist.policy.editEnabled, false, 'writable profile must NOT widen editEnabled')
+  assert.equal(ctx.desktopAssist.policy.imageAssistEnabled, false, 'writable profile must NOT widen imageAssistEnabled')
+  assert.equal(ctx.desktopAssist.policy.editAllowlist.length, 0, 'writable profile must NOT widen editAllowlist')
+}
 
 let reservedRejected = false
 try { await ctx.agentPresets.resolve('desktop-assist') } catch { reservedRejected = true }
@@ -926,7 +945,11 @@ const refusal = await ctx.desktopAssist.launchTask({
   allowedDocuments: ['file:///tmp/octopus-fixture/form.draft'],
 })
 assert.equal(refusal.ok, false)
-assert.equal(refusal.code, 'POLICY_DISABLED')
+if (isPilotManifest) {
+  assert.notEqual(refusal.code, 'POLICY_DISABLED', 'pilot bundle should fail closed at carrier check rather than POLICY_DISABLED')
+} else {
+  assert.equal(refusal.code, 'POLICY_DISABLED')
+}
 
 const readiness = ctx.desktopAssist.inspectCarrierReadiness()
 assert.equal(readiness.sealedBundleDetected, true, 'installed bundled Node must detect sealed .app bundle')
@@ -940,7 +963,7 @@ process.stdout.write(JSON.stringify({ ok: true, sealedBundleDetected: readiness.
     )
     const seededRes = spawnSync(
       nodeBin,
-      [seededScript, harnessNm, seededHostHome, seededAppData, signingMode],
+      [seededScript, harnessNm, seededHostHome, seededAppData, signingMode, manifestPath],
       {
         encoding: 'utf8',
         timeout: 20_000,

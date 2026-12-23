@@ -4155,6 +4155,52 @@ export class DesktopAssistService {
     if (!Number.isInteger(input.targetPid) || input.targetPid <= 1) {
       return { ok: false, code: 'INVALID_TARGET', reason: 'Select a running local application first' }
     }
+    if (input.mode === 'guide' && !this.policy.guideEnabled) {
+      return { ok: false, code: 'POLICY_DISABLED', reason: 'Guide me assistance mode is disabled by default-off sealed policy' }
+    }
+    if (input.mode === 'edit' && !this.policy.editEnabled) {
+      return { ok: false, code: 'POLICY_DISABLED', reason: 'Do it for me assistance mode is disabled by default-off sealed policy' }
+    }
+
+    let allowedDocuments: string[] = input.allowedDocuments !== undefined
+      ? input.allowedDocuments.filter(d => typeof d === 'string' && d.trim().length > 0)
+      : []
+    if (allowedDocuments.length === 0 && this.ops.platform() === 'darwin' && this.ops.arch() === 'arm64') {
+      const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
+      if (sealed !== undefined) {
+        /* v8 ignore next -- production default invokes signed helper subprocess */
+        const cliRunner = this.ops.runHelperCli ?? defaultRunHelperCli
+        const probeRes = cliRunner(sealed.helperPath, ['--probe', '--pid', String(input.targetPid)], 2_500)
+        if (probeRes.status === 0 && probeRes.stdout.trim().length > 0) {
+          const parsed = parseHelperProbeStdout(probeRes.stdout)
+          const selectedDoc = input.startingWindowId === undefined
+            ? undefined
+            : parsed.windows.find(w => w.windowId === input.startingWindowId && typeof w.document === 'string')?.document
+          if (selectedDoc !== undefined) {
+            allowedDocuments = [selectedDoc]
+          } else {
+            const docSet = new Set<string>()
+            for (const doc of parsed.documents) {
+              if (doc.trim().length > 0) docSet.add(doc)
+            }
+            for (const w of parsed.windows) {
+              if (typeof w.document === 'string' && w.document.trim().length > 0) docSet.add(w.document)
+            }
+            allowedDocuments = [...docSet]
+          }
+        }
+      }
+    }
+    if (allowedDocuments.length === 0) {
+      return {
+        ok: false,
+        code: 'INVALID_DOCUMENT_SCOPE',
+        reason: input.locale === 'en'
+          ? 'Open or save a document file in the target app first so assistance stays scoped to that document.'
+          : '请先在目标应用中打开或保存具体文档文件（未保存的无标题窗口无法限定协助范围）。',
+      }
+    }
+
     const launch = await this.launchTask({
       mode: input.mode,
       taskText: trimmedTask,
@@ -4163,6 +4209,7 @@ export class DesktopAssistService {
       targetSigningTeam: input.targetSigningTeam,
       targetVersion: input.targetVersion,
       appDisplayName: input.appDisplayName,
+      allowedDocuments,
       preferTextOnly: input.preferTextOnly,
       locale: input.locale,
       onEvent: (ev) => {
@@ -4919,11 +4966,13 @@ interface RawProbeWindowRow {
   readonly title: string
   readonly order: number
   readonly bounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+  readonly document?: string | undefined
 }
 
 function parseHelperProbeStdout(stdout: string): {
   readonly permissions?: DesktopAssistPermissionState | undefined
   readonly windows: readonly RawProbeWindowRow[]
+  readonly documents: readonly string[]
 } {
   const lines = stdout.trim().split('\n').map(l => l.trim()).filter(l => l.length > 0)
   for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -4957,6 +5006,7 @@ function parseHelperProbeStdout(stdout: string): {
           const width = typeof b?.width === 'number' ? b.width : 0
           const height = typeof b?.height === 'number' ? b.height : 0
           if (pid <= 1 || windowId <= 0 || width < 40 || height < 30) continue
+          const doc = typeof w.document === 'string' && w.document.trim().length > 0 ? w.document.trim() : undefined
           windows.push({
             windowId,
             pid,
@@ -4970,15 +5020,19 @@ function parseHelperProbeStdout(stdout: string): {
               width,
               height,
             },
+            ...(doc === undefined ? {} : { document: doc }),
           })
         }
       }
-      return { ...(permissions === undefined ? {} : { permissions }), windows }
+      const documents: string[] = Array.isArray(obj.documents)
+        ? obj.documents.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+        : []
+      return { ...(permissions === undefined ? {} : { permissions }), windows, documents }
     } catch {
       continue
     }
   }
-  return { windows: [] }
+  return { windows: [], documents: [] }
 }
 
 function groupProbeWindowsByApp(
@@ -4990,7 +5044,13 @@ function groupProbeWindowsByApp(
   const byPid = new Map<number, { appName: string; bundleId: string; windows: DesktopAssistWindowCandidate[] }>()
   for (const row of rows) {
     if (excludedPids.has(row.pid)) continue
-    if (row.bundleId === 'com.octopus.dsh.assist-helper' || row.bundleId === 'com.alata.octopus-dsh') continue
+    if (
+      row.bundleId === 'com.octopus.dsh.assist-helper'
+      || row.bundleId === 'com.alata.octopus-dsh'
+      || row.bundleId === 'studio.octopus.dsh'
+    ) {
+      continue
+    }
     let entry = byPid.get(row.pid)
     if (entry === undefined) {
       entry = {
@@ -5005,6 +5065,7 @@ function groupProbeWindowsByApp(
       title: row.title,
       order: row.order,
       bounds: row.bounds,
+      ...(row.document === undefined ? {} : { document: row.document }),
     })
   }
   const apps: DesktopAssistRunningAppCandidate[] = []

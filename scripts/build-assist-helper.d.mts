@@ -23,9 +23,36 @@ export interface ReadinessManifestMetadata {
   }
 }
 
+export interface PilotManifestMetadata {
+  readonly sealedPilotProfile: 'p1-internal-pilot-v1'
+  readonly sealedPolicy: {
+    readonly guideEnabled: true
+    readonly editEnabled: true
+    readonly imageAssistEnabled: false
+    readonly editAllowlist: ReadonlyArray<{
+      readonly bundleId: string
+      readonly signingTeam: string
+      readonly minVersion: string
+      readonly maxVersion: string
+      readonly controlRole: 'AXTextField' | 'AXTextArea'
+      readonly controlIdentifier?: string
+    }>
+    readonly approvedRoutes: ReadonlyArray<{
+      readonly providerId: 'deepseek-official'
+      readonly modelId: 'deepseek-flash'
+      readonly endpointUrl: string
+      readonly adapterId: 'llm-deepseek'
+      readonly credentialRef: 'DEEPSEEK_API_KEY'
+      readonly allowLoopbackHttp: false
+    }>
+  }
+}
+
 export function validateSealedI18n(nativeAssistDir?: string): { readonly keyCount: number }
 
 export function createReadinessManifestMetadata(fixtureSigningTeam?: string): ReadinessManifestMetadata
+
+export function createPilotManifestMetadata(fixtureSigningTeam?: string): PilotManifestMetadata
 
 export function buildAssistHelper(
   outDir: string,
@@ -34,6 +61,7 @@ export function buildAssistHelper(
   options?: {
     readonly allowTestHarness?: boolean
     readonly readinessDiagnosticSealedPolicy?: boolean
+    readonly pilotSealedPolicy?: boolean
     readonly fixtureSigningTeam?: string
   },
 ): {
@@ -45,6 +73,7 @@ export function buildAssistHelper(
   readonly i18nKeyCount: number
   readonly allowTestHarness: boolean
   readonly readinessDiagnosticSealedPolicy: boolean
+  readonly pilotSealedPolicy: boolean
   readonly unsignedHelperSha256: string
   readonly unsignedDiagnosticSha256: string
 }

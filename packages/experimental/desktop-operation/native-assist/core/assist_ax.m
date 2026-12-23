@@ -518,6 +518,11 @@ bool assist_probe_ancestor_ax_liveness(
   }
 }
 
+static NSString *ax_copy_string(AXUIElementRef el, CFStringRef attr);
+static bool ax_copy_bool(AXUIElementRef el, CFStringRef attr, bool fallback);
+static uint32_t ax_window_cg_id(AXUIElementRef win);
+static NSString *canonicalize_document_identity(NSString *raw);
+
 char *assist_list_windows_json(int32_t filter_pid) {
   @autoreleasepool {
     CFArrayRef list = CGWindowListCopyWindowInfo(
@@ -525,8 +530,56 @@ char *assist_list_windows_json(int32_t filter_pid) {
       kCGNullWindowID
     );
     NSMutableArray *result = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *seen_pids = [NSMutableSet set];
     if (list != NULL) {
       CFIndex count = CFArrayGetCount(list);
+      for (CFIndex i = 0; i < count; i++) {
+        NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
+        NSNumber *owner_pid = info[(__bridge NSString *)kCGWindowOwnerPID];
+        NSNumber *layer = info[(__bridge NSString *)kCGWindowLayer];
+        if (owner_pid == nil || (layer != nil && layer.intValue != 0)) continue;
+        if (filter_pid > 0 && owner_pid.intValue != filter_pid) continue;
+        [seen_pids addObject:owner_pid];
+      }
+      if (filter_pid > 0) {
+        [seen_pids addObject:@(filter_pid)];
+      }
+
+      /* Non-prompting AX document URI read (zero child traversal, zero value reads) when trusted. */
+      NSMutableDictionary<NSNumber *, NSString *> *doc_by_cg_wid = [NSMutableDictionary dictionary];
+      NSMutableOrderedSet<NSString *> *all_docs = [NSMutableOrderedSet orderedSet];
+      if (AXIsProcessTrusted()) {
+        for (NSNumber *pid_num in seen_pids) {
+          int32_t pid = pid_num.intValue;
+          if (pid <= 1) continue;
+          AXUIElementRef ax_app = AXUIElementCreateApplication(pid);
+          if (ax_app == NULL) continue;
+          AXUIElementSetMessagingTimeout(ax_app, 0.15f);
+          CFTypeRef wins_ref = NULL;
+          if (AXUIElementCopyAttributeValue(ax_app, kAXWindowsAttribute, &wins_ref) == kAXErrorSuccess
+              && wins_ref != NULL
+              && CFGetTypeID(wins_ref) == CFArrayGetTypeID()) {
+            CFArrayRef ax_wins = (CFArrayRef)wins_ref;
+            CFIndex wcount = CFArrayGetCount(ax_wins);
+            for (CFIndex wi = 0; wi < wcount; wi++) {
+              AXUIElementRef ax_win = (AXUIElementRef)CFArrayGetValueAtIndex(ax_wins, wi);
+              if (ax_copy_bool(ax_win, kAXMinimizedAttribute, false)) continue;
+              NSString *raw_doc = ax_copy_string(ax_win, kAXDocumentAttribute);
+              NSString *canon_doc = raw_doc != nil ? canonicalize_document_identity(raw_doc) : nil;
+              if (canon_doc != nil && canon_doc.length > 0) {
+                [all_docs addObject:canon_doc];
+                uint32_t cg_wid = ax_window_cg_id(ax_win);
+                if (cg_wid > 0) {
+                  doc_by_cg_wid[@(cg_wid)] = canon_doc;
+                }
+              }
+            }
+          }
+          if (wins_ref != NULL) CFRelease(wins_ref);
+          CFRelease(ax_app);
+        }
+      }
+
       for (CFIndex i = 0; i < count; i++) {
         NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
         NSNumber *owner_pid = info[(__bridge NSString *)kCGWindowOwnerPID];
@@ -545,8 +598,9 @@ char *assist_list_windows_json(int32_t filter_pid) {
 
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:owner_pid.intValue];
         NSString *bundle_id = app.bundleIdentifier ?: @"";
+        NSString *win_doc = win_id != nil ? doc_by_cg_wid[win_id] : nil;
 
-        [result addObject:@{
+        NSMutableDictionary *entry = [@{
           @"windowId": win_id ?: @0,
           @"pid": owner_pid,
           @"appName": owner_name,
@@ -559,11 +613,16 @@ char *assist_list_windows_json(int32_t filter_pid) {
             @"width": @(bounds.size.width),
             @"height": @(bounds.size.height),
           },
-        }];
+        } mutableCopy];
+        if (win_doc != nil && win_doc.length > 0) {
+          entry[@"document"] = win_doc;
+        }
+        [result addObject:entry];
       }
       CFRelease(list);
+      return json_object_to_cstr(@{ @"windows": result, @"documents": all_docs.array });
     }
-    return json_object_to_cstr(@{ @"windows": result });
+    return json_object_to_cstr(@{ @"windows": result, @"documents": @[] });
   }
 }
 

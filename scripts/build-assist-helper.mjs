@@ -147,22 +147,39 @@ export function createPilotManifestMetadata(fixtureSigningTeam = 'adhoc') {
     throw new Error('fixtureSigningTeam must be a non-empty string')
   }
   return {
+    sealedPilotProfile: 'p1-internal-pilot-v1',
     sealedPolicy: {
       guideEnabled: true,
       editEnabled: true,
       imageAssistEnabled: false,
       editAllowlist: [
-        'fixture-dept-field',
-        'fixture-contact-field',
-        'fixture-notes-field',
-      ].map(controlIdentifier => ({
-        bundleId: 'dev.octopus.assist.two-window-fixture',
-        signingTeam: team,
-        minVersion: '1.0',
-        maxVersion: '1.0',
-        controlRole: 'AXTextField',
-        controlIdentifier,
-      })),
+        ...[
+          'fixture-dept-field',
+          'fixture-contact-field',
+          'fixture-notes-field',
+        ].map(controlIdentifier => ({
+          bundleId: 'dev.octopus.assist.two-window-fixture',
+          signingTeam: team,
+          minVersion: '1.0',
+          maxVersion: '1.0',
+          controlRole: 'AXTextField',
+          controlIdentifier,
+        })),
+        {
+          bundleId: 'com.apple.TextEdit',
+          signingTeam: 'apple',
+          minVersion: '1.0',
+          maxVersion: '2.99',
+          controlRole: 'AXTextArea',
+        },
+        {
+          bundleId: 'com.apple.TextEdit',
+          signingTeam: 'apple',
+          minVersion: '1.0',
+          maxVersion: '2.99',
+          controlRole: 'AXTextField',
+        },
+      ],
       approvedRoutes: [
         {
           providerId: 'deepseek-official',

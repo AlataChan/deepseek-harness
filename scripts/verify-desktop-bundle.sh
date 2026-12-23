@@ -15,6 +15,7 @@ VERIFY_MODE_ARG=""
 VERIFY_TEAM_ID_ARG=""
 CUA_MODE_ARG=""
 OPERATOR_READINESS_ARG=0
+PILOT_POLICY_ARG=0
 APP=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -33,6 +34,9 @@ while [[ $# -gt 0 ]]; do
     --assist-operator-readiness)
       [[ "$OPERATOR_READINESS_ARG" == 0 ]] || { printf 'Duplicate --assist-operator-readiness option\n' >&2; exit 1; }
       OPERATOR_READINESS_ARG=1; shift ;;
+    --assist-pilot-policy)
+      [[ "$PILOT_POLICY_ARG" == 0 ]] || { printf 'Duplicate --assist-pilot-policy option\n' >&2; exit 1; }
+      PILOT_POLICY_ARG=1; shift ;;
     --*) printf 'Unknown verify-desktop-bundle.sh option: %s\n' "$1" >&2; exit 1 ;;
     *)
       if [[ -n "$APP" ]]; then
@@ -64,6 +68,17 @@ VERIFY_TEAM_ID="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).team
 CUA_MODE="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).cuaMode)' "$VERIFY_CTX_JSON")"
 ASSIST_SIGNING_MODE="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).assistSigningMode)' "$VERIFY_CTX_JSON")"
 OPERATOR_READINESS="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).operatorReadiness === true ? "true" : "false")' "$VERIFY_CTX_JSON")"
+
+if [[ "$PILOT_POLICY_ARG" == 1 ]]; then
+  if [[ "$OPERATOR_READINESS_ARG" == 1 ]]; then
+    printf 'Cannot combine --assist-pilot-policy with --assist-operator-readiness\n' >&2
+    exit 1
+  fi
+  if [[ "$VERIFY_MODE" != "internal" ]]; then
+    printf -- '--assist-pilot-policy is permitted only for --mode internal bundles\n' >&2
+    exit 1
+  fi
+fi
 
 PASS=0
 FAIL=0
@@ -1318,6 +1333,13 @@ if [[ "${OPERATOR_READINESS:-false}" == "true" ]]; then
     ok "Operator-readiness sealed diagnostic policy, manifest hashes, and ad-hoc OctopusTwoWindowFixture.app verified"
   else
     bad "Operator-readiness sealed policy or disposable fixture verification failed"
+  fi
+elif [[ "$PILOT_POLICY_ARG" == 1 ]]; then
+  head_ "Checking sealed internal pilot assist policy (arm64 internal only, zero diagnostic residue)"
+  if node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" verify-pilot-bundle "$APP" >/dev/null; then
+    ok "Internal pilot assist sealed policy verified with zero operator-readiness diagnostic residue"
+  else
+    bad "Internal pilot assist sealed policy verification failed"
   fi
 else
   head_ "Checking ordinary/public bundle carries zero operator-readiness diagnostic residue"

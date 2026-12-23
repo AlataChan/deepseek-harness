@@ -39,6 +39,7 @@ export interface DesktopAssistWindowCandidate {
   readonly title: string
   readonly order: number
   readonly bounds: DesktopAssistWindowBounds
+  readonly document?: string | undefined
 }
 
 /** Running local desktop application candidate grouped by PID for the app picker. */
@@ -108,6 +109,7 @@ export interface DesktopAssistStartTaskInput {
   readonly targetVersion: string
   readonly appDisplayName: string
   readonly startingWindowId?: number | undefined
+  readonly allowedDocuments?: readonly string[] | undefined
   readonly preferTextOnly: boolean
   readonly locale: 'en' | 'zh'
 }

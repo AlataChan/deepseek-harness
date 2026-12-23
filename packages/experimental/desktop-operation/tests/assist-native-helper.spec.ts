@@ -1113,5 +1113,15 @@ print("RELAY1_SWIFT_OK")
     })
     expect(missingWinHl.status).toBe(1)
     expect(JSON.parse(missingWinHl.stdout.trim())).toMatchObject({ ok: false, error: 'window_not_found' })
+
+    const probeOut = spawnSync(prodHelperBin, ['--probe', '--pid', String(process.pid)], {
+      encoding: 'utf8',
+      timeout: 5_000,
+    })
+    expect(probeOut.status).toBe(0)
+    const probeParsed = JSON.parse(probeOut.stdout.trim()) as { ok: boolean; windows: unknown[]; documents: unknown[] }
+    expect(probeParsed.ok).toBe(true)
+    expect(Array.isArray(probeParsed.windows)).toBe(true)
+    expect(Array.isArray(probeParsed.documents)).toBe(true)
   })
 })

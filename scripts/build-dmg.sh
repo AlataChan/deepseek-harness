@@ -461,6 +461,8 @@ else
   VERIFY_BUNDLE_EXTRA_ARGS=()
   if [[ "${ASSIST_OPERATOR_READINESS:-0}" == 1 ]]; then
     VERIFY_BUNDLE_EXTRA_ARGS=(--assist-operator-readiness)
+  elif [[ "${ASSIST_PILOT_POLICY:-0}" == 1 ]]; then
+    VERIFY_BUNDLE_EXTRA_ARGS=(--assist-pilot-policy)
   fi
   if ! DSH_DESKTOP_CUA_MODE="${CUA_MODE:-bundled}" \
     DSH_DESKTOP_VERIFY_PHASE=prepare \

@@ -601,7 +601,7 @@ export function verifyNoOperatorReadinessResidue(app: string): OperatorReadiness
       return
     }
     if (isPlainRecord(parsed)) {
-      for (const forbiddenKey of ['sealedDiagnosticProfile', 'sealedPolicy', 'sealedDiagnosticPolicy'] as const) {
+      for (const forbiddenKey of ['sealedDiagnosticProfile', 'sealedPilotProfile', 'sealedPolicy', 'sealedDiagnosticPolicy'] as const) {
         if (forbiddenKey in parsed && parsed[forbiddenKey] !== undefined) {
           violations.push(`Ordinary/public assist manifest.json must not contain ${forbiddenKey} (${manifestPath})`)
         }
@@ -1952,6 +1952,35 @@ async function runCli(argv: readonly string[]): Promise<void> {
       process.exit(1)
     }
     process.stdout.write(`macos-operator-readiness-residue OK: ${JSON.stringify(report)}\n`)
+    return
+  }
+
+  if (command === 'verify-pilot-bundle') {
+    const parsed = parseStrictCliArgs(rest, emptySet, emptySet)
+    const [app] = parsed.positionals
+    if (!app || parsed.positionals.length !== 1) throw new Error('Usage: verify-pilot-bundle <app>')
+    const root = resolve(app)
+    const manifestPath = join(root, 'Contents/Resources/resources/assist/manifest.json')
+    const raw: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    if (!isPlainRecord(raw)) throw new Error(`Invalid pilot assist manifest.json: ${manifestPath}`)
+    if (raw.sealedPilotProfile !== 'p1-internal-pilot-v1') {
+      throw new Error(`Expected sealedPilotProfile=p1-internal-pilot-v1 in ${manifestPath}`)
+    }
+    if ('sealedDiagnosticProfile' in raw || 'sealedDiagnosticPolicy' in raw) {
+      throw new Error(`Pilot bundle must not contain operator-readiness diagnostic profile keys (${manifestPath})`)
+    }
+    const policy = raw.sealedPolicy
+    if (!isPlainRecord(policy) || policy.guideEnabled !== true || policy.editEnabled !== true || policy.imageAssistEnabled !== false) {
+      throw new Error(`Pilot sealedPolicy must enable guide+edit and keep imageAssistEnabled=false (${manifestPath})`)
+    }
+    if (isPlainRecord(raw.files)) {
+      for (const fileKey of Object.keys(raw.files)) {
+        if (fileKey.startsWith('fixture/') || fileKey.includes(OPERATOR_READINESS_FIXTURE_NAME) || fileKey.includes('two-window-fixture')) {
+          throw new Error(`Pilot assist manifest.json must not reference fixture file "${fileKey}" (${manifestPath})`)
+        }
+      }
+    }
+    process.stdout.write(`macos-pilot-bundle OK: ${JSON.stringify({ app: root, profile: raw.sealedPilotProfile })}\n`)
     return
   }
 

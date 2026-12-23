@@ -377,6 +377,116 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
     expect(policyRefusal.ok).toBe(false)
     expect(policyRefusal.code).toBe('POLICY_DISABLED')
 
+    const editPolicyRefusal = await remote.startTask({
+      mode: 'edit',
+      taskText: 'Fill this draft',
+      targetPid: 4242,
+      targetBundleId: 'com.apple.TextEdit',
+      targetSigningTeam: 'apple',
+      targetVersion: '1.0',
+      appDisplayName: 'TextEdit',
+      preferTextOnly: true,
+      locale: 'en',
+    })
+    expect(editPolicyRefusal.ok).toBe(false)
+    expect(editPolicyRefusal.code).toBe('POLICY_DISABLED')
+
+    /* Enabled service: auto-discover canonical allowedDocuments from --probe --pid or reject empty scope. */
+    const emptyDocSvc = new DesktopAssistService({}, [], makeHostOps({
+      sealedPolicy: {
+        ...DEFAULT_ASSIST_POLICY_CONFIG,
+        guideEnabled: true,
+        editEnabled: true,
+        editAllowlist: [{
+          bundleId: 'com.apple.TextEdit',
+          signingTeam: 'apple',
+          minVersion: '1.0',
+          maxVersion: '2.99',
+          controlRole: 'AXTextArea',
+        }],
+      },
+      runHelperCli: () => ({ status: 0, stdout: JSON.stringify({ ok: true, windows: [], documents: [] }) }),
+    }))
+    const emptyDocZh = await emptyDocSvc.startInteractiveTask({
+      mode: 'guide',
+      taskText: '帮我填表',
+      targetPid: 4242,
+      targetBundleId: 'com.apple.TextEdit',
+      targetSigningTeam: 'apple',
+      targetVersion: '1.20',
+      appDisplayName: 'TextEdit',
+      preferTextOnly: true,
+      locale: 'zh',
+    })
+    expect(emptyDocZh.ok).toBe(false)
+    expect(emptyDocZh.code).toBe('INVALID_DOCUMENT_SCOPE')
+
+    const emptyDocEn = await emptyDocSvc.startInteractiveTask({
+      mode: 'guide',
+      taskText: 'Help fill form',
+      targetPid: 4242,
+      targetBundleId: 'com.apple.TextEdit',
+      targetSigningTeam: 'apple',
+      targetVersion: '1.20',
+      appDisplayName: 'TextEdit',
+      preferTextOnly: true,
+      locale: 'en',
+    })
+    expect(emptyDocEn.ok).toBe(false)
+    expect(emptyDocEn.code).toBe('INVALID_DOCUMENT_SCOPE')
+
+    const pilotSvc = new DesktopAssistService({}, [], makeHostOps({
+      sealedPolicy: {
+        ...DEFAULT_ASSIST_POLICY_CONFIG,
+        guideEnabled: true,
+        editEnabled: true,
+        editAllowlist: [{
+          bundleId: 'com.apple.TextEdit',
+          signingTeam: 'apple',
+          minVersion: '1.0',
+          maxVersion: '2.99',
+          controlRole: 'AXTextArea',
+        }],
+      },
+      runHelperCli: (_bin, args) => {
+        if (args.includes('--probe')) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              permissions: { accessibility: true, inputMonitoring: true, screenRecording: true },
+              windows: [
+                {
+                  windowId: 101,
+                  pid: 4242,
+                  appName: 'TextEdit',
+                  bundleId: 'com.apple.TextEdit',
+                  title: 'draft.txt',
+                  order: 0,
+                  bounds: { x: 10, y: 20, width: 500, height: 400 },
+                  document: 'file:///tmp/draft.txt',
+                },
+                {
+                  windowId: 102,
+                  pid: 9999,
+                  appName: 'octopus_DSH',
+                  bundleId: 'studio.octopus.dsh',
+                  title: 'octopus_DSH',
+                  order: 1,
+                  bounds: { x: 0, y: 0, width: 1280, height: 800 },
+                },
+              ],
+              documents: ['file:///tmp/draft.txt', 'file:///tmp/second.txt'],
+            }),
+          }
+        }
+        return { status: 0, stdout: '{"ok":true}' }
+      },
+    }))
+    const pilotSnap = pilotSvc.inspectSetup({ includeProbe: true })
+    expect(pilotSnap.runningApps.map(a => a.bundleId)).toEqual(['com.apple.TextEdit'])
+    expect(pilotSnap.runningApps[0]?.windows[0]?.document).toBe('file:///tmp/draft.txt')
+
     /* Exercise startInteractiveTask active-run event updates and stopActiveTask via stubbed launchTask. */
     const teardownOk: TeardownResult = {
       confirmed: true,
@@ -391,7 +501,9 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
       confirmed: false,
       reason: 'still-alive',
     }
-    const launchSpy = vi.spyOn(svc, 'launchTask').mockImplementation(async (req) => {
+    const observedDocs: Array<readonly string[] | undefined> = []
+    const launchSpy = vi.spyOn(pilotSvc, 'launchTask').mockImplementation(async (req) => {
+      observedDocs.push(req.allowedDocuments)
       req.onEvent?.({ type: 'native_start_confirmed', monotonicNs: '1', revocationSeq: 1 })
       req.onEvent?.({ type: 'control_event', action: 'takeover', monotonicNs: '2', revocationSeq: 2 })
       req.onEvent?.({ type: 'control_event', action: 'resume', monotonicNs: '3', revocationSeq: 3 })
@@ -425,18 +537,25 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
       }
     })
 
-    const started = await remote.startTask({
+    const pilotCtx = new Context()
+    const pilotFiber = pilotCtx.plugin(DesktopAssistRemote, { service: pilotSvc })
+    await pilotFiber.await()
+    const pilotRemote = pilotCtx.get('desktopAssistRemote')!
+
+    const started = await pilotRemote.startTask({
       mode: 'guide',
       taskText: 'Guide me through draft',
       targetPid: 4242,
       targetBundleId: 'com.apple.TextEdit',
       targetSigningTeam: 'apple',
-      targetVersion: '1.0',
+      targetVersion: '1.20',
       appDisplayName: 'TextEdit',
+      startingWindowId: 101,
       preferTextOnly: true,
       locale: 'en',
     })
     expect(started).toEqual({ ok: true, runId: 'run-1', sessionId: 'sess-123' })
+    expect(observedDocs[0]).toEqual(['file:///tmp/draft.txt'])
 
     launchSpy.mockResolvedValueOnce({
       ok: true,
@@ -458,13 +577,13 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
       stop: async () => teardownFail,
       exited: Promise.resolve(1),
     })
-    const cancelled = await remote.startTask({
+    const cancelled = await pilotRemote.startTask({
       mode: 'guide',
       taskText: 'Guide me again',
       targetPid: 4242,
       targetBundleId: 'com.apple.TextEdit',
       targetSigningTeam: 'apple',
-      targetVersion: '1.0',
+      targetVersion: '1.20',
       appDisplayName: 'TextEdit',
       preferTextOnly: true,
       locale: 'en',
@@ -475,6 +594,22 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
       code: 'HANDSHAKE_FAILED',
       reason: 'Native confirmation was cancelled or failed',
     })
+
+    const explicitDocsStart = await pilotRemote.startTask({
+      mode: 'edit',
+      taskText: 'Edit explicit doc',
+      targetPid: 4242,
+      targetBundleId: 'com.apple.TextEdit',
+      targetSigningTeam: 'apple',
+      targetVersion: '1.20',
+      appDisplayName: 'TextEdit',
+      allowedDocuments: ['file:///tmp/explicit.txt'],
+      preferTextOnly: true,
+      locale: 'en',
+    })
+    expect(explicitDocsStart.ok).toBe(true)
+    expect(observedDocs.at(-1)).toEqual(['file:///tmp/explicit.txt'])
+    await pilotFiber.dispose()
 
     /* Cover applyAssistHostEventToRunView transitions across all event kinds. */
     const baseView = {

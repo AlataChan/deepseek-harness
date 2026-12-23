@@ -992,14 +992,19 @@ func runProbe(filterPid: Int32) {
   assist_check_permissions(&perms)
 
   var windowsObj: Any = []
+  var documentsObj: Any = []
   if let cjson = assist_list_windows_json(filterPid) {
     let str = String(cString: cjson)
     assist_free_buffer(cjson)
     if let data = str.data(using: .utf8),
-       let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-       let wins = parsed["windows"]
+       let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     {
-      windowsObj = wins
+      if let wins = parsed["windows"] {
+        windowsObj = wins
+      }
+      if let docs = parsed["documents"] {
+        documentsObj = docs
+      }
     }
   }
 
@@ -1019,6 +1024,7 @@ func runProbe(filterPid: Int32) {
       "imageAssistSupportedByOS": strat.imageAssistSupportedByOS,
     ],
     "windows": windowsObj,
+    "documents": documentsObj,
   ])
 }
 
