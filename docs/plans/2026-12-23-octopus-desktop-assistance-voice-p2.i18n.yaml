@@ -6,56 +6,56 @@
   en: 170b0f2a601dbd84
   zh: 8c9edd549a49c5d3
 /octopus-voice-and-interactive-desktop-assistance-design-plan/summary:
-  en: 03b2a66c3e2a5bae
-  zh: cb992456323d7bc5
+  en: 8a3abdae557c54de
+  zh: bad37af82e50bed3
 /octopus-voice-and-interactive-desktop-assistance-design-plan/end-to-end-voice-workflow-in-two-modes:
-  en: c48a5b2672a92226
-  zh: 4178bb78c119500c
+  en: 652d464ae3f1e346
+  zh: 944921d73134c45c
 /octopus-voice-and-interactive-desktop-assistance-design-plan/architecture-and-capability-ownership:
-  en: 700f004a23dc02c7
-  zh: 89e90e0d645dc59d
+  en: 092319d0762206c3
+  zh: 1253164d9f619fc0
 /octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states:
   en: a40d3903450cbe26
   zh: ebe4a3417fa526aa
-/octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/bounded-local-audio-capture-and-transcription:
-  en: f84f4a99026099f0
-  zh: ddf44df26d923bae
-/octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/helper-to-worker-multi-turn-framing-and-barge-in-settlement:
-  en: ddbcb580a2695f6b
-  zh: 8dd26bbc6aca75ae
-/octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/immutable-paired-session-scope-across-follow-up-turns:
-  en: 8a30a5578f02041e
-  zh: 74cc3be45693b3b0
+/octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/bounded-local-audio-capture-consuming-hotkeys-and-single-turn-behavior:
+  en: f1365c37e43a6d13
+  zh: 074a4a280469a01b
+/octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/multiplexed-helper-worker-framing-non-revoking-barge-in-drain-and-resume-rules:
+  en: 148bdd8e2f7211d2
+  zh: 1333232d1ac1d276
+/octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/immutable-paired-session-scope-and-timer-rules-during-speech:
+  en: 46cff6a81f99f0d2
+  zh: 8f955577d2beaf6e
 /octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/spoken-feedback-and-barge-in-rules:
-  en: 35323069abd5ca42
-  zh: 3c60422b5b4c9c8c
+  en: bfda19cce18132a0
+  zh: 38c720fc409fff9a
 /octopus-voice-and-interactive-desktop-assistance-design-plan/multi-turn-protocol-voice-pipeline-and-session-states/paired-session-state-machine:
-  en: b4e98ac56e6c7ffa
-  zh: a8e309caa922cdf0
+  en: cc682790bce71f74
+  zh: 647d8f2a57337501
 /octopus-voice-and-interactive-desktop-assistance-design-plan/guarded-ui-actions-verification-and-persistence:
   en: 71dcdd29c8bb44e2
   zh: 7e77aad811b2d489
-/octopus-voice-and-interactive-desktop-assistance-design-plan/guarded-ui-actions-verification-and-persistence/perform-ui-action-tool-parameters-and-verification-rules:
-  en: 72abefc174a28512
-  zh: 71b75dba815b1281
+/octopus-voice-and-interactive-desktop-assistance-design-plan/guarded-ui-actions-verification-and-persistence/perform-ui-action-reachability-parameters-and-verification-rules:
+  en: 06af8ea80b068edd
+  zh: c5e3b15c9d645292
 /octopus-voice-and-interactive-desktop-assistance-design-plan/guarded-ui-actions-verification-and-persistence/fail-closed-positive-qualification-and-defense-in-depth-firewall:
-  en: 403e364f24bd10db
-  zh: 44ec71e8b7244a1c
+  en: 9a2e8d14b2f51f47
+  zh: 6066040b2b597c46
 /octopus-voice-and-interactive-desktop-assistance-design-plan/guarded-ui-actions-verification-and-persistence/domain-persistence-migration-and-ui-action-reconciliation:
-  en: 197d38db06d0be1d
-  zh: bda0df160506918b
+  en: 94b88b6869a9dc96
+  zh: bfe8b9f4c1f741d0
 /octopus-voice-and-interactive-desktop-assistance-design-plan/privacy-permissions-and-configuration:
   en: 7ac9fb94cbe0afc9
   zh: 0e75f321a18572e3
 /octopus-voice-and-interactive-desktop-assistance-design-plan/privacy-permissions-and-configuration/four-permission-degradation-matrix:
-  en: bb5ba01c9d97391e
-  zh: d239b4ccee9f4d2f
+  en: 0ff0c2f7fcd452e0
+  zh: 2cc659f1d61c9ee0
 /octopus-voice-and-interactive-desktop-assistance-design-plan/privacy-permissions-and-configuration/sealed-policy-configuration-additions:
-  en: ac51d5567b886e44
-  zh: a6e168da3fb14170
+  en: 4f89d30a0fd75229
+  zh: e8ff4b3d0ff5e989
 /octopus-voice-and-interactive-desktop-assistance-design-plan/staged-delivery-and-acceptance:
-  en: d7b92d5ec04745b0
-  zh: 9ccdd8370f1d3037
+  en: c5dc378b1ceb103c
+  zh: 92e511d8fcc2eddb
 /octopus-voice-and-interactive-desktop-assistance-design-plan/staged-delivery-and-acceptance/release-verification-gates:
-  en: 39c23bb722e0e523
-  zh: 39825b941362f5dc
+  en: 2647ff8135e5598d
+  zh: 661d13126a4b1b83
