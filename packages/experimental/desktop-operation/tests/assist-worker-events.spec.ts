@@ -2875,7 +2875,7 @@ describe('guarded real owned-child CLI correlation, serialized drain, and paused
     expect(runAssistWorkerMainIfInvoked(['node', '/tmp/other.js'], () => Promise.resolve(0), () => {})).toBeUndefined()
     const prevExitCode = process.exitCode
     try {
-      let exitCodeWhileRunning: number | string | undefined
+      let exitCodeWhileRunning: number | string | null | undefined
       let resolvedExitCode: number | undefined
       await runAssistWorkerMainIfInvoked(
         ['node', '/tmp/assist-worker.js'],

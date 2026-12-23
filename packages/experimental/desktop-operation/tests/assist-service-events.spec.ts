@@ -46,6 +46,14 @@ async function makeTempDir(): Promise<string> {
   return dir
 }
 
+function requireObserved(
+  obs: Awaited<ReturnType<DesktopAssistRuntime['executeObserveApp']>>,
+): Extract<Awaited<ReturnType<DesktopAssistRuntime['executeObserveApp']>>, { readonly status: 'observed' }> {
+  expect(obs.status).toBe('observed')
+  if (obs.status !== 'observed') throw new Error(`expected observed, got ${obs.status}`)
+  return obs
+}
+
 const VALID_ANON_ID = '12345678-1234-4123-8123-123456789abc'
 const ENDPOINT_URL = 'http://127.0.0.1:43210/anthropic/v1/messages'
 
@@ -389,11 +397,10 @@ describe('DesktopAssistRuntime observation scoping, authority changes, and fault
     expect(sig1.aborted).toBe(false)
 
     /* First observation admits only allowedDoc and caps controls to maxObservationNodes=1. */
-    const obs1 = await rt.executeObserveApp('agent-1')
-    expect(obs1.status).toBe('observed')
+    const obs1 = requireObserved(await rt.executeObserveApp('agent-1'))
     expect(obs1.windows).toHaveLength(1)
-    expect(obs1.windows![0]!.controls).toHaveLength(1)
-    expect(obs1.windows![0]!.controls[0]!.staticLabel).toBe('Department')
+    expect(obs1.windows[0]!.controls).toHaveLength(1)
+    expect(obs1.windows[0]!.controls[0]!.staticLabel).toBe('Department')
     expect(rt.getLastObservedRevocationSeq()).toBe(6)
 
     /* Duplicate observation without fresh permit returns waiting without re-reading. */
@@ -420,7 +427,7 @@ describe('DesktopAssistRuntime observation scoping, authority changes, and fault
     expect(rt.getLastObservedRevocationSeq()).toBe(7)
     /* Rejected stale observation did NOT reuse old control bindings or grant a new permit. */
     expect(await rt.executePointToControl('agent-1', {
-      controlRef: obs1.windows![0]!.controls[0]!.controlRef,
+      controlRef: obs1.windows[0]!.controls[0]!.controlRef,
       instruction: 'should not reuse stale ref',
     })).toEqual({ ok: false, fallbackToText: true, detail: 'stale or unknown controlRef' })
     expect(await rt.executeObserveApp('agent-1')).toEqual({ status: 'waiting' })
@@ -432,10 +439,9 @@ describe('DesktopAssistRuntime observation scoping, authority changes, and fault
     const sparseControls: HelperWindowRecord['controls'][number][] = []
     sparseControls[1] = nextWindows[0]!.controls[0]!
     nextWindows = [{ ...nextWindows[0]!, controls: sparseControls }]
-    const obs2 = await rt.executeObserveApp('agent-1')
-    expect(obs2.status).toBe('observed')
+    const obs2 = requireObserved(await rt.executeObserveApp('agent-1'))
     expect(obs2.windows).toHaveLength(1)
-    expect(obs2.windows![0]!.controls).toHaveLength(1)
+    expect(obs2.windows[0]!.controls).toHaveLength(1)
     expect(rt.getLastObservedRevocationSeq()).toBe(8)
 
     /* RevokeAndPause then revokeAndTerminate (already aborted signal + default markTeardownConfirmed=true). */
@@ -589,8 +595,7 @@ describe('DesktopAssistRuntime observation scoping, authority changes, and fault
         sid,
       ).commit()
 
-      const initial = await rt.executeObserveApp(sid)
-      expect(initial.status).toBe('observed')
+      const initial = requireObserved(await rt.executeObserveApp(sid))
       const userText = `Fill department field\n\nObservation:\n${JSON.stringify(initial.windows)}`
       const guard = rt.createPreDispatchGuard(VALID_ANON_ID, {
         expectedApiKey: 'managed-key',
@@ -618,7 +623,7 @@ describe('DesktopAssistRuntime observation scoping, authority changes, and fault
       /* One verified edit issues a fresh observation permit under the same active generation. */
       const edit1 = await rt.executeProposeEdit(sid, {
         toolCallId: 'tc-ord-1',
-        controlRef: initial.windows![0]!.controls[0]!.controlRef,
+        controlRef: initial.windows[0]!.controls[0]!.controlRef,
         requestedValue: 'Fixture',
       })
       expect(edit1.status).toBe('verified')
@@ -759,8 +764,7 @@ describe('DesktopAssistRuntime observation scoping, authority changes, and fault
     rt.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-same-seq-1' }), sid, sid).commit()
 
     /* Initial observation at seq=1 succeeds and establishes baseline. */
-    const obs1 = await rt.executeObserveApp(sid)
-    expect(obs1.status).toBe('observed')
+    const obs1 = requireObserved(await rt.executeObserveApp(sid))
     expect(observeCalls).toBe(1)
     const userText = `Fill department field\n\nObservation:\n${JSON.stringify(obs1.windows)}`
     const makeReq = () => ({
@@ -839,7 +843,7 @@ describe('DesktopAssistRuntime observation scoping, authority changes, and fault
     await expect(rt.executeObserveApp(sid)).rejects.toThrow(/no active task grant \(state=paused\)/)
     await expect(rt.executeProposeEdit(sid, {
       toolCallId: 'tc-blocked-paused',
-      controlRef: obs1.windows![0]!.controls[0]!.controlRef,
+      controlRef: obs1.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'Blocked',
     })).rejects.toThrow(/no active task grant \(state=paused\)/)
     expect(observeCalls).toBe(1)
@@ -931,10 +935,10 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
     ).commit()
 
     /* Normal verified edit forwards elementToken/editRevision, succeeds with verifiedCount=1, and issues a new permit. */
-    const obs1 = await rt.executeObserveApp('a1')
+    const obs1 = requireObserved(await rt.executeObserveApp('a1'))
     const edit1 = await rt.executeProposeEdit('a1', {
       toolCallId: 'tc-ver-1',
-      controlRef: obs1.windows![0]!.controls[0]!.controlRef,
+      controlRef: obs1.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'Community Services',
     })
     expect(edit1).toMatchObject({
@@ -962,12 +966,12 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
         isEmpty: true,
       }],
     }]
-    const obs2 = await rt.executeObserveApp('a1')
+    const obs2 = requireObserved(await rt.executeObserveApp('a1'))
     capturedEditInput = undefined
     vi.spyOn(writer, 'persistPrepared').mockImplementationOnce(() => { throw new Error('clean sqlite busy') })
     const cleanPrepFail = await rt.executeProposeEdit('a1', {
       toolCallId: 'tc-prep-clean-fail',
-      controlRef: obs2.windows![0]!.controls[0]!.controlRef,
+      controlRef: obs2.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'Val',
     })
     expect(cleanPrepFail).toMatchObject({
@@ -983,13 +987,13 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
     const rtS3 = new DesktopAssistRuntime(policy, helper, writer, undefined, () => 1_500)
     rtS3.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-s3', targetVersion: '1.5' }), 'a1', 's-s3').commit()
     const guardS3 = rtS3.createPreDispatchGuard(VALID_ANON_ID)
-    const obsS3 = await rtS3.executeObserveApp('a1')
+    const obsS3 = requireObserved(await rtS3.executeObserveApp('a1'))
     capturedEditInput = undefined
     vi.spyOn(writer, 'persistPrepared').mockImplementationOnce(() => { throw new Error('deadline exceeded') })
     vi.spyOn(writer, 'getAction').mockImplementationOnce(() => { throw new Error('disk unreadable') })
     const resS3 = await rtS3.executeProposeEdit('a1', {
       toolCallId: 'tc-s3',
-      controlRef: obsS3.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsS3.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'Val',
     })
     expect(capturedEditInput).toBeUndefined()
@@ -1000,7 +1004,7 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
         actionId: resS3.actionId,
         status: 'unknown',
         fieldLabel: 'dept-field',
-        windowRef: obsS3.windows![0]!.windowRef,
+        windowRef: obsS3.windows[0]!.windowRef,
         recoveryEligible: false,
       },
     })
@@ -1029,12 +1033,12 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
     const dbPath = join(dir, 'edit-events.sqlite')
     const rtS1 = new DesktopAssistRuntime(policy, helper, writer, undefined, () => 1_500)
     rtS1.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-s1', targetVersion: '1.5' }), 'a1', 's-s1').commit()
-    const obsS1 = await rtS1.executeObserveApp('a1')
+    const obsS1 = requireObserved(await rtS1.executeObserveApp('a1'))
     editOutcome = { outcome: 'revoked-after-submission', detail: 'stop during readback' }
     editHook = () => { rtS1.revokeAndTerminate({ markTeardownConfirmed: false }) }
     const resS1 = await rtS1.executeProposeEdit('a1', {
       toolCallId: 'tc-s1',
-      controlRef: obsS1.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsS1.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'Val',
     })
     editHook = undefined
@@ -1046,7 +1050,7 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
         actionId: resS1.actionId,
         status: 'unknown',
         fieldLabel: 'dept-field',
-        windowRef: obsS1.windows![0]!.windowRef,
+        windowRef: obsS1.windows[0]!.windowRef,
         recoveryEligible: false,
       },
     })
@@ -1117,11 +1121,11 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
     /* Readback mismatch while active transitions to unresolved and keeps recoveryEligible=false. */
     const rtMis = new DesktopAssistRuntime(policy, helper, writer, undefined, () => 1_500)
     rtMis.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-mis', targetVersion: '1.5' }), 'a1', 's-mis').commit()
-    const obsMis = await rtMis.executeObserveApp('a1')
+    const obsMis = requireObserved(await rtMis.executeObserveApp('a1'))
     editOutcome = { outcome: 'readback-mismatch', detail: 'unexpected text' }
     const resMis = await rtMis.executeProposeEdit('a1', {
       toolCallId: 'tc-mis',
-      controlRef: obsMis.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsMis.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'Val',
     })
     expect(resMis).toMatchObject({ status: 'unknown', presentationMeta: { recoveryEligible: false } })
@@ -1130,11 +1134,11 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
     /* Helper throws while active (not terminated) -> transitions to unresolved and returns unknown. */
     const rtActThrow = new DesktopAssistRuntime(policy, helper, writer, undefined, () => 1_500)
     rtActThrow.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-athr', targetVersion: '1.5' }), 'a1', 's-athr').commit()
-    const obsAT = await rtActThrow.executeObserveApp('a1')
+    const obsAT = requireObserved(await rtActThrow.executeObserveApp('a1'))
     editHook = () => { throw new Error('helper pipe closed') }
     const resAT = await rtActThrow.executeProposeEdit('a1', {
       toolCallId: 'tc-athr',
-      controlRef: obsAT.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsAT.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'Val',
     })
     editHook = undefined
@@ -1144,12 +1148,12 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
     /* Sticky pause on late refusal + sticky terminated on refusal with failed persistFinalPhase. */
     const rtStickyPause = new DesktopAssistRuntime(policy, helper, writer, undefined, () => 1_500)
     rtStickyPause.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-sp', targetVersion: '1.5' }), 'a1', 's-sp').commit()
-    const obsSP = await rtStickyPause.executeObserveApp('a1')
+    const obsSP = requireObserved(await rtStickyPause.executeObserveApp('a1'))
     editOutcome = { outcome: 'refused-quiet-period', detail: 'quiet' }
     editHook = () => { rtStickyPause.revokeAndPause(4) }
     const resSP = await rtStickyPause.executeProposeEdit('a1', {
       toolCallId: 'tc-sp',
-      controlRef: obsSP.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsSP.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'Val',
     })
     editHook = undefined
@@ -1158,13 +1162,13 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
 
     const rtRefTermFail = new DesktopAssistRuntime(policy, helper, writer, undefined, () => 1_500)
     rtRefTermFail.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-rtf', targetVersion: '1.5' }), 'a1', 's-rtf').commit()
-    const obsRTF = await rtRefTermFail.executeObserveApp('a1')
+    const obsRTF = requireObserved(await rtRefTermFail.executeObserveApp('a1'))
     editOutcome = { outcome: 'refused-revoked', detail: 'revoked' }
     editHook = () => { rtRefTermFail.revokeAndTerminate({ markTeardownConfirmed: false }) }
     vi.spyOn(writer, 'persistFinalPhase').mockImplementationOnce(() => { throw new Error('sqlite busy') })
     const resRTF = await rtRefTermFail.executeProposeEdit('a1', {
       toolCallId: 'tc-rtf',
-      controlRef: obsRTF.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsRTF.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'Val',
     })
     editHook = undefined
@@ -1175,13 +1179,13 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
     /* Helper reports verified AFTER signal aborts -> refuses verified, persists possibly-submitted, returns unknown. */
     const rtLateAbort = new DesktopAssistRuntime(policy, helper, writer, undefined, () => 1_500)
     rtLateAbort.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-la', targetVersion: '1.5' }), 'a1', 's-la').commit()
-    const obsLA = await rtLateAbort.executeObserveApp('a1')
+    const obsLA = requireObserved(await rtLateAbort.executeObserveApp('a1'))
     const abortCtrl = new AbortController()
     editOutcome = { outcome: 'verified', detail: 'late match' }
     editHook = () => { abortCtrl.abort() }
     const resLA = await rtLateAbort.executeProposeEdit('a1', {
       toolCallId: 'tc-la',
-      controlRef: obsLA.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsLA.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'Val',
       signal: abortCtrl.signal,
     })
@@ -1194,38 +1198,38 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
     editOutcome = { outcome: 'verified', detail: 'ok' }
     const rtUnlab1 = new DesktopAssistRuntime(policy, helper, writer, undefined, () => 1_500)
     rtUnlab1.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-ul-1', targetVersion: '1.5' }), 'a1', 's-ul-1').commit()
-    const obsUl1 = await rtUnlab1.executeObserveApp('a1')
+    const obsUl1 = requireObserved(await rtUnlab1.executeObserveApp('a1'))
     expect(await rtUnlab1.executeProposeEdit('a1', {
       toolCallId: 'tc-ul-1',
-      controlRef: obsUl1.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsUl1.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'V1',
     })).toMatchObject({ status: 'verified', presentationMeta: { fieldLabel: 'dept-field' } })
 
     const realPersistFinal = writer.persistFinalPhase.bind(writer)
-    const obsUl2 = await rtUnlab1.executeObserveApp('a1')
+    const obsUl2 = requireObserved(await rtUnlab1.executeObserveApp('a1'))
     vi.spyOn(writer, 'persistFinalPhase').mockImplementationOnce((id, phase, ev, ts) => {
       realPersistFinal(id, phase, ev, ts)
       throw new Error('late verified deadline')
     })
     expect(await rtUnlab1.executeProposeEdit('a1', {
       toolCallId: 'tc-ul-2',
-      controlRef: obsUl2.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsUl2.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'V2',
     })).toMatchObject({ status: 'verified', presentationMeta: { fieldLabel: 'dept-field' } })
     vi.restoreAllMocks()
 
-    const obsUl3 = await rtUnlab1.executeObserveApp('a1')
+    const obsUl3 = requireObserved(await rtUnlab1.executeObserveApp('a1'))
     vi.spyOn(writer, 'persistFinalPhase').mockImplementationOnce(() => { throw new Error('disk full') })
     expect(await rtUnlab1.executeProposeEdit('a1', {
       toolCallId: 'tc-ul-3',
-      controlRef: obsUl3.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsUl3.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'V3',
     })).toMatchObject({ status: 'unknown', presentationMeta: { fieldLabel: 'dept-field' } })
     vi.restoreAllMocks()
 
     const rtUnlab4 = new DesktopAssistRuntime(policy, helper, writer, undefined, () => 1_500)
     rtUnlab4.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-ul-4', targetVersion: '1.5' }), 'a1', 's-ul-4').commit()
-    const obsUl4 = await rtUnlab4.executeObserveApp('a1')
+    const obsUl4 = requireObserved(await rtUnlab4.executeObserveApp('a1'))
     const realPersistPrepared = writer.persistPrepared.bind(writer)
     vi.spyOn(writer, 'persistPrepared').mockImplementationOnce((rec) => {
       realPersistPrepared(rec)
@@ -1234,7 +1238,7 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
     vi.spyOn(writer, 'persistFinalPhase').mockImplementationOnce(() => { throw new Error('sqlite busy') })
     expect(await rtUnlab4.executeProposeEdit('a1', {
       toolCallId: 'tc-ul-4',
-      controlRef: obsUl4.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsUl4.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'V4',
     })).toMatchObject({ status: 'unknown', presentationMeta: { fieldLabel: 'dept-field' } })
     vi.restoreAllMocks()
@@ -1534,7 +1538,7 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
 
       const res = await rt.executeProposeEdit(sid, {
         toolCallId: 'tc-sf-1',
-        controlRef: obs.windows![0]!.controls[0]!.controlRef,
+        controlRef: requireObserved(obs).windows[0]!.controls[0]!.controlRef,
         requestedValue: 'Fixture',
       })
       if (mode === 'busy') conn.exec('ROLLBACK')
@@ -1564,7 +1568,7 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
         await expect(rt.executeObserveApp(sid)).rejects.toThrow(/no active task grant \(state=unresolved\)/)
         await expect(rt.executeProposeEdit(sid, {
           toolCallId: 'tc-sf-2',
-          controlRef: obs.windows![0]!.controls[0]!.controlRef,
+          controlRef: requireObserved(obs).windows[0]!.controls[0]!.controlRef,
           requestedValue: 'Second',
         })).rejects.toThrow(/no active task grant \(state=unresolved\)/)
         /* Durable recovery eligibility becomes true ONLY after confirmTeardown(). */

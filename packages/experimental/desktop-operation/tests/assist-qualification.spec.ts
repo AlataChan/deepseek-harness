@@ -9,7 +9,15 @@ import {
   loadSealedDiagnosticProfile,
   resolveAssistPolicyConfig,
 } from '../src/assist-config.ts'
-import { DesktopAssistService, type DesktopAssistHostEvent, type DesktopAssistHostOps } from '../src/assist-host.ts'
+import {
+  DesktopAssistService,
+  type AssistLaunchRefusalCode,
+  type DesktopAssistHostEvent,
+  type DesktopAssistHostOps,
+  type DesktopAssistLaunchOutcome,
+  type DesktopAssistTerminalResult,
+} from '../src/assist-host.ts'
+import type { TeardownResult } from '../src/assist-teardown.ts'
 import {
   createPinnedReadinessHostService,
   createQualificationSessionAccumulator,
@@ -53,6 +61,52 @@ const VALID_CDHASH = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
 function omitKey<T extends object, K extends keyof T>(obj: T, key: K): Omit<T, K> {
   const { [key]: _removed, ...rest } = obj
   return rest
+}
+
+function makeMockTeardownResult(confirmed = true): TeardownResult {
+  return {
+    confirmed,
+    removedRecord: confirmed,
+    unpublishedQuiescent: false,
+    ambiguousHoldersDetected: false,
+    signalsSent: [],
+    reason: confirmed ? 'confirmed' : 'unconfirmed',
+  }
+}
+
+function makeMockLaunchOk(options: {
+  readonly runId: string
+  readonly sessionId: string
+  readonly supervisorPid?: number
+  readonly helperPid?: number
+  readonly helperPgid?: number
+  readonly result?: DesktopAssistTerminalResult | undefined
+  readonly teardownConfirmed?: boolean
+  readonly onStop?: () => void
+}): Extract<DesktopAssistLaunchOutcome, { readonly ok: true }> {
+  return {
+    ok: true,
+    runId: options.runId,
+    route: {
+      providerId: 'deepseek-official',
+      modelId: 'deepseek-flash',
+      canonicalEndpointUrl: ASSIST_DEFAULT_REMOTE_ENDPOINT_URL,
+      adapterId: 'llm-deepseek',
+      credentialRef: 'DEEPSEEK_API_KEY',
+      isLoopbackHttp: false,
+      routeDigest: 'f'.repeat(64),
+    },
+    supervisorPid: options.supervisorPid ?? 2100,
+    helperPid: options.helperPid ?? 2200,
+    helperPgid: options.helperPgid ?? 2200,
+    handshakeReady: Promise.resolve({ ok: true, sessionId: options.sessionId }),
+    result: Promise.resolve(options.result),
+    stop: async () => {
+      options.onStop?.()
+      return makeMockTeardownResult(options.teardownConfirmed ?? true)
+    },
+    exited: Promise.resolve(0),
+  }
 }
 
 function makeBuild(overrides: Partial<QualificationBuildIdentity> = {}): QualificationBuildIdentity {
@@ -1602,7 +1656,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       if (onEvent !== undefined) Reflect.apply(onEvent, undefined, [payload])
     }
 
-    const eventClock: { overrideNs?: number } = {}
+    const eventClock: { overrideNs?: number | undefined } = {}
     const launchTaskSpy = vi.fn(async (req: Parameters<QualificationHostService['launchTask']>[0]) => {
       expect(req.targetBundleId).toBe(QUALIFICATION_FIXTURE_BUNDLE_ID)
       expect(req.targetVersion).toBe(QUALIFICATION_FIXTURE_VERSION)
@@ -3649,10 +3703,10 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       }),
       launchTask: async (req) => {
         if (!tccPerms.accessibility && !allowUnexpectedAx) {
-          return { ok: false, code: 'PERMISSION_DENIED', reason: 'accessibility permission denied' }
+          return { ok: false, code: 'LAUNCH_FAILED', reason: 'accessibility permission denied' }
         }
         if (req.mode === 'edit' && !tccPerms.inputMonitoring) {
-          return { ok: false, code: 'PERMISSION_DENIED', reason: 'input monitoring permission denied' }
+          return { ok: false, code: 'LAUNCH_FAILED', reason: 'input monitoring permission denied' }
         }
         tccRunSeq += 1
         const rid = `tcc_run_${String(tccRunSeq)}`
@@ -3680,12 +3734,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           })
           tccPerms = { accessibility: true, screenRecording: true, inputMonitoring: false }
         }
-        return {
-          ok: true, runId: rid, supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-          handshakeReady: Promise.resolve({ ok: true, sessionId: sid }),
-          result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: sid }),
-          stop: async () => ({ confirmed: true, summary: 'ok' }),
-        }
+        return makeMockLaunchOk({
+          runId: rid,
+          sessionId: sid,
+          result: { outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: sid },
+        })
       },
     }
     const tccCtrl = new DesktopAssistQualificationController({
@@ -3765,7 +3818,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     /* Failed Guide/Edit inside Group 3 + throw + unconfirmed reap + duplicate accumulator conflict. */
     const failLaunchSvc: QualificationHostService = {
       ...tccService,
-      launchTask: async () => ({ ok: false, code: 'PERMISSION_DENIED', reason: 'accessibility permission denied' }),
+      launchTask: async () => ({ ok: false, code: 'LAUNCH_FAILED', reason: 'accessibility permission denied' }),
     }
     for (const p of [
       { accessibility: true, inputMonitoring: true, screenRecording: false },
@@ -3863,22 +3916,22 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         g4LaunchCount += 1
         if (g4LaunchCount === 2) {
           if (g4SecondAllowed) {
-            return {
-              ok: true, runId: 'g4_run_2', supervisorPid: 2101, helperPid: 2201, helperPgid: 2201,
-              handshakeReady: Promise.resolve({ ok: true, sessionId: 'g4_sess_2' }),
-              result: Promise.resolve(undefined),
-              stop: async () => ({ confirmed: true, summary: 'stopped 2nd' }),
-            }
+            return makeMockLaunchOk({
+              runId: 'g4_run_2',
+              sessionId: 'g4_sess_2',
+              supervisorPid: 2101,
+              helperPid: 2201,
+              helperPgid: 2201,
+            })
           }
           return { ok: false, code: 'TASK_ALREADY_ACTIVE', reason: 'already active' }
         }
         emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g4Clock + 100), revocationSeq: 0 })
-        return {
-          ok: true, runId: 'g4_run_1', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-          handshakeReady: Promise.resolve({ ok: true, sessionId: 'g4_sess_1' }),
-          result: Promise.resolve({ type: 'worker_result', outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: 'g4_sess_1' }),
-          stop: async () => ({ confirmed: true, summary: 'ok' }),
-        }
+        return makeMockLaunchOk({
+          runId: 'g4_run_1',
+          sessionId: 'g4_sess_1',
+          result: { outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: 'g4_sess_1' },
+        })
       },
     }
     const makeG4Ctrl = (withAliveCheck = true) => new DesktopAssistQualificationController({
@@ -3974,12 +4027,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
                 survivingTokenHolderCount: 0, flockFreeAfterTeardown: true, replacementReconcileConfirmed: true,
               })
             }
-            return {
-              ok: true, runId: 'g5_run_1', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-              handshakeReady: Promise.resolve({ ok: true, sessionId: 'g5_sess_1' }),
-              result: Promise.resolve({ type: 'worker_result', outcome: 'aborted', verifiedEdits: 0, summary: 'stall', sessionId: 'g5_sess_1' }),
-              stop: async () => ({ confirmed: true, summary: 'ok' }),
-            }
+            return makeMockLaunchOk({
+              runId: 'g5_run_1',
+              sessionId: 'g5_sess_1',
+              result: { outcome: 'aborted', verifiedEdits: 0, summary: 'stall', sessionId: 'g5_sess_1' },
+            })
           },
         },
         buildIdentity: makeBuild(),
@@ -4040,12 +4092,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g5MinTelClock + 100), revocationSeq: 0 })
           emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'shell_stall_detected', workerPid: 2300, monotonicNs: String(g5MinTelClock + 300) })
           emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', workerPid: 2300, monotonicNs: String(g5MinTelClock + 500) })
-          return {
-            ok: true, runId: 'g5_min', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
-            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'aborted' as const, verifiedEdits: 0, summary: 'stall', sessionId: 'tcc_sess_1' }),
-            stop: async () => ({ confirmed: true, summary: 'ok' }),
-          }
+          return makeMockLaunchOk({
+            runId: 'g5_min',
+            sessionId: 'tcc_sess_1',
+            result: { outcome: 'aborted', verifiedEdits: 0, summary: 'stall', sessionId: 'tcc_sess_1' },
+          })
         },
       },
       buildIdentity: makeBuild(),
@@ -4087,12 +4138,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           if (g6Mode === 'batch40-plus-presub') {
             req.onEvent?.({ type: 'edit_outcome', ok: false, outcome: 'refused', controlIdentifier: 'fixture-dept-field', detail: 'user typing' })
           }
-          return {
-            ok: true, runId: rid, supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: sid }),
-            result: Promise.resolve({ type: 'worker_result', outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: sid }),
-            stop: async () => ({ confirmed: true, summary: 'ok' }),
-          }
+          return makeMockLaunchOk({
+            runId: rid,
+            sessionId: sid,
+            result: { outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: sid },
+          })
         },
       },
       buildIdentity: makeBuild(),
@@ -4187,12 +4237,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         }),
         launchTask: async (req) => {
           emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(ug6Clock + 100), revocationSeq: 0 })
-          return {
-            ok: true, runId: 'ug6_run', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: 'ug6_sess' }),
-            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: 'ug6_sess' }),
-            stop: async () => ({ confirmed: true, summary: 'ok' }),
-          }
+          return makeMockLaunchOk({
+            runId: 'ug6_run',
+            sessionId: 'ug6_sess',
+            result: { outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: 'ug6_sess' },
+          })
         },
       },
       buildIdentity: makeBuild(),
@@ -4364,12 +4413,12 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         ...tccService,
         launchTask: async (req) => {
           emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 0 })
-          return {
-            ok: true, runId: 'g6_bad_core', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
-            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' }),
-            stop: async () => ({ confirmed: false, summary: 'not confirmed' }),
-          }
+          return makeMockLaunchOk({
+            runId: 'g6_bad_core',
+            sessionId: 'tcc_sess_1',
+            result: { outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' },
+            teardownConfirmed: false,
+          })
         },
       },
       buildIdentity: makeBuild(),
@@ -4391,12 +4440,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         ...tccService,
         launchTask: async (req) => {
           emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 0 })
-          return {
-            ok: true, runId: 'g6_no_state', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
-            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' }),
-            stop: async () => ({ confirmed: true, summary: 'ok' }),
-          }
+          return makeMockLaunchOk({
+            runId: 'g6_no_state',
+            sessionId: 'tcc_sess_1',
+            result: { outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' },
+          })
         },
       },
       buildIdentity: makeBuild(),
@@ -4438,12 +4486,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         launchTask: async (req) => {
           emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(imNoObsClock + 100), revocationSeq: 0 })
           imNoObsPerms = { accessibility: true, inputMonitoring: false, screenRecording: true }
-          return {
-            ok: true, runId: 'im_no_obs_1', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
-            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'aborted' as const, verifiedEdits: 0, summary: 'revoked', sessionId: 'tcc_sess_1' }),
-            stop: async () => ({ confirmed: true, summary: 'ok' }),
-          }
+          return makeMockLaunchOk({
+            runId: 'im_no_obs_1',
+            sessionId: 'tcc_sess_1',
+            result: { outcome: 'aborted', verifiedEdits: 0, summary: 'revoked', sessionId: 'tcc_sess_1' },
+          })
         },
       },
       buildIdentity: makeBuild(),
@@ -4513,8 +4560,8 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         launchTask: async () => {
           axCall += 1
           if (axCall === 1) return { ok: false, code: 'TASK_ALREADY_ACTIVE', reason: 'busy' }
-          if (axCall === 2) return { ok: false, code: 'PERMISSION_DENIED', reason: 'accessibility denied' }
-          return { ok: false, code: 'SHARED_DESKTOP_LEASE_HELD', reason: 'lease held' }
+          if (axCall === 2) return { ok: false, code: 'LAUNCH_FAILED', reason: 'accessibility denied' }
+          return { ok: false, code: 'TASK_ALREADY_ACTIVE', reason: 'lease held' }
         },
       },
       buildIdentity: makeBuild(), operatorInteractive: true, accumulator: unrelatedAxAcc,
@@ -4566,7 +4613,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       readonly permsAfter?: QualificationPermissionProbe
       readonly sessionJsonl?: string | undefined
       readonly teardownConfirmed?: boolean
-      readonly editRefusalCode?: string
+      readonly editRefusalCode?: AssistLaunchRefusalCode
       readonly emitImObserver?: boolean
     }) => {
       let c = 1_000_000_000
@@ -4576,18 +4623,18 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           ...tccService,
           launchTask: async (req) => {
             if (req.mode === 'edit' && !opts.perms.inputMonitoring) {
-              return { ok: false, code: (opts.editRefusalCode ?? 'PERMISSION_DENIED') as 'LAUNCH_FAILED', reason: opts.editRefusalCode === 'TASK_ALREADY_ACTIVE' ? 'busy' : 'input monitoring permission denied' }
+              return { ok: false, code: opts.editRefusalCode ?? 'LAUNCH_FAILED', reason: opts.editRefusalCode === 'TASK_ALREADY_ACTIVE' ? 'busy' : 'input monitoring permission denied' }
             }
             emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(c + 100), revocationSeq: 0 })
             if (opts.emitImObserver) {
               emitRaw(req.onEvent, { type: 'observer_status', monotonicNs: String(c + 200), observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true })
             }
-            return {
-              ok: true, runId: 'tcc_edge_r', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-              handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
-              result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' }),
-              stop: async () => ({ confirmed: opts.teardownConfirmed ?? true, summary: 'ok' }),
-            }
+            return makeMockLaunchOk({
+              runId: 'tcc_edge_r',
+              sessionId: 'tcc_sess_1',
+              result: { outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' },
+              teardownConfirmed: opts.teardownConfirmed ?? true,
+            })
           },
         },
         buildIdentity: makeBuild(),
@@ -4665,12 +4712,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           launchTask: async (req) => {
             emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(c + 100), revocationSeq: 0 })
             for (const ev of tc.makeEvents(c)) emitRaw(req.onEvent, ev)
-            return {
-              ok: true, runId: 'tel_r', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-              handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
-              result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' }),
-              stop: async () => ({ confirmed: true, summary: 'ok' }),
-            }
+            return makeMockLaunchOk({
+              runId: 'tel_r',
+              sessionId: 'tcc_sess_1',
+              result: { outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' },
+            })
           },
         },
         buildIdentity: makeBuild(),
@@ -4731,12 +4777,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           if (g5EmitTermOnly) {
             emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', workerPid: 2300, monotonicNs: String(g5MinClock + 300) })
           }
-          return {
-            ok: true, runId: 'g5_min', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: 'g5_min_sess' }),
-            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'aborted' as const, verifiedEdits: 0, summary: 'stall', sessionId: 'g5_min_sess' }),
-            stop: async () => ({ confirmed: true, summary: 'ok' }),
-          }
+          return makeMockLaunchOk({
+            runId: 'g5_min',
+            sessionId: 'g5_min_sess',
+            result: { outcome: 'aborted', verifiedEdits: 0, summary: 'stall', sessionId: 'g5_min_sess' },
+          })
         },
       },
       buildIdentity: makeBuild(),
@@ -4766,12 +4811,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         ...tccService,
         launchTask: async (req) => {
           emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g6DupClock + 100), revocationSeq: 0 })
-          return {
-            ok: true, runId: 'g6_dup', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: '' }),
-            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: '' }),
-            stop: async () => ({ confirmed: true, summary: 'ok' }),
-          }
+          return makeMockLaunchOk({
+            runId: 'g6_dup',
+            sessionId: '',
+            result: { outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: '' },
+          })
         },
       },
       buildIdentity: makeBuild(),
@@ -4800,12 +4844,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         ...tccService,
         launchTask: async (req) => {
           emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g6DupClock + 100), revocationSeq: 0 })
-          return {
-            ok: true, runId: 'g6_conf', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
-            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' }),
-            stop: async () => ({ confirmed: true, summary: 'ok' }),
-          }
+          return makeMockLaunchOk({
+            runId: 'g6_conf',
+            sessionId: 'tcc_sess_1',
+            result: { outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' },
+          })
         },
       },
       buildIdentity: makeBuild(),
@@ -4861,12 +4904,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
             type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', runId: 'big_run_1', sessionId: 'big_sess_1', helperPid: 2200, workerPid: 2300, controlGeneration: 3, monotonicNs: (bigClock + 5n).toString(),
             survivingTokenHolderCount: 0, flockFreeAfterTeardown: true, replacementReconcileConfirmed: true,
           })
-          return {
-            ok: true, runId: 'big_run_1', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: 'big_sess_1' }),
-            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'aborted' as const, verifiedEdits: 0, summary: 'stall', sessionId: 'big_sess_1' }),
-            stop: async () => ({ confirmed: true, summary: 'ok' }),
-          }
+          return makeMockLaunchOk({
+            runId: 'big_run_1',
+            sessionId: 'big_sess_1',
+            result: { outcome: 'aborted', verifiedEdits: 0, summary: 'stall', sessionId: 'big_sess_1' },
+          })
         },
       },
       buildIdentity: makeBuild(),
@@ -4917,12 +4959,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         inspectCarrierReadiness: () => ({ ...baseReadiness, canLaunchEdit: false }),
         launchTask: async (req) => {
           emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 0 })
-          return {
-            ok: true, runId: 'g2_notrans', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
-            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' }),
-            stop: async () => ({ confirmed: true, summary: 'ok' }),
-          }
+          return makeMockLaunchOk({
+            runId: 'g2_notrans',
+            sessionId: 'tcc_sess_1',
+            result: { outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' },
+          })
         },
       },
       buildIdentity: makeBuild(),
@@ -4946,6 +4987,10 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         sessionLog: {
           sessionId: 'sess_qual_1',
           validHeader: true,
+          agentPreset: 'desktop-assist',
+          hasCwd: false,
+          stepCount: 1,
+          userMessageCount: 1,
           toolCallNames: ['observe_app', 'propose_edit', 'propose_edit'],
           completedToolNames: ['propose_edit', 'propose_edit'],
           turnEndKinds: ['completed'],
@@ -4992,12 +5037,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         ...tccService,
         launchTask: async () => {
           await delayMs(40)
-          return {
-            ok: true, runId: 'late_tcc', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
-            handshakeReady: Promise.resolve({ ok: true, sessionId: 'late_tcc_s' }),
-            result: Promise.resolve(undefined),
-            stop: async () => { lateTccStops += 1; return { confirmed: true, summary: 'stopped' } },
-          }
+          return makeMockLaunchOk({
+            runId: 'late_tcc',
+            sessionId: 'late_tcc_s',
+            onStop: () => { lateTccStops += 1 },
+          })
         },
       },
       buildIdentity: makeBuild(),

@@ -1445,8 +1445,10 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
     const driftCmd = driftCtx.commands.find(driftAgent, 'assist-p0-qualify')
     expect(driftCmd).toBeDefined()
     const invokeDrift = (rawInput: string) => driftCmd!.handler({
+      commandId: CommandId(`cmd_drift_${rawInput}`),
       agent: driftAgent,
       rawInput,
+      attachments: [],
       signal: new AbortController().signal,
     })
     const driftBefore = await invokeDrift('summary')

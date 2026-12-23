@@ -1880,7 +1880,7 @@ describe('runSealedAssistWorkerSession pause/resume observation races, flush che
         },
         async pointToControl() { return { ok: true, fallbackToText: true, detail: '' } },
         async proposeEdit() {
-          return { outcome: 'possibly-submitted', detail: 'helper lost target after AX write' }
+          return { outcome: 'readback-timeout', detail: 'helper lost target after AX write' }
         },
       },
     })

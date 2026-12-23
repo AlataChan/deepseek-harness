@@ -26,6 +26,7 @@ import {
   DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES,
   DeepSeekAdapter,
   resolveAdapterOptions,
+  type DeepSeekCatalogModel,
 } from '@deepseek-ai/dsh-llm-deepseek'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -883,7 +884,7 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
         throw new Error('expected LocalAttachmentStore')
       }
       const store = ctx.attachments
-      const model = { id: ASSIST_APPROVED_MODEL_ID, inputModalities: ['text', 'image'] as const, maxTokens: 4096 }
+      const model: DeepSeekCatalogModel = { id: ASSIST_APPROVED_MODEL_ID, inputModalities: ['text', 'image'], maxTokens: 4096 }
       const tightPort = createLocalAssistAttachmentPort(store, model, {
         maxImagesPerRequest: 1,
         maxInlineRequestImageBytes: 10,

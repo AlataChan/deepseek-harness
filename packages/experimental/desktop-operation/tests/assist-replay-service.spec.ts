@@ -41,6 +41,14 @@ async function makeTempDir(): Promise<string> {
 const VALID_ANON_ID = '12345678-1234-4123-8123-123456789abc'
 const ENDPOINT_URL = 'http://127.0.0.1:43210/anthropic/v1/messages'
 
+function requireObserved(
+  obs: Awaited<ReturnType<DesktopAssistRuntime['executeObserveApp']>>,
+): Extract<Awaited<ReturnType<DesktopAssistRuntime['executeObserveApp']>>, { readonly status: 'observed' }> {
+  expect(obs.status).toBe('observed')
+  if (obs.status !== 'observed') throw new Error(`expected observed, got ${obs.status}`)
+  return obs
+}
+
 function makePolicy(overrides: Partial<DesktopAssistPolicyConfig> = {}): DesktopAssistPolicyConfig {
   return resolveAssistPolicyConfig({
     guideEnabled: true,
@@ -341,9 +349,8 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     })).toEqual({ ok: false, fallbackToText: true, detail: 'stale or unknown controlRef' })
 
     /* Valid observe -> point_to_control happy path, then revoked mid-call + confirmTeardown deferred to finally. */
-    const obs1 = await rt.executeObserveApp('agent-owner')
-    expect(obs1.status).toBe('observed')
-    const ctrlRef = obs1.windows![0]!.controls[0]!.controlRef
+    const obs1 = requireObserved(await rt.executeObserveApp('agent-owner'))
+    const ctrlRef = obs1.windows[0]!.controls[0]!.controlRef
     expect(await rt.executePointToControl('agent-owner', {
       controlRef: ctrlRef,
       instruction: 'look here first',
@@ -533,8 +540,8 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
 
     /* Unknown controlRef rejected; awaitingModelDeliveryAfterEdit blocks second edit before pre-dispatch guard runs. */
     rt.createPreDispatchGuard(VALID_ANON_ID)
-    const obs1 = await rt.executeObserveApp('a1')
-    const ref1 = obs1.windows![0]!.controls[0]!.controlRef
+    const obs1 = requireObserved(await rt.executeObserveApp('a1'))
+    const ref1 = obs1.windows[0]!.controls[0]!.controlRef
     expect(await rt.executeProposeEdit('a1', { toolCallId: 'tc-bad-ref', controlRef: 'ctrl_bad', requestedValue: 'x' }))
       .toMatchObject({ status: 'rejected', render: 'Edit declined' })
 
@@ -574,10 +581,10 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     }]
     const rtAllow = new DesktopAssistRuntime(policy, helper, writer, attachments, () => 1_500)
     rtAllow.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-allow' }), 'a1', 's-allow').commit()
-    const obsAllow = await rtAllow.executeObserveApp('a1')
+    const obsAllow = requireObserved(await rtAllow.executeObserveApp('a1'))
     expect(await rtAllow.executeProposeEdit('a1', {
       toolCallId: 'tc-disallow',
-      controlRef: obsAllow.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsAllow.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'x',
     })).toMatchObject({ status: 'rejected', render: 'Edit declined' })
     windows = makeDefaultWindows()
@@ -585,11 +592,11 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     /* Refusal outcomes: refused-quiet-period returns to active; refused-focused pauses; failed finalization leaves unresolved/unknown. */
     const rtRefuse = new DesktopAssistRuntime(policy, helper, writer, attachments, () => 1_500)
     rtRefuse.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-ref' }), 'a1', 's-ref').commit()
-    const obsRef = await rtRefuse.executeObserveApp('a1')
+    const obsRef = requireObserved(await rtRefuse.executeObserveApp('a1'))
     nextEditResult = { outcome: 'refused-quiet-period', detail: 'quiet window active' }
     expect(await rtRefuse.executeProposeEdit('a1', {
       toolCallId: 'tc-quiet',
-      controlRef: obsRef.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsRef.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'v',
     })).toMatchObject({ status: 'not-submitted', render: 'Edit not submitted' })
     expect(rtRefuse.getState()).toBe('active')
@@ -597,11 +604,11 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     /* refused-focused pauses runtime and returns focus-specific prompt. */
     const rtFocused = new DesktopAssistRuntime(policy, helper, writer, attachments, () => 1_500)
     rtFocused.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-foc' }), 'a1', 's-foc').commit()
-    const obsFoc = await rtFocused.executeObserveApp('a1')
+    const obsFoc = requireObserved(await rtFocused.executeObserveApp('a1'))
     nextEditResult = { outcome: 'refused-focused', detail: 'focused' }
     expect(await rtFocused.executeProposeEdit('a1', {
       toolCallId: 'tc-foc',
-      controlRef: obsFoc.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsFoc.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'v',
     })).toMatchObject({ status: 'not-submitted', render: 'Finish editing this field, then select Resume' })
     expect(rtFocused.getState()).toBe('paused')
@@ -609,12 +616,12 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     /* Refusal when final SQLite persistFinalPhase fails -> unresolved / unknown. */
     const rtRefFail = new DesktopAssistRuntime(policy, helper, writer, attachments, () => 1_500)
     rtRefFail.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-reffail' }), 'a1', 's-reffail').commit()
-    const obsRefFail = await rtRefFail.executeObserveApp('a1')
+    const obsRefFail = requireObserved(await rtRefFail.executeObserveApp('a1'))
     vi.spyOn(writer, 'persistFinalPhase').mockImplementationOnce(() => { throw new Error('disk full') })
     nextEditResult = { outcome: 'refused-value-changed', detail: 'changed' }
     expect(await rtRefFail.executeProposeEdit('a1', {
       toolCallId: 'tc-reffail',
-      controlRef: obsRefFail.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsRefFail.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'v',
     })).toMatchObject({ status: 'unknown', render: 'Result unknown. Check the field' })
     expect(rtRefFail.getState()).toBe('unresolved')
@@ -623,7 +630,7 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     /* persistPrepared throws after late commit on disk -> finalized as not-submitted; if finalization also fails -> unknown. */
     const rtLatePrep = new DesktopAssistRuntime(policy, helper, writer, attachments, () => 1_500)
     rtLatePrep.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-lateprep' }), 'a1', 's-lateprep').commit()
-    const obsLP = await rtLatePrep.executeObserveApp('a1')
+    const obsLP = requireObserved(await rtLatePrep.executeObserveApp('a1'))
     const realPersistPrepared = writer.persistPrepared.bind(writer)
     vi.spyOn(writer, 'persistPrepared').mockImplementationOnce((rec) => {
       realPersistPrepared(rec)
@@ -631,13 +638,13 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     })
     expect(await rtLatePrep.executeProposeEdit('a1', {
       toolCallId: 'tc-lateprep',
-      controlRef: obsLP.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsLP.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'v',
     })).toMatchObject({ status: 'not-submitted', render: 'Edit not submitted' })
 
     const rtLatePrepFail = new DesktopAssistRuntime(policy, helper, writer, attachments, () => 1_500)
     rtLatePrepFail.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-lateprep2' }), 'a1', 's-lateprep2').commit()
-    const obsLP2 = await rtLatePrepFail.executeObserveApp('a1')
+    const obsLP2 = requireObserved(await rtLatePrepFail.executeObserveApp('a1'))
     vi.spyOn(writer, 'persistPrepared').mockImplementationOnce((rec) => {
       realPersistPrepared(rec)
       throw new Error('deadline exceeded after commit')
@@ -645,7 +652,7 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     vi.spyOn(writer, 'persistFinalPhase').mockImplementationOnce(() => { throw new Error('sqlite busy') })
     expect(await rtLatePrepFail.executeProposeEdit('a1', {
       toolCallId: 'tc-lateprep2',
-      controlRef: obsLP2.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsLP2.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'v',
     })).toMatchObject({ status: 'unknown', render: 'Result unknown. Check the field' })
     vi.restoreAllMocks()
@@ -653,7 +660,7 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     /* persistFinalPhase throws on verified AFTER late commit on disk -> recovers verified! */
     const rtLateVer = new DesktopAssistRuntime(policy, helper, writer, attachments, () => 1_500)
     rtLateVer.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-latever' }), 'a1', 's-latever').commit()
-    const obsLV = await rtLateVer.executeObserveApp('a1')
+    const obsLV = requireObserved(await rtLateVer.executeObserveApp('a1'))
     nextEditResult = { outcome: 'verified', detail: 'ok' }
     const realPersistFinal = writer.persistFinalPhase.bind(writer)
     vi.spyOn(writer, 'persistFinalPhase').mockImplementationOnce((id, phase, ev, ts) => {
@@ -662,7 +669,7 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     })
     expect(await rtLateVer.executeProposeEdit('a1', {
       toolCallId: 'tc-latever',
-      controlRef: obsLV.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsLV.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'v',
     })).toMatchObject({ status: 'verified', render: 'Edit verified', value: { verifiedCount: 1 } })
     vi.restoreAllMocks()
@@ -670,11 +677,11 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     /* persistFinalPhase throws on verified WITHOUT commit -> falls back to unknown + unresolved. */
     const rtVerFail = new DesktopAssistRuntime(policy, helper, writer, attachments, () => 1_500)
     rtVerFail.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-verfail' }), 'a1', 's-verfail').commit()
-    const obsVF = await rtVerFail.executeObserveApp('a1')
+    const obsVF = requireObserved(await rtVerFail.executeObserveApp('a1'))
     vi.spyOn(writer, 'persistFinalPhase').mockImplementationOnce(() => { throw new Error('write failed') })
     expect(await rtVerFail.executeProposeEdit('a1', {
       toolCallId: 'tc-verfail',
-      controlRef: obsVF.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsVF.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'v',
     })).toMatchObject({ status: 'unknown', render: 'Result unknown. Check the field' })
     expect(rtVerFail.getState()).toBe('unresolved')
@@ -683,14 +690,14 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     /* Helper proposeEdit throws after preparedCommitted + deferred teardownConfirmed in finally. */
     const rtThrow = new DesktopAssistRuntime(policy, helper, writer, attachments, () => 1_500)
     rtThrow.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-throw' }), 'a1', 's-throw').commit()
-    const obsTh = await rtThrow.executeObserveApp('a1')
+    const obsTh = requireObserved(await rtThrow.executeObserveApp('a1'))
     editHook = () => {
       rtThrow.revokeAndTerminate({ markTeardownConfirmed: true })
       throw new Error('socket closed mid-edit')
     }
     expect(await rtThrow.executeProposeEdit('a1', {
       toolCallId: 'tc-throw',
-      controlRef: obsTh.windows![0]!.controls[0]!.controlRef,
+      controlRef: obsTh.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'v',
     })).toMatchObject({ status: 'unknown', render: 'Result unknown. Check the field' })
     editHook = undefined
