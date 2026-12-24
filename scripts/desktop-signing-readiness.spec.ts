@@ -266,3 +266,81 @@ it.skipIf(process.platform === 'win32')('passes --readiness-diagnostic-sealed-po
   expect(helperBranch).toContain('--readiness-diagnostic-sealed-policy --fixture-signing-team adhoc')
   expect(helperBranch).not.toContain('--allow-test-harness')
 })
+
+it.skipIf(process.platform === 'win32')('defaults ASSIST_PILOT_POLICY=1 only for local one-shot arm64 internal product builds', () => {
+  const sliceStart = script.indexOf('set -euo pipefail')
+  const sliceEnd = script.indexOf('node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-release.ts" config-preflight')
+  expect(sliceStart).toBeGreaterThan(0)
+  expect(sliceEnd).toBeGreaterThan(sliceStart)
+  const headerSlice = `${script.slice(sliceStart, sliceEnd)}\nprintf 'ASSIST_PILOT_POLICY=%s\\nDMG_OUTPUT=%s\\n' "$ASSIST_PILOT_POLICY" "$DMG_OUTPUT"\n`
+
+  const runHeader = (args: readonly string[], env: Record<string, string> = {}) => spawnSync(
+    'bash',
+    ['-c', headerSlice, 'scripts/build-dmg.sh', ...args],
+    { encoding: 'utf8', timeout: 5000, env: { PATH: process.env.PATH, ...env } },
+  )
+
+  const localDefault = runHeader([])
+  expect(localDefault.status, localDefault.stderr).toBe(0)
+  expect(localDefault.stdout).toContain('ASSIST_PILOT_POLICY=1\n')
+  expect(localDefault.stdout).toMatch(/DMG_OUTPUT=.*\/dist\/octopus_DSH\.dmg\n/)
+
+  const defaultOffCases: ReadonlyArray<{
+    readonly label: string
+    readonly args: readonly string[]
+    readonly env?: Record<string, string>
+  }> = [
+    { label: 'explicit 0', args: [], env: { OCTOPUS_ASSIST_PILOT_POLICY: '0' } },
+    { label: 'CI=true', args: [], env: { CI: 'true' } },
+    { label: 'GITHUB_ACTIONS=true', args: [], env: { GITHUB_ACTIONS: 'true' } },
+    { label: 'DSH_RELEASE_OPERATION', args: [], env: { DSH_RELEASE_OPERATION: 'release' } },
+    { label: '--prepare-only', args: ['--prepare-only'] },
+    { label: '--sign-prepared', args: ['--sign-prepared'] },
+    { label: '--arch x64', args: ['--arch', 'x64'] },
+    { label: 'excluded-baseline', args: ['--cua-mode', 'excluded-baseline'] },
+    { label: 'operator-readiness', args: ['--prepare-only', '--assist-operator-readiness'] },
+    { label: 'public prepare-only', args: ['--prepare-only'], env: { DSH_DESKTOP_BUILD_MODE: 'public' } },
+  ]
+  for (const testCase of defaultOffCases) {
+    const res = runHeader(testCase.args, testCase.env)
+    expect(res.status, `${testCase.label}: ${res.stderr}`).toBe(0)
+    expect(res.stdout, testCase.label).toContain('ASSIST_PILOT_POLICY=0\n')
+  }
+
+  const invalidCases: ReadonlyArray<{
+    readonly label: string
+    readonly args: readonly string[]
+    readonly env: Record<string, string>
+    readonly pattern: RegExp
+  }> = [
+    {
+      label: 'explicit 1 on x64',
+      args: ['--arch', 'x64'],
+      env: { OCTOPUS_ASSIST_PILOT_POLICY: '1' },
+      pattern: /OCTOPUS_ASSIST_PILOT_POLICY=1 is permitted only for local internal arm64 builds/,
+    },
+    {
+      label: 'explicit 1 on excluded-baseline',
+      args: ['--cua-mode', 'excluded-baseline'],
+      env: { OCTOPUS_ASSIST_PILOT_POLICY: '1' },
+      pattern: /OCTOPUS_ASSIST_PILOT_POLICY=1 is permitted only for local internal arm64 builds/,
+    },
+    {
+      label: 'explicit 1 with operator-readiness',
+      args: ['--prepare-only', '--assist-operator-readiness'],
+      env: { OCTOPUS_ASSIST_PILOT_POLICY: '1' },
+      pattern: /cannot be combined with --assist-operator-readiness/,
+    },
+    {
+      label: 'invalid value',
+      args: [],
+      env: { OCTOPUS_ASSIST_PILOT_POLICY: 'invalid' },
+      pattern: /Invalid OCTOPUS_ASSIST_PILOT_POLICY/,
+    },
+  ]
+  for (const testCase of invalidCases) {
+    const res = runHeader(testCase.args, testCase.env)
+    expect(res.status, testCase.label).not.toBe(0)
+    expect(res.stderr, testCase.label).toMatch(testCase.pattern)
+  }
+})

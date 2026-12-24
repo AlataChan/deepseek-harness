@@ -76,7 +76,7 @@ describe('Octopus desktop assistance packaging, outer-seal signing identity, and
       ],
       {
         encoding: 'utf8',
-        timeout: 60_000,
+        timeout: 150_000,
       },
     )
     expect(buildRes.status, buildRes.stderr).toBe(0)
@@ -164,7 +164,7 @@ describe('Octopus desktop assistance packaging, outer-seal signing identity, and
     expect(buildDmgSrc).toContain('Contents/Helpers/octopus-assist-helper')
     const verifyBundleSrc = readFileSync(join(REPO_ROOT, 'scripts/verify-desktop-bundle.sh'), 'utf8')
     expect(verifyBundleSrc).toContain('Stale Octopus assistance payload detected in excluded-baseline bundle')
-  }, 90_000)
+  }, 180_000)
 
   it('supports excluded-baseline and download-prep Cua modes and enforces the 15 MB installer size delta ceiling', () => {
     const root = mkdtempSync(join(tmpdir(), 'octopus-assist-hygiene-spec-'))

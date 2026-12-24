@@ -28,7 +28,13 @@ PHASE_SET=0
 CUA_MODE="${DSH_DESKTOP_CUA_MODE:-bundled}"
 CUA_MODE_SET=0
 ASSIST_OPERATOR_READINESS=0
-ASSIST_PILOT_POLICY="${OCTOPUS_ASSIST_PILOT_POLICY:-0}"
+ASSIST_PILOT_POLICY_EXPLICIT=0
+if [[ -n "${OCTOPUS_ASSIST_PILOT_POLICY+x}" && -n "${OCTOPUS_ASSIST_PILOT_POLICY}" ]]; then
+  ASSIST_PILOT_POLICY="$OCTOPUS_ASSIST_PILOT_POLICY"
+  ASSIST_PILOT_POLICY_EXPLICIT=1
+else
+  ASSIST_PILOT_POLICY=0
+fi
 APP_BUNDLE_ARG=""
 APP_BUNDLE_SET=0
 ARTIFACT_DIR_ARG=""
@@ -95,6 +101,21 @@ if [[ "$ASSIST_OPERATOR_READINESS" == 1 ]]; then
     printf -- '--assist-operator-readiness is strictly local internal arm64 prepare-only and refuses conflicting CI or release environment settings.\n' >&2
     exit 1
   fi
+fi
+if [[ "$ASSIST_PILOT_POLICY_EXPLICIT" == 0 \
+  && "$BUILD_MODE" == internal \
+  && "$PHASE" == complete \
+  && "$ARCH" == arm64 \
+  && "$CUA_MODE" != excluded-baseline \
+  && "$ASSIST_OPERATOR_READINESS" == 0 \
+  && "${CI:-}" != true && "${CI:-}" != 1 \
+  && "${GITHUB_ACTIONS:-}" != true && "${GITHUB_ACTIONS:-}" != 1 \
+  && -z "${DSH_RELEASE_OPERATION:-}" ]]; then
+  ASSIST_PILOT_POLICY=1
+fi
+if [[ "$ASSIST_PILOT_POLICY" != 0 && "$ASSIST_PILOT_POLICY" != 1 ]]; then
+  printf 'Invalid OCTOPUS_ASSIST_PILOT_POLICY: %s (expected 0|1)\n' "$ASSIST_PILOT_POLICY" >&2
+  exit 1
 fi
 if [[ "$ASSIST_PILOT_POLICY" == 1 ]]; then
   if [[ "$ASSIST_OPERATOR_READINESS" == 1 ]]; then
