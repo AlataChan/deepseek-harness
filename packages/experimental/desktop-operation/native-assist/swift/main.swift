@@ -2510,6 +2510,16 @@ func verifyNativeControlAttribution(_ controlKind: AssistControlKind) -> Bool {
 /// Establishes a fresh subordinate process group (`setpgid(0, 0)`, NO `setsid()`) preserving parent chain and
 /// Apple responsible-code attribution, strictly restricted to executing same-bundle `node` on `assist-supervisor.js`.
 func runSetpgidExec(args: [String]) -> Never {
+  /* Establish fresh subordinate PGID (`pgid == pid`) WITHOUT `setsid()` immediately on entry,
+     before heavy SecStaticCodeCheckValidity hashing of the ~110 MB bundled Node binary! */
+  if setpgid(0, 0) != 0 && errno != EPERM {
+    emitJSON(["ok": false, "phase": "setpgid-exec", "error": "setpgid(0, 0) failed with errno \(errno)"])
+    exit(6)
+  }
+  guard getpgrp() == getpid() else {
+    emitJSON(["ok": false, "phase": "setpgid-exec", "error": "failed to establish dedicated subordinate PGID"])
+    exit(6)
+  }
   var keepFds: [Int32] = []
   var signingMode = ASSIST_SIGNING_INTERNAL_ADHOC
   var expectedTeamId: String? = nil
@@ -2601,11 +2611,7 @@ func runSetpgidExec(args: [String]) -> Never {
     }
   }
 
-  /* Establish fresh subordinate PGID (`pgid == pid`) WITHOUT `setsid()`! */
-  if setpgid(0, 0) != 0 && errno != EPERM {
-    emitJSON(["ok": false, "phase": "setpgid-exec", "error": "setpgid(0, 0) failed with errno \(errno)"])
-    exit(6)
-  }
+  /* Defense-in-depth confirmation before execv: subordinate PGID (`pgid == pid`) remains active. */
   guard getpgrp() == getpid() else {
     emitJSON(["ok": false, "phase": "setpgid-exec", "error": "failed to establish dedicated subordinate PGID"])
     exit(6)

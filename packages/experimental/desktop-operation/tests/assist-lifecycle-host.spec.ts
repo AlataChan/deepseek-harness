@@ -1044,6 +1044,27 @@ rl.on('line', (line) => {
       reason: expect.stringContaining('isolated subordinate PGID') as string,
     })
 
+    // 5b. Alive helper taking > 200 ms (e.g. cold dyld/codesign) before setpgid(0, 0) succeeds within helperHandshakeTimeoutMs.
+    const simDelayed = makeSimulatedTeardownOps(dir)
+    const delayedStartMs = Date.now()
+    const delayedSvc = makeSvc({
+      teardownOps: {
+        ...simDelayed.ops,
+        inspectProcess(pid, expectedToken) {
+          const base = simDelayed.ops.inspectProcess(pid, expectedToken)
+          if (base !== undefined && Date.now() - delayedStartMs < 260) {
+            return { ...base, pgid: process.ppid }
+          }
+          return base
+        },
+      },
+    })
+    const delayedLaunch = await delayedSvc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'happy' }))
+    expect(delayedLaunch.ok).toBe(true)
+    if (delayedLaunch.ok) {
+      expect((await delayedLaunch.stop()).confirmed).toBe(true)
+    }
+
     // 6. Unexpected error during pending-spawn publication cleans up token and lock cleanly.
     expect(await makeSvc({
       teardownOps: makeSimulatedTeardownOps(dir, {

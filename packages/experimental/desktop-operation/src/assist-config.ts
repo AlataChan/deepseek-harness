@@ -60,10 +60,11 @@ export interface ApprovedCatalogRoute {
   readonly allowLoopbackHttp?: boolean
 }
 
-/** Allowed in-window Accessibility roles admitted by `perform_ui_action`. */
+/** Allowed Accessibility roles admitted by `perform_ui_action` (in-window controls plus top-level app menu bar commands). */
 export type UiActionControlRole =
   | 'AXButton'
   | 'AXDisclosureTriangle'
+  | 'AXMenuItem'
   | 'AXCheckBox'
   | 'AXRadioButton'
   | 'AXTabGroup'
@@ -334,7 +335,7 @@ export function computeCanonicalRouteDigest(route: {
  * @param partial - sealed defaults merged with optional read-only admin policy.
  * @returns validated immutable {@link DesktopAssistPolicyConfig}.
  */
-const UI_ACTION_PRESS_ROLES = new Set<string>(['AXButton', 'AXDisclosureTriangle'])
+const UI_ACTION_PRESS_ROLES = new Set<string>(['AXButton', 'AXDisclosureTriangle', 'AXMenuItem'])
 const UI_ACTION_SELECT_ROLES = new Set<string>(['AXRadioButton', 'AXTabGroup', 'AXRow', 'AXOutlineRow'])
 const UI_ACTION_IDENTIFIER_ONLY_ROLES = new Set<string>(['AXRow', 'AXOutlineRow', 'AXTabGroup'])
 const UI_ACTION_EXPECTED_EFFECTS = new Set<string>([

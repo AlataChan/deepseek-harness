@@ -525,19 +525,29 @@ export function DesktopAssistModal({
   const missingAnyRequiredPerm = perms !== undefined && (!perms.accessibility || !perms.inputMonitoring)
   const activeVoiceStatus = state.voiceStatus?.voiceInputEnabled === true ? state.voiceStatus : null
 
+  const boolPermStatus = (granted: boolean | undefined): 'granted' | 'missing' | 'unknown' => (
+    granted === true ? 'granted' : granted === false ? 'missing' : 'unknown'
+  )
+
   const permissionRow = (
     pane: DesktopAssistPrivacyPane,
     titleKey: DesktopAssistKey,
     descKey: DesktopAssistKey,
-    granted: boolean | undefined,
+    status: 'granted' | 'missing' | 'prompt-on-use' | 'unknown',
   ) => (
     <div className={css.permRow} data-assist-perm-row={pane}>
       <div className={css.permMeta}>
         <span className={css.permNameRow}>
-          <StateDot state={granted === true ? 'done' : granted === false ? 'error' : 'ongoing'} />
+          <StateDot state={status === 'granted' ? 'done' : status === 'missing' ? 'error' : 'ongoing'} />
           <span>{t(titleKey)}</span>
           <span className={css.note}>
-            {granted === true ? t('perms.granted') : granted === false ? t('perms.missing') : t('perms.unknown')}
+            {status === 'granted'
+              ? t('perms.granted')
+              : status === 'missing'
+                ? t('perms.missing')
+                : status === 'prompt-on-use'
+                  ? t('perms.promptOnUse')
+                  : t('perms.unknown')}
           </span>
         </span>
         <p className={css.note}>{t(descKey)}</p>
@@ -894,14 +904,20 @@ export function DesktopAssistModal({
                   </button>
                 </div>
 
-                {permissionRow('accessibility', 'perms.accessibility', 'perms.accessibilityDesc', perms?.accessibility)}
-                {permissionRow('input-monitoring', 'perms.inputMonitoring', 'perms.inputMonitoringDesc', perms?.inputMonitoring)}
-                {permissionRow('screen-recording', 'perms.screenRecording', 'perms.screenRecordingDesc', perms?.screenRecording)}
+                {permissionRow('accessibility', 'perms.accessibility', 'perms.accessibilityDesc', boolPermStatus(perms?.accessibility))}
+                {permissionRow('input-monitoring', 'perms.inputMonitoring', 'perms.inputMonitoringDesc', boolPermStatus(perms?.inputMonitoring))}
+                {permissionRow('screen-recording', 'perms.screenRecording', 'perms.screenRecordingDesc', boolPermStatus(perms?.screenRecording))}
                 {(perms?.microphone !== undefined || state.voiceStatus?.voiceInputEnabled === true) && permissionRow(
                   'microphone',
                   'perms.microphone',
                   'perms.microphoneDesc',
-                  perms?.microphone === 'authorized' ? true : perms?.microphone === 'denied' || perms?.microphone === 'restricted' ? false : undefined,
+                  perms?.microphone === 'authorized'
+                    ? 'granted'
+                    : perms?.microphone === 'denied' || perms?.microphone === 'restricted'
+                      ? 'missing'
+                      : perms?.microphone === 'not-determined'
+                        ? 'prompt-on-use'
+                        : 'unknown',
                 )}
 
                 {(missingAnyRequiredPerm || snapshot?.responsibleBuild.sealedBundleDetected === true) && (
@@ -1259,7 +1275,9 @@ export function DesktopAssistModal({
 
                 <p className={css.note}>{t('prepare.draftPreservedHint')}</p>
 
-                {state.error !== null && <p className={css.errorNote}>{state.error}</p>}
+                {state.error !== null && (launchNotice === null || launchNotice.ok || launchNotice.text !== state.error) && (
+                  <p className={css.errorNote}>{state.error}</p>
+                )}
                 {launchNotice !== null && (
                   <p className={launchNotice.ok ? css.successNote : css.errorNote}>
                     {launchNotice.text}

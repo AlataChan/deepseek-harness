@@ -3090,12 +3090,14 @@ export class DesktopAssistService {
       const supervisorPid = child.pid ?? 0
       const hostPgid = queryHostPgid()
       let supProbe = supervisorPid > 0 ? runTeardownOps.inspectProcess(supervisorPid) : undefined
-      const waitPgidDeadline = Date.now() + 200
+      const pgidPollStartMs = Date.now()
+      const maxMissingProbeMs = Math.min(200, this.policy.helperHandshakeTimeoutMs)
+      const maxTransitionMs = Math.max(maxMissingProbeMs, this.policy.helperHandshakeTimeoutMs)
       while (
         spawnError === undefined
         && supervisorPid > 0
         && (supProbe === undefined || supProbe.pgid === hostPgid || supProbe.pgid !== supervisorPid)
-        && Date.now() < waitPgidDeadline
+        && Date.now() - pgidPollStartMs < (supProbe === undefined ? maxMissingProbeMs : maxTransitionMs)
         && child.exitCode === null
       ) {
         await new Promise((r) => { setTimeout(r, 10) })

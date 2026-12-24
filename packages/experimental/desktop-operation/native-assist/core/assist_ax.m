@@ -2232,6 +2232,315 @@ __attribute__((unused)) static void collect_controls_recursive(
   );
 }
 
+static bool is_skipped_top_menubar_title(NSString *title) {
+  if (title == nil || title.length == 0) return true;
+  return [title isEqualToString:@"Apple"]
+    || [title isEqualToString:@"Services"]
+    || [title isEqualToString:@"服务"]
+    || [title isEqualToString:@"Window"]
+    || [title isEqualToString:@"窗口"]
+    || [title isEqualToString:@"Help"]
+    || [title isEqualToString:@"帮助"];
+}
+
+static void collect_app_menubar_controls(
+  AXUIElementRef app,
+  AXUIElementRef win_ref,
+  int32_t target_pid,
+  uint64_t proc_start_sec,
+  uint64_t proc_start_usec,
+  int window_index,
+  NSString *window_title,
+  NSString *window_doc,
+  CGRect window_bounds,
+  int max_nodes,
+  bool register_ui_controls,
+  uint64_t deadline_ns,
+  NSMutableArray *controls
+) {
+  if (app == NULL || win_ref == NULL || controls == nil || (int)controls.count >= max_nodes) return;
+  CFTypeRef mb_ref = NULL;
+  if (AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute, &mb_ref) != kAXErrorSuccess
+      || mb_ref == NULL
+      || CFGetTypeID(mb_ref) != AXUIElementGetTypeID()) {
+    if (mb_ref != NULL) CFRelease(mb_ref);
+    return;
+  }
+  AXUIElementRef menubar = (AXUIElementRef)mb_ref;
+  CFTypeRef bar_items_ref = NULL;
+  if (AXUIElementCopyAttributeValue(menubar, kAXChildrenAttribute, &bar_items_ref) != kAXErrorSuccess
+      || bar_items_ref == NULL
+      || CFGetTypeID(bar_items_ref) != CFArrayGetTypeID()) {
+    if (bar_items_ref != NULL) CFRelease(bar_items_ref);
+    CFRelease(menubar);
+    return;
+  }
+  CFArrayRef bar_items = (CFArrayRef)bar_items_ref;
+  CFIndex bar_count = CFArrayGetCount(bar_items);
+  /* Start at index 1 to skip the system Apple menu at index 0. */
+  for (CFIndex b = 1; b < bar_count; b++) {
+    if ((int)controls.count >= max_nodes || collect_deadline_or_revoked(deadline_ns)) break;
+    AXUIElementRef bar_item = (AXUIElementRef)CFArrayGetValueAtIndex(bar_items, b);
+    NSString *bar_title = ax_copy_string(bar_item, kAXTitleAttribute) ?: @"";
+    if (is_skipped_top_menubar_title(bar_title)) continue;
+    CGRect bar_frame = CGRectZero;
+    if (!ax_copy_frame_strict(bar_item, &bar_frame)) {
+      bar_frame = CGRectMake(window_bounds.origin.x, window_bounds.origin.y, 80.0, 24.0);
+    }
+
+    CFTypeRef sub_children_ref = NULL;
+    if (AXUIElementCopyAttributeValue(bar_item, kAXChildrenAttribute, &sub_children_ref) != kAXErrorSuccess
+        || sub_children_ref == NULL
+        || CFGetTypeID(sub_children_ref) != CFArrayGetTypeID()) {
+      if (sub_children_ref != NULL) CFRelease(sub_children_ref);
+      continue;
+    }
+    CFArrayRef sub_children = (CFArrayRef)sub_children_ref;
+    if (CFArrayGetCount(sub_children) <= 0) {
+      CFRelease(sub_children_ref);
+      continue;
+    }
+    AXUIElementRef menu_el = (AXUIElementRef)CFArrayGetValueAtIndex(sub_children, 0);
+    NSString *menu_role = ax_copy_string(menu_el, kAXRoleAttribute) ?: @"";
+    if (![menu_role isEqualToString:@"AXMenu"]) {
+      CFRelease(sub_children_ref);
+      continue;
+    }
+
+    CFTypeRef items_ref = NULL;
+    if (AXUIElementCopyAttributeValue(menu_el, kAXChildrenAttribute, &items_ref) == kAXErrorSuccess
+        && items_ref != NULL
+        && CFGetTypeID(items_ref) == CFArrayGetTypeID()) {
+      CFArrayRef items = (CFArrayRef)items_ref;
+      CFIndex item_count = CFArrayGetCount(items);
+      for (CFIndex m = 0; m < item_count; m++) {
+        if ((int)controls.count >= max_nodes || collect_deadline_or_revoked(deadline_ns)) break;
+        AXUIElementRef item_el = (AXUIElementRef)CFArrayGetValueAtIndex(items, m);
+        NSString *item_role = ax_copy_string(item_el, kAXRoleAttribute) ?: @"";
+        if (![item_role isEqualToString:@"AXMenuItem"]) continue;
+        NSString *item_title = ax_copy_string(item_el, kAXTitleAttribute) ?: @"";
+        if (item_title.length == 0) continue;
+        bool item_enabled = ax_copy_bool(item_el, kAXEnabledAttribute, true);
+        if (!item_enabled) continue;
+
+        /* Skip submenu containers (including Open Recent / Services) so no dynamic user-file lists enter observe_app. */
+        bool has_submenu = false;
+        CFTypeRef item_kids_ref = NULL;
+        if (AXUIElementCopyAttributeValue(item_el, kAXChildrenAttribute, &item_kids_ref) == kAXErrorSuccess
+            && item_kids_ref != NULL) {
+          if (CFGetTypeID(item_kids_ref) == CFArrayGetTypeID() && CFArrayGetCount((CFArrayRef)item_kids_ref) > 0) {
+            has_submenu = true;
+          }
+          CFRelease(item_kids_ref);
+        }
+        if (has_submenu) continue;
+
+        NSString *subrole = ax_copy_string(item_el, kAXSubroleAttribute) ?: @"";
+        NSString *ident = [NSString stringWithFormat:@"menubar:%@>%@", bar_title, item_title];
+        if (is_secure_control(item_role, subrole, ident)) continue;
+        NSString *label = [NSString stringWithFormat:@"%@ > %@", bar_title, item_title];
+
+        char element_token[48] = {0};
+        if (register_ui_controls) {
+          register_observed_control(
+            target_pid,
+            proc_start_sec,
+            proc_start_usec,
+            window_index,
+            win_ref,
+            item_el,
+            window_title,
+            window_doc,
+            @"AXMenuItem",
+            ident,
+            label,
+            @"",
+            false,
+            element_token,
+            sizeof(element_token)
+          );
+        }
+        NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{
+          @"windowIndex": @(window_index),
+          @"role": @"AXMenuItem",
+          @"identifier": ident,
+          @"staticLabel": label,
+          @"enabled": @YES,
+          @"focused": @NO,
+          @"editable": @NO,
+          @"conditionalWriteSupported": @NO,
+          @"isEmpty": @YES,
+          @"bounds": @{
+            @"x": @(bar_frame.origin.x),
+            @"y": @(bar_frame.origin.y),
+            @"width": @(bar_frame.size.width),
+            @"height": @(bar_frame.size.height),
+          },
+        }];
+        if (element_token[0] != '\0') {
+          entry[@"elementToken"] = [NSString stringWithUTF8String:element_token];
+        }
+        [controls addObject:entry];
+      }
+      CFRelease(items_ref);
+    } else if (items_ref != NULL) {
+      CFRelease(items_ref);
+    }
+    CFRelease(sub_children_ref);
+  }
+  CFRelease(bar_items_ref);
+  CFRelease(menubar);
+}
+
+static bool ax_menubar_contains_exact_element(
+  AXUIElementRef app,
+  AXUIElementRef needle,
+  NSString *__autoreleasing *out_composite_id,
+  NSString *__autoreleasing *out_composite_label,
+  CGRect *out_bar_frame
+) {
+  if (app == NULL || needle == NULL) return false;
+  CFTypeRef mb_ref = NULL;
+  if (AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute, &mb_ref) != kAXErrorSuccess
+      || mb_ref == NULL
+      || CFGetTypeID(mb_ref) != AXUIElementGetTypeID()) {
+    if (mb_ref != NULL) CFRelease(mb_ref);
+    return false;
+  }
+  AXUIElementRef menubar = (AXUIElementRef)mb_ref;
+  CFTypeRef bar_items_ref = NULL;
+  bool found = false;
+  if (AXUIElementCopyAttributeValue(menubar, kAXChildrenAttribute, &bar_items_ref) == kAXErrorSuccess
+      && bar_items_ref != NULL
+      && CFGetTypeID(bar_items_ref) == CFArrayGetTypeID()) {
+    CFArrayRef bar_items = (CFArrayRef)bar_items_ref;
+    CFIndex bar_count = CFArrayGetCount(bar_items);
+    for (CFIndex b = 1; b < bar_count && !found; b++) {
+      AXUIElementRef bar_item = (AXUIElementRef)CFArrayGetValueAtIndex(bar_items, b);
+      NSString *bar_title = ax_copy_string(bar_item, kAXTitleAttribute) ?: @"";
+      if (is_skipped_top_menubar_title(bar_title)) continue;
+      CFTypeRef sub_children_ref = NULL;
+      if (AXUIElementCopyAttributeValue(bar_item, kAXChildrenAttribute, &sub_children_ref) != kAXErrorSuccess
+          || sub_children_ref == NULL
+          || CFGetTypeID(sub_children_ref) != CFArrayGetTypeID()) {
+        if (sub_children_ref != NULL) CFRelease(sub_children_ref);
+        continue;
+      }
+      CFArrayRef sub_children = (CFArrayRef)sub_children_ref;
+      if (CFArrayGetCount(sub_children) > 0) {
+        AXUIElementRef menu_el = (AXUIElementRef)CFArrayGetValueAtIndex(sub_children, 0);
+        CFTypeRef items_ref = NULL;
+        if (AXUIElementCopyAttributeValue(menu_el, kAXChildrenAttribute, &items_ref) == kAXErrorSuccess
+            && items_ref != NULL
+            && CFGetTypeID(items_ref) == CFArrayGetTypeID()) {
+          CFArrayRef items = (CFArrayRef)items_ref;
+          CFIndex item_count = CFArrayGetCount(items);
+          for (CFIndex m = 0; m < item_count; m++) {
+            AXUIElementRef item_el = (AXUIElementRef)CFArrayGetValueAtIndex(items, m);
+            if (CFEqual(item_el, needle)) {
+              NSString *item_title = ax_copy_string(item_el, kAXTitleAttribute) ?: @"";
+              if (out_composite_id != NULL) {
+                *out_composite_id = [NSString stringWithFormat:@"menubar:%@>%@", bar_title, item_title];
+              }
+              if (out_composite_label != NULL) {
+                *out_composite_label = [NSString stringWithFormat:@"%@ > %@", bar_title, item_title];
+              }
+              if (out_bar_frame != NULL) {
+                CGRect bf = CGRectZero;
+                if (ax_copy_frame_strict(bar_item, &bf)) {
+                  *out_bar_frame = bf;
+                }
+              }
+              found = true;
+              break;
+            }
+          }
+          CFRelease(items_ref);
+        } else if (items_ref != NULL) {
+          CFRelease(items_ref);
+        }
+      }
+      CFRelease(sub_children_ref);
+    }
+    CFRelease(bar_items_ref);
+  } else if (bar_items_ref != NULL) {
+    CFRelease(bar_items_ref);
+  }
+  CFRelease(menubar);
+  return found;
+}
+
+static void find_matching_menubar_control(
+  AXUIElementRef app,
+  NSString *target_id,
+  NSString *target_title,
+  int *io_count,
+  AXUIElementRef *out_match
+) {
+  if (app == NULL || io_count == NULL) return;
+  CFTypeRef mb_ref = NULL;
+  if (AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute, &mb_ref) != kAXErrorSuccess
+      || mb_ref == NULL
+      || CFGetTypeID(mb_ref) != AXUIElementGetTypeID()) {
+    if (mb_ref != NULL) CFRelease(mb_ref);
+    return;
+  }
+  AXUIElementRef menubar = (AXUIElementRef)mb_ref;
+  CFTypeRef bar_items_ref = NULL;
+  if (AXUIElementCopyAttributeValue(menubar, kAXChildrenAttribute, &bar_items_ref) == kAXErrorSuccess
+      && bar_items_ref != NULL
+      && CFGetTypeID(bar_items_ref) == CFArrayGetTypeID()) {
+    CFArrayRef bar_items = (CFArrayRef)bar_items_ref;
+    CFIndex bar_count = CFArrayGetCount(bar_items);
+    for (CFIndex b = 1; b < bar_count; b++) {
+      AXUIElementRef bar_item = (AXUIElementRef)CFArrayGetValueAtIndex(bar_items, b);
+      NSString *bar_title = ax_copy_string(bar_item, kAXTitleAttribute) ?: @"";
+      if (is_skipped_top_menubar_title(bar_title)) continue;
+      CFTypeRef sub_children_ref = NULL;
+      if (AXUIElementCopyAttributeValue(bar_item, kAXChildrenAttribute, &sub_children_ref) != kAXErrorSuccess
+          || sub_children_ref == NULL
+          || CFGetTypeID(sub_children_ref) != CFArrayGetTypeID()) {
+        if (sub_children_ref != NULL) CFRelease(sub_children_ref);
+        continue;
+      }
+      CFArrayRef sub_children = (CFArrayRef)sub_children_ref;
+      if (CFArrayGetCount(sub_children) > 0) {
+        AXUIElementRef menu_el = (AXUIElementRef)CFArrayGetValueAtIndex(sub_children, 0);
+        CFTypeRef items_ref = NULL;
+        if (AXUIElementCopyAttributeValue(menu_el, kAXChildrenAttribute, &items_ref) == kAXErrorSuccess
+            && items_ref != NULL
+            && CFGetTypeID(items_ref) == CFArrayGetTypeID()) {
+          CFArrayRef items = (CFArrayRef)items_ref;
+          CFIndex item_count = CFArrayGetCount(items);
+          for (CFIndex m = 0; m < item_count; m++) {
+            AXUIElementRef item_el = (AXUIElementRef)CFArrayGetValueAtIndex(items, m);
+            NSString *item_title = ax_copy_string(item_el, kAXTitleAttribute) ?: @"";
+            if (item_title.length == 0) continue;
+            NSString *ident = [NSString stringWithFormat:@"menubar:%@>%@", bar_title, item_title];
+            NSString *label = [NSString stringWithFormat:@"%@ > %@", bar_title, item_title];
+            bool id_match = (target_id.length > 0 && [ident isEqualToString:target_id]);
+            bool title_match = (target_title.length > 0 && ([label isEqualToString:target_title] || [item_title isEqualToString:target_title]));
+            if (id_match || (target_id.length == 0 && title_match)) {
+              (*io_count)++;
+              if (*io_count == 1 && out_match != NULL) {
+                *out_match = (AXUIElementRef)CFRetain(item_el);
+              }
+            }
+          }
+          CFRelease(items_ref);
+        } else if (items_ref != NULL) {
+          CFRelease(items_ref);
+        }
+      }
+      CFRelease(sub_children_ref);
+    }
+    CFRelease(bar_items_ref);
+  } else if (bar_items_ref != NULL) {
+    CFRelease(bar_items_ref);
+  }
+  CFRelease(menubar);
+}
+
 char *assist_collect_app_controls_scoped_visual_p2_json(
   int32_t target_pid,
   int32_t ax_timeout_ms,
@@ -2427,6 +2736,23 @@ char *assist_collect_app_controls_scoped_visual_p2_json(
           &audit,
           out_secure_reads_attempted
         );
+        if (windows_out.count == 0) {
+          collect_app_menubar_controls(
+            app,
+            win,
+            target_pid,
+            proc_info.start_sec,
+            proc_info.start_usec,
+            (int)w,
+            title,
+            doc,
+            frame,
+            max_nodes,
+            register_ui_controls,
+            deadline_ns,
+            controls
+          );
+        }
         if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || atomic_load(&g_paused_flag)) {
           all_windows_visual_complete = false;
           break;
@@ -3308,6 +3634,42 @@ static NSSet<NSNumber *> *collect_in_scope_window_ids(
   return ids;
 }
 
+static NSSet<NSNumber *> *collect_non_sheet_app_window_ids(
+  AXUIElementRef app,
+  size_t *out_count
+) {
+  if (out_count != NULL) *out_count = 0;
+  NSMutableSet<NSNumber *> *ids = [NSMutableSet set];
+  CFTypeRef windows_ref = NULL;
+  if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &windows_ref) != kAXErrorSuccess
+      || windows_ref == NULL
+      || CFGetTypeID(windows_ref) != CFArrayGetTypeID()) {
+    if (windows_ref != NULL) CFRelease(windows_ref);
+    return ids;
+  }
+  CFArrayRef win_arr = (CFArrayRef)windows_ref;
+  CFIndex cnt = CFArrayGetCount(win_arr);
+  size_t matched = 0;
+  for (CFIndex i = 0; i < cnt; i++) {
+    AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(win_arr, i);
+    NSString *role = ax_copy_string(win, kAXRoleAttribute) ?: @"";
+    NSString *sub = ax_copy_string(win, kAXSubroleAttribute) ?: @"";
+    if ([role isEqualToString:@"AXSheet"]
+        || [sub isEqualToString:@"AXSheet"]
+        || [sub isEqualToString:@"AXSystemDialog"]) {
+      continue;
+    }
+    bool minimized = false;
+    if (ax_copy_bool_strict(win, kAXMinimizedAttribute, &minimized) && minimized) continue;
+    matched++;
+    uint32_t wid = ax_window_cg_id(win);
+    if (wid != 0) [ids addObject:@(wid)];
+  }
+  CFRelease(windows_ref);
+  if (out_count != NULL) *out_count = matched;
+  return ids;
+}
+
 static bool read_disclosure_expanded(AXUIElementRef control, bool *out_expanded, bool *out_used_value_attr) {
   bool exp = false;
   if (ax_copy_bool_strict(control, CFSTR("AXExpanded"), &exp)) {
@@ -3483,7 +3845,15 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
       goto cleanup;
     }
 
-    bool exact_control_present = ax_tree_contains_exact_element(win, reg.control_ref, 0);
+    NSString *reg_role = [NSString stringWithUTF8String:reg.role];
+    NSString *reg_id = [NSString stringWithUTF8String:reg.identifier];
+    NSString *reg_label = [NSString stringWithUTF8String:reg.static_label];
+    bool is_menubar_item = [reg_role isEqualToString:@"AXMenuItem"];
+    NSString *live_menubar_id = nil;
+    NSString *live_menubar_label = nil;
+    bool exact_control_present = is_menubar_item
+      ? ax_menubar_contains_exact_element(app, reg.control_ref, &live_menubar_id, &live_menubar_label, NULL)
+      : ax_tree_contains_exact_element(win, reg.control_ref, 0);
     if (!exact_control_present) {
       CFRelease(win);
       CFRelease(app);
@@ -3495,9 +3865,6 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
     }
 
     AXUIElementRef control = (AXUIElementRef)CFRetain(reg.control_ref);
-    NSString *reg_role = [NSString stringWithUTF8String:reg.role];
-    NSString *reg_id = [NSString stringWithUTF8String:reg.identifier];
-    NSString *reg_label = [NSString stringWithUTF8String:reg.static_label];
     CFRelease(reg.window_ref);
     CFRelease(reg.control_ref);
 
@@ -3505,8 +3872,8 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
 
     NSString *live_role = ax_copy_string(control, kAXRoleAttribute) ?: @"";
     NSString *live_subrole = ax_copy_string(control, kAXSubroleAttribute) ?: @"";
-    NSString *live_id = ax_copy_string(control, kAXIdentifierAttribute) ?: @"";
-    NSString *live_title = ax_copy_string(control, kAXTitleAttribute) ?: @"";
+    NSString *live_id = is_menubar_item ? (live_menubar_id ?: @"") : (ax_copy_string(control, kAXIdentifierAttribute) ?: @"");
+    NSString *live_title = is_menubar_item ? (live_menubar_label ?: @"") : (ax_copy_string(control, kAXTitleAttribute) ?: @"");
 
     if (is_secure_control(live_role, live_subrole, live_id)) {
       CFRelease(control);
@@ -3555,6 +3922,9 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
     bool pre_expanded_via_value = false;
     NSSet<NSNumber *> *pre_window_ids = nil;
     size_t pre_window_count = 0;
+    NSSet<NSNumber *> *pre_all_window_ids = nil;
+    size_t pre_all_window_count = 0;
+    bool pre_win_fullscreen = false;
     NSString *target_id_ns = (expected_target_identifier != NULL && expected_target_identifier[0] != '\0')
       ? [NSString stringWithUTF8String:expected_target_identifier]
       : @"";
@@ -3630,7 +4000,9 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
         use_selected_attr_write = true;
       }
     } else if (action_type == ASSIST_UI_ACTION_PRESS) {
-      if (![live_role isEqualToString:@"AXButton"] && ![live_role isEqualToString:@"AXDisclosureTriangle"]) {
+      if (![live_role isEqualToString:@"AXButton"]
+          && ![live_role isEqualToString:@"AXDisclosureTriangle"]
+          && ![live_role isEqualToString:@"AXMenuItem"]) {
         CFRelease(control);
         CFRelease(win);
         CFRelease(app);
@@ -3657,6 +4029,8 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
         }
       } else if (expected_effect == ASSIST_UI_EFFECT_IN_SCOPE_WINDOW_OPENED) {
         pre_window_ids = collect_in_scope_window_ids(target_pid, app, allowed_documents, allowed_documents_count, &pre_window_count);
+        pre_all_window_ids = collect_non_sheet_app_window_ids(app, &pre_all_window_count);
+        pre_win_fullscreen = ax_copy_bool(win, CFSTR("AXFullScreen"), false);
       } else if (expected_effect == ASSIST_UI_EFFECT_TARGET_CONTROL_APPEARED) {
         if (target_id_ns.length == 0 || ax_window_contains_identifier(win, target_id_ns, 0, false)) {
           CFRelease(control);
@@ -3771,6 +4145,22 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
             }
           }
           if (!opened && post_ids.count == 0 && post_count > pre_window_count) {
+            opened = true;
+          }
+          if (!opened) {
+            size_t post_all_count = 0;
+            NSSet<NSNumber *> *post_all_ids = collect_non_sheet_app_window_ids(app, &post_all_count);
+            for (NSNumber *wid in post_all_ids) {
+              if (![pre_all_window_ids containsObject:wid]) {
+                opened = true;
+                break;
+              }
+            }
+            if (!opened && post_all_count > pre_all_window_count) {
+              opened = true;
+            }
+          }
+          if (!opened && !pre_win_fullscreen && ax_copy_bool(win, CFSTR("AXFullScreen"), false)) {
             opened = true;
           }
           if (opened) {
@@ -4682,7 +5072,11 @@ bool assist_resolve_control_highlight(
 
       if (matched_win != NULL) {
         int m_count = 0;
-        find_matching_highlight_control(matched_win, 0, target_id, target_title, target_role, &m_count, &matched_ctrl);
+        if ([target_role isEqualToString:@"AXMenuItem"] || [target_id hasPrefix:@"menubar:"]) {
+          find_matching_menubar_control(app, target_id, target_title, &m_count, &matched_ctrl);
+        } else {
+          find_matching_highlight_control(matched_win, 0, target_id, target_title, target_role, &m_count, &matched_ctrl);
+        }
         if (m_count != 1) {
           out_target->ambiguous = (m_count > 1);
           if (matched_ctrl != NULL) { CFRelease(matched_ctrl); matched_ctrl = NULL; }
@@ -4756,6 +5150,14 @@ bool assist_resolve_control_highlight(
     CGRect ctrl_frame = CGRectZero;
     bool got_win_frame = ax_copy_frame_strict(matched_win, &win_frame);
     bool got_ctrl_frame = ax_copy_frame_strict(matched_ctrl, &ctrl_frame);
+    if (!got_ctrl_frame && [ctrl_role isEqualToString:@"AXMenuItem"]) {
+      CGRect bar_frame = CGRectZero;
+      if (ax_menubar_contains_exact_element(app, matched_ctrl, NULL, NULL, &bar_frame)
+          && bar_frame.size.width > 0 && bar_frame.size.height > 0) {
+        ctrl_frame = bar_frame;
+        got_ctrl_frame = true;
+      }
+    }
     uint32_t cg_win_id = ax_window_cg_id(matched_win);
 
     /* Local boolean emptiness check for Guide me milestone confirmation (ZERO raw values exported!). */

@@ -129,10 +129,24 @@ describe('Stage P2 sealed policy config validation and ceiling intersection', ()
         maxVersion: '9.9',
         controlRole: 'AXTextArea',
       }],
-      uiActionAllowlist: [VALID_BUTTON_RULE, VALID_CHECKBOX_RULE, VALID_ROW_RULE],
+      uiActionAllowlist: [
+        VALID_BUTTON_RULE,
+        VALID_CHECKBOX_RULE,
+        VALID_ROW_RULE,
+        {
+          bundleId: 'com.kingsoft.wpsoffice.mac',
+          signingTeam: 'YK4WKE5WAM',
+          minVersion: '1.0',
+          maxVersion: '9999.99',
+          action: 'press',
+          controlRole: 'AXMenuItem',
+          expectedEffect: 'in-scope-window-opened',
+          match: { exactStaticLabels: ['Slide Show > Play', '幻灯片放映 > 播放'] },
+        },
+      ],
     })
     expect(valid.uiActionsEnabled).toBe(true)
-    expect(valid.uiActionAllowlist).toHaveLength(3)
+    expect(valid.uiActionAllowlist).toHaveLength(4)
 
     /* uiActionsEnabled requires multiTurnEnabled, editEnabled, and non-empty uiActionAllowlist. */
     expect(() => resolveAssistPolicyConfig({

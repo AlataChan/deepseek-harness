@@ -2107,7 +2107,12 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     })
     expect(await okFalsePrepSrc.prepareVoiceModel()).toEqual({ ok: false, detail: 'VOICE_DISABLED' })
 
-    /* Cover microphone permission row for authorized, restricted, and not-determined states. */
+    /* Cover microphone permission row for authorized, restricted, not-determined, and unknown states. */
+    const expectedMicLabels = {
+      authorized: '已授权',
+      restricted: '未授权',
+      'not-determined': '首次语音时授权',
+    } as const
     for (const micPerm of ['authorized', 'restricted', 'not-determined'] as const) {
       const micSource = createAssistSource(makeRemote({
         getSetupSnapshot: async () => ok(makeSnapshot({
@@ -2124,8 +2129,40 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
         />,
       )
       await waitFor(() => {
-        expect(document.querySelector('[data-assist-perm-row="microphone"]')).toBeTruthy()
+        const row = document.querySelector('[data-assist-perm-row="microphone"]')
+        expect(row?.textContent).toContain(expectedMicLabels[micPerm])
       })
     }
+
+    /* Cover unknown microphone state (voiceInputEnabled without probed permissions) and deduplicated error text. */
+    const unknownMicSource = createAssistSource(makeRemote({
+      getSetupSnapshot: async () => ok(makeSnapshot({
+        guideEnabled: true,
+        canLaunchGuide: true,
+        permissions: undefined,
+      })),
+      getVoiceStatus: async () => ok({ ...voicePhase, voiceInputEnabled: true }),
+      startTask: async () => ok({ ok: false, code: 'LAUNCH_FAILED', reason: 'same launch failure' }),
+    }).remote)
+    unknownMicSource.openModal('real')
+    rerender(
+      <DesktopAssistModal
+        source={unknownMicSource}
+        readComposerDraft={() => 'Play slides'}
+        getUiLocale={() => 'zh'}
+        t={tZh}
+      />,
+    )
+    await waitFor(() => {
+      const row = document.querySelector('[data-assist-perm-row="microphone"]')
+      expect(row?.textContent).toContain('未检查')
+    })
+    const taskBox = document.querySelector('textarea') as HTMLTextAreaElement
+    fireEvent.change(taskBox, { target: { value: 'Play slides' } })
+    fireEvent.click(document.querySelector('[data-assist-start-button]') as HTMLButtonElement)
+    await waitFor(() => {
+      const matches = Array.from(document.querySelectorAll('p')).filter(p => p.textContent === 'same launch failure')
+      expect(matches).toHaveLength(1)
+    })
   })
 })
