@@ -59,14 +59,19 @@ export const DEFAULT_LOCAL_CODESIGN_CERT_NAME = 'Octopus Local Dev'
 
 /**
  * Resolve the macOS codesigning identity for local one-shot internal builds.
- * Returns `'-'` in CI or release operations so automated builds stay deterministic,
- * honors an explicit `OCTOPUS_LOCAL_CODESIGN_IDENTITY`, or auto-selects the exact
- * `"Octopus Local Dev"` Keychain certificate when present so macOS TCC permissions
- * survive local reinstalls.
+ * Returns `'-'` in CI/release operations and by default for distributable internal builds so
+ * shared DMGs never embed a machine-only self-signed certificate. Honors an explicit
+ * `OCTOPUS_LOCAL_CODESIGN_IDENTITY`, or resolves `"Octopus Local Dev"` from Keychain only when
+ * local certificate signing is explicitly opted into (`options.optIn === true` or
+ * `OCTOPUS_USE_LOCAL_CODESIGN=1`).
  * @param env - process environment variables.
+ * @param options - explicit opt-in controls for machine-local persistent signing.
  * @returns codesigning identity string or `'-'` for ad-hoc signing.
  */
-export function resolveLocalInternalCodesignIdentity(env: NodeJS.ProcessEnv = process.env): string {
+export function resolveLocalInternalCodesignIdentity(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { readonly optIn?: boolean },
+): string {
   if (
     env.CI === 'true'
     || env.CI === '1'
@@ -79,6 +84,10 @@ export function resolveLocalInternalCodesignIdentity(env: NodeJS.ProcessEnv = pr
   if (env.OCTOPUS_LOCAL_CODESIGN_IDENTITY !== undefined) {
     const trimmed = env.OCTOPUS_LOCAL_CODESIGN_IDENTITY.trim()
     return trimmed.length === 0 || trimmed === '-' ? '-' : trimmed
+  }
+  const optIn = options?.optIn === true || env.OCTOPUS_USE_LOCAL_CODESIGN === '1'
+  if (!optIn) {
+    return '-'
   }
   const listed = spawnSync('/usr/bin/security', ['find-identity', '-v', '-p', 'codesigning'], { encoding: 'utf8' })
   if (
@@ -405,7 +414,7 @@ export function verifyAssistHelperAfterSeal(
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [app, identity, team, entitlements] = process.argv.slice(2)
   if (app === '--resolve-local-identity') {
-    process.stdout.write(`${resolveLocalInternalCodesignIdentity(process.env)}\n`)
+    process.stdout.write(`${resolveLocalInternalCodesignIdentity(process.env, { optIn: process.argv.includes('--opt-in') })}\n`)
   } else if (app === '--prepare' && identity) prepareDesktopMachO(identity, team || '-')
   else if (app === '--verify-bundle' && identity && (team === 'internal' || team === 'public')) {
     verifyDesktopBundleSignatures(identity, team, entitlements)

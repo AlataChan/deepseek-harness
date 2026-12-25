@@ -183,7 +183,10 @@ export function createDarwinAssistSupervisorOps(
         return { ok: false, error: 'helper signature lacks designated requirement' }
       }
       if (mode === 'internal-adhoc') {
-        if (!/designated\s*=>\s*cdhash\s+H"[0-9a-f]+"/i.test(reqText)) {
+        const hasAdhocCdHash = /designated\s*=>\s*cdhash\s+H"[0-9a-f]+"/i.test(reqText)
+        const trustedLeafRe =
+          /designated\s*=>\s*identifier\s+"com\.octopus\.dsh\.assist-helper"\s+and\b[^\n]*\bcertificate\s+leaf\s*=\s*H"[0-9a-f]+"/i
+        if (!hasAdhocCdHash && !trustedLeafRe.test(reqText)) {
           return { ok: false, error: 'internal-adhoc helper lacks cdhash-bound designated requirement' }
         }
       } else {

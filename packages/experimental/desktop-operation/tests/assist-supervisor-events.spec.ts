@@ -465,6 +465,15 @@ describe('createDarwinAssistSupervisorOps, lazy default guards, and bounded sync
       ok: false,
       error: 'internal-adhoc helper lacks cdhash-bound designated requirement',
     })
+    expect(makeVerifier({
+      reqErr: 'designated => identifier "com.wrong.helper" and certificate leaf = H"e34ae497b96b54fda3640fac16b2d01c26aa83ff"',
+    }).verifyHelperSignature('/h', 'internal-adhoc')).toEqual({
+      ok: false,
+      error: 'internal-adhoc helper lacks cdhash-bound designated requirement',
+    })
+    expect(makeVerifier({
+      reqErr: 'designated => identifier "com.octopus.dsh.assist-helper" and certificate leaf = H"e34ae497b96b54fda3640fac16b2d01c26aa83ff"',
+    }).verifyHelperSignature('/h', 'internal-adhoc')).toEqual({ ok: true })
     expect(makeVerifier({ reqErr: validAdhocReq }).verifyHelperSignature('/h', 'internal-adhoc')).toEqual({ ok: true })
 
     // public-developer-id checks

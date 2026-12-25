@@ -51,10 +51,12 @@ it('prepares embedded addons and helpers while retaining the downloaded Node sig
 })
 
 describe('resolveLocalInternalCodesignIdentity', () => {
-  it('forces ad-hoc in CI/release, honors explicit override, and auto-detects only Octopus Local Dev', () => {
-    expect(resolveLocalInternalCodesignIdentity({ CI: 'true', OCTOPUS_LOCAL_CODESIGN_IDENTITY: 'Custom' })).toBe('-')
-    expect(resolveLocalInternalCodesignIdentity({ GITHUB_ACTIONS: 'true' })).toBe('-')
-    expect(resolveLocalInternalCodesignIdentity({ DSH_RELEASE_OPERATION: 'release' })).toBe('-')
+  it('defaults to portable ad-hoc, forces ad-hoc in CI/release, honors explicit override, and detects Octopus Local Dev only on opt-in', () => {
+    /* Default internal builds MUST stay portable ad-hoc so shared DMGs never embed a machine-local cert. */
+    expect(resolveLocalInternalCodesignIdentity({})).toBe('-')
+    expect(resolveLocalInternalCodesignIdentity({ CI: 'true', OCTOPUS_LOCAL_CODESIGN_IDENTITY: 'Custom' }, { optIn: true })).toBe('-')
+    expect(resolveLocalInternalCodesignIdentity({ GITHUB_ACTIONS: 'true', OCTOPUS_USE_LOCAL_CODESIGN: '1' })).toBe('-')
+    expect(resolveLocalInternalCodesignIdentity({ DSH_RELEASE_OPERATION: 'release' }, { optIn: true })).toBe('-')
     expect(native).not.toHaveBeenCalled()
 
     expect(resolveLocalInternalCodesignIdentity({ OCTOPUS_LOCAL_CODESIGN_IDENTITY: '  My Local Cert  ' })).toBe('My Local Cert')
@@ -62,25 +64,26 @@ describe('resolveLocalInternalCodesignIdentity', () => {
     expect(resolveLocalInternalCodesignIdentity({ OCTOPUS_LOCAL_CODESIGN_IDENTITY: '-' })).toBe('-')
     expect(native).not.toHaveBeenCalled()
 
-    /* Ignore arbitrary enterprise or unrelated certificates in Keychain. */
+    /* Ignore arbitrary enterprise or unrelated certificates in Keychain even when opted in. */
     native.mockReturnValue({
       status: 0,
       stdout: '  1) 33B144884DEBEA24BDEE18812AF979B735263B55 "s-hi.agent@7AEDD847.cas"\n     1 valid identities found\n',
       stderr: '',
     })
-    expect(resolveLocalInternalCodesignIdentity({})).toBe('-')
+    expect(resolveLocalInternalCodesignIdentity({}, { optIn: true })).toBe('-')
 
-    /* Auto-select exact Octopus Local Dev certificate when present. */
+    /* Auto-select exact Octopus Local Dev certificate when opted in via option or env. */
     native.mockReturnValue({
       status: 0,
       stdout: `  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "${DEFAULT_LOCAL_CODESIGN_CERT_NAME}"\n     1 valid identities found\n`,
       stderr: '',
     })
-    expect(resolveLocalInternalCodesignIdentity({})).toBe(DEFAULT_LOCAL_CODESIGN_CERT_NAME)
+    expect(resolveLocalInternalCodesignIdentity({}, { optIn: true })).toBe(DEFAULT_LOCAL_CODESIGN_CERT_NAME)
+    expect(resolveLocalInternalCodesignIdentity({ OCTOPUS_USE_LOCAL_CODESIGN: '1' })).toBe(DEFAULT_LOCAL_CODESIGN_CERT_NAME)
 
     /* Fall back cleanly if security fails. */
     native.mockReturnValue({ status: 1, stdout: '', stderr: 'keychain locked' })
-    expect(resolveLocalInternalCodesignIdentity({})).toBe('-')
+    expect(resolveLocalInternalCodesignIdentity({}, { optIn: true })).toBe('-')
   })
 })
 

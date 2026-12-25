@@ -16,7 +16,7 @@
 #
 # Prerequisites: built Tauri app, pnpm, node, create-dmg (brew install create-dmg)
 # Public mode requires preparation/readiness before credential import; signing never runs bundled code.
-# Usage: bash scripts/build-dmg.sh [--arch arm64|x64] [--cua-mode bundled|download-prep|excluded-baseline] [--prepare-only|--sign-prepared] [--assist-operator-readiness] [--app-bundle <path>] [--artifact-dir <path>] [--delta-meta-out <path>]
+# Usage: bash scripts/build-dmg.sh [--arch arm64|x64] [--cua-mode bundled|download-prep|excluded-baseline] [--prepare-only|--sign-prepared] [--assist-operator-readiness] [--local-cert] [--app-bundle <path>] [--artifact-dir <path>] [--delta-meta-out <path>]
 
 set -euo pipefail
 
@@ -28,6 +28,7 @@ PHASE_SET=0
 CUA_MODE="${DSH_DESKTOP_CUA_MODE:-bundled}"
 CUA_MODE_SET=0
 ASSIST_OPERATOR_READINESS=0
+USE_LOCAL_CERT=0
 ASSIST_PILOT_POLICY_EXPLICIT=0
 if [[ -n "${OCTOPUS_ASSIST_PILOT_POLICY+x}" && -n "${OCTOPUS_ASSIST_PILOT_POLICY}" ]]; then
   ASSIST_PILOT_POLICY="$OCTOPUS_ASSIST_PILOT_POLICY"
@@ -58,6 +59,9 @@ while [[ $# -gt 0 ]]; do
     --assist-operator-readiness)
       [[ "$ASSIST_OPERATOR_READINESS" == 0 ]] || { printf 'Duplicate --assist-operator-readiness flag\n' >&2; exit 1; }
       ASSIST_OPERATOR_READINESS=1; shift ;;
+    --local-cert)
+      [[ "$USE_LOCAL_CERT" == 0 ]] || { printf 'Duplicate --local-cert flag\n' >&2; exit 1; }
+      USE_LOCAL_CERT=1; shift ;;
     --app-bundle)
       [[ "$APP_BUNDLE_SET" == 0 ]] || { printf 'Duplicate --app-bundle argument\n' >&2; exit 1; }
       APP_BUNDLE_ARG="${2:?Missing --app-bundle value}"; APP_BUNDLE_SET=1; shift 2 ;;
@@ -86,6 +90,12 @@ BUILD_MODE="${DSH_DESKTOP_BUILD_MODE:-internal}"
 if [[ "$BUILD_MODE" == public && "$PHASE" == complete ]]; then
   printf 'Public builds require --prepare-only before importing credentials, then --sign-prepared.\n' >&2
   exit 1
+fi
+if [[ "$USE_LOCAL_CERT" == 1 ]]; then
+  if [[ "$BUILD_MODE" != internal || "$PHASE" != complete || "${CI:-}" == true || "${CI:-}" == 1 || "${GITHUB_ACTIONS:-}" == true || "${GITHUB_ACTIONS:-}" == 1 || -n "${DSH_RELEASE_OPERATION:-}" ]]; then
+    printf -- '--local-cert is strictly for local machine-only internal complete builds and cannot be used in public, CI, or release builds.\n' >&2
+    exit 1
+  fi
 fi
 if [[ "$ASSIST_OPERATOR_READINESS" == 1 ]]; then
   if [[ "$BUILD_MODE" != internal || "$ARCH" != arm64 || "$PHASE_SET" != 1 || "$PHASE" != prepare || "$CUA_MODE" == excluded-baseline ]]; then
@@ -147,6 +157,8 @@ if [[ "$CUA_MODE" == excluded-baseline ]]; then
   DMG_OUTPUT="$ARTIFACT_DIR/${APP_NAME}-excluded-baseline-${BUILD_MODE}-macos-${ARCH}.dmg"
 elif [[ "$BUILD_MODE" == public ]]; then
   DMG_OUTPUT="$ARTIFACT_DIR/${APP_NAME}-${RELEASE_VERSION}-macos-${ARCH}.dmg"
+elif [[ "$USE_LOCAL_CERT" == 1 ]]; then
+  DMG_OUTPUT="$ARTIFACT_DIR/${APP_NAME}-local-dev.dmg"
 else
   DMG_OUTPUT="$ARTIFACT_DIR/${APP_NAME}.dmg"
 fi
@@ -470,9 +482,17 @@ if [[ "$PHASE" == sign ]]; then
 else
   INTERNAL_SIGN_IDENTITY="-"
   if [[ "$BUILD_MODE" == internal && "$PHASE" == complete ]]; then
-    INTERNAL_SIGN_IDENTITY="$(node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --resolve-local-identity)"
-    if [[ "$INTERNAL_SIGN_IDENTITY" != "-" ]]; then
-      info "Using persistent local codesign identity ($INTERNAL_SIGN_IDENTITY) so macOS TCC permissions survive reinstalls"
+    if [[ "$USE_LOCAL_CERT" == 1 ]]; then
+      INTERNAL_SIGN_IDENTITY="$(node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --resolve-local-identity --opt-in)"
+      if [[ "$INTERNAL_SIGN_IDENTITY" == "-" ]]; then
+        fail "--local-cert requested, but \"Octopus Local Dev\" certificate is not installed. Run: bash scripts/setup-local-codesign-cert.sh"
+      fi
+      info "Using machine-local codesign identity ($INTERNAL_SIGN_IDENTITY) for local-dev DMG ($DMG_OUTPUT)"
+    else
+      INTERNAL_SIGN_IDENTITY="$(node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --resolve-local-identity)"
+      if [[ "$INTERNAL_SIGN_IDENTITY" != "-" ]]; then
+        info "Using explicit OCTOPUS_LOCAL_CODESIGN_IDENTITY ($INTERNAL_SIGN_IDENTITY)"
+      fi
     fi
   fi
   # The readiness check executes bundled code before a Developer ID key is imported.

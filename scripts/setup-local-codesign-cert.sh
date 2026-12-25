@@ -15,7 +15,7 @@ fi
 
 if /usr/bin/security find-identity -v -p codesigning | grep -Fq "\"$CERT_NAME\""; then
   echo "Persistent local codesign certificate \"$CERT_NAME\" is already installed and trusted."
-  echo "Future local scripts/build-dmg.sh runs will sign with \"$CERT_NAME\" automatically."
+  echo "Use \"bash scripts/install-local-dev.sh\" (~5s local install) or \"bash scripts/build-dmg.sh --local-cert\" while keeping dist/octopus_DSH.dmg portable for distribution."
   exit 0
 fi
 
@@ -74,4 +74,4 @@ if ! /usr/bin/security find-identity -v -p codesigning | grep -Fq "\"$CERT_NAME\
   exit 1
 fi
 
-echo "Done! \"$CERT_NAME\" is ready. Local scripts/build-dmg.sh runs will now use it automatically."
+echo "Done! \"$CERT_NAME\" is ready. Use \"bash scripts/install-local-dev.sh\" to install locally with persistent TCC permissions while keeping dist/octopus_DSH.dmg portable for distribution."
