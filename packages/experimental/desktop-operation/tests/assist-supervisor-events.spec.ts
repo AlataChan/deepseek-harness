@@ -1193,6 +1193,8 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
     fakeChild.emitLine({ event: 'step_guidance', label: 123, instruction: null })
     fakeChild.emitLine({ event: 'edit_outcome', ok: true, outcome: 'verified', outcomeCode: 0, controlIdentifier: 'field-1', detail: 'updated' })
     fakeChild.emitLine({ event: 'edit_outcome', ok: false })
+    fakeChild.emitLine({ event: 'turn_completed', sessionId: 's-1', turnSeq: 1, outcome: 'completed', verifiedEdits: 1, verifiedActions: 1, summary: 'note updated' })
+    fakeChild.emitLine({ event: 'turn_completed' })
 
     harness.advanceNow(50)
     fakeChild.emitLine({ event: 'heartbeat' })
@@ -1231,6 +1233,8 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
       { type: 'step_guidance', label: '', instruction: '' },
       { type: 'edit_outcome', ok: true, outcome: 'verified', outcomeCode: 0, controlIdentifier: 'field-1', detail: 'updated' },
       { type: 'edit_outcome', ok: false, controlIdentifier: '', detail: '' },
+      { type: 'turn_completed', sessionId: 's-1', turnSeq: 1, outcome: 'completed', verifiedEdits: 1, verifiedActions: 1, summary: 'note updated' },
+      { type: 'turn_completed', sessionId: '', turnSeq: 1, outcome: 'completed', verifiedEdits: 0, verifiedActions: 0, summary: '' },
       { type: 'worker_result', sessionId: 's-1', outcome: 'failed', verifiedEdits: 2, summary: 'stopped early', error: 'focus lost' },
     ])
     expect(harness.eventsOrder.at(-1)).toBe('status-end')

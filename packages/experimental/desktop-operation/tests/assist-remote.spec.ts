@@ -782,6 +782,8 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
     expect(applyAssistHostEventToRunView(s3, { type: 'step_guidance', label: '', instruction: '' })).toEqual(s3)
     expect(applyAssistHostEventToRunView(s3, { type: 'worker_result', sessionId: 'sess-9', outcome: 'done', verifiedEdits: 0, summary: 'ok' }).sessionId).toBe('sess-9')
     expect(applyAssistHostEventToRunView(s3, { type: 'worker_result', sessionId: '', outcome: 'done', verifiedEdits: 0, summary: 'ok' })).toEqual(s3)
+    expect(applyAssistHostEventToRunView(s3, { type: 'turn_completed', sessionId: 'sess-10', turnSeq: 1, outcome: 'completed', verifiedEdits: 1, verifiedActions: 1, summary: 'done' }).sessionId).toBe('sess-10')
+    expect(applyAssistHostEventToRunView(s3, { type: 'turn_completed', sessionId: '', turnSeq: 1, outcome: 'completed', verifiedEdits: 0, verifiedActions: 0, summary: '' })).toEqual(s3)
 
     await fiber.dispose()
   })
@@ -1042,6 +1044,158 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
       verifiedEdits: 0,
       summary: '',
       error: 'observation exceeded budget',
+    })
+
+    /* Multi-turn turn_completed populates lastCompletedRun even when user stops the floating bar without worker_result. */
+    let capturedOnEvent: ((ev: import('../src/assist-host.ts').DesktopAssistHostEvent) => void) | undefined
+    vi.spyOn(svc, 'launchTask').mockImplementationOnce(async (req) => {
+      capturedOnEvent = req.onEvent
+      return {
+        ok: true,
+        runId: 'run-multiturn-stop',
+        route: {
+          providerId: 'deepseek-official',
+          modelId: 'deepseek-flash',
+          canonicalEndpointUrl: 'https://api.deepseek.com/anthropic/v1/messages',
+          adapterId: 'llm-deepseek',
+          credentialRef: 'DEEPSEEK_API_KEY',
+          isLoopbackHttp: false,
+          routeDigest: 'abc',
+        },
+        supervisorPid: 1003,
+        helperPid: 1004,
+        helperPgid: 1003,
+        handshakeReady: Promise.resolve({ ok: true, sessionId: 'sess-mt-1' }),
+        result: Promise.resolve(undefined),
+        stop: async () => ({
+          confirmed: true,
+          removedRecord: true,
+          unpublishedQuiescent: true,
+          ambiguousHoldersDetected: false,
+          signalsSent: [],
+          reason: 'stopped',
+        }),
+        exited: Promise.resolve(0),
+      }
+    })
+    const mtRes = await svc.startInteractiveTask({
+      mode: 'edit',
+      taskText: 'Create note and write hello',
+      targetPid: 58265,
+      targetBundleId: 'com.apple.Notes',
+      targetSigningTeam: 'apple',
+      targetVersion: '4.13',
+      appDisplayName: 'Notes',
+      allowedDocuments: ['octopus-app://58265'],
+      preferTextOnly: true,
+      locale: 'zh',
+    })
+    expect(mtRes).toEqual({ ok: true, runId: 'run-multiturn-stop', sessionId: 'sess-mt-1' })
+    capturedOnEvent?.({
+      type: 'turn_completed',
+      sessionId: 'sess-mt-1',
+      turnSeq: 1,
+      outcome: 'completed',
+      verifiedEdits: 1,
+      verifiedActions: 1,
+      summary: '已新建备忘录并写入“我准备好了”。',
+    })
+    await Promise.resolve()
+    const mtSnap = svc.inspectSetup({ includeProbe: false })
+    expect(mtSnap.lastCompletedRun).toEqual({
+      runId: 'completed',
+      sessionId: 'sess-mt-1',
+      appDisplayName: 'Notes',
+      mode: 'edit',
+      outcome: 'completed',
+      verifiedEdits: 1,
+      summary: '已新建备忘录并写入“我准备好了”。',
+    })
+
+    capturedOnEvent?.({
+      type: 'turn_completed',
+      sessionId: '',
+      turnSeq: 2,
+      outcome: 'completed',
+      verifiedEdits: 1,
+      verifiedActions: 1,
+      summary: 'no-sid',
+    })
+    expect(svc.inspectSetup({ includeProbe: false }).lastCompletedRun).toEqual({
+      runId: 'completed',
+      appDisplayName: 'Notes',
+      mode: 'edit',
+      outcome: 'completed',
+      verifiedEdits: 1,
+      summary: 'no-sid',
+    })
+
+    capturedOnEvent?.({
+      type: 'worker_result',
+      sessionId: 'sess-mt-1',
+      outcome: 'error',
+      verifiedEdits: 0,
+      summary: '',
+      error: 'boom',
+    })
+    expect(svc.inspectSetup({ includeProbe: false }).lastCompletedRun?.error).toBe('boom')
+
+    /* Fallback launch.result branch with explicit sessionId and no error. */
+    vi.spyOn(svc, 'launchTask').mockResolvedValueOnce({
+      ok: true,
+      runId: 'run-explicit-sid',
+      route: {
+        providerId: 'deepseek-official',
+        modelId: 'deepseek-flash',
+        canonicalEndpointUrl: 'https://api.deepseek.com/anthropic/v1/messages',
+        adapterId: 'llm-deepseek',
+        credentialRef: 'DEEPSEEK_API_KEY',
+        isLoopbackHttp: false,
+        routeDigest: 'abc',
+      },
+      supervisorPid: 1005,
+      helperPid: 1006,
+      helperPgid: 1005,
+      handshakeReady: Promise.resolve({ ok: true, sessionId: 'sess-hs' }),
+      result: Promise.resolve({
+        sessionId: 'sess-explicit',
+        outcome: 'completed',
+        verifiedEdits: 1,
+        summary: 'done',
+      }),
+      stop: async () => ({
+        confirmed: true,
+        removedRecord: true,
+        unpublishedQuiescent: true,
+        ambiguousHoldersDetected: false,
+        signalsSent: [],
+        reason: 'stopped',
+      }),
+      exited: Promise.resolve(0),
+    })
+    const expRes = await svc.startInteractiveTask({
+      mode: 'edit',
+      taskText: 'Write note again',
+      targetPid: 58265,
+      targetBundleId: 'com.apple.Notes',
+      targetSigningTeam: 'apple',
+      targetVersion: '4.13',
+      appDisplayName: 'Notes',
+      allowedDocuments: ['octopus-app://58265'],
+      preferTextOnly: true,
+      locale: 'zh',
+    })
+    expect(expRes.ok).toBe(true)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(svc.inspectSetup({ includeProbe: false }).lastCompletedRun).toEqual({
+      runId: 'run-explicit-sid',
+      sessionId: 'sess-explicit',
+      appDisplayName: 'Notes',
+      mode: 'edit',
+      outcome: 'completed',
+      verifiedEdits: 1,
+      summary: 'done',
     })
   })
 })

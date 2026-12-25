@@ -1037,6 +1037,98 @@ int main(void) {
     );
     if (sheetOut != ASSIST_UI_VERIFY_TIMEOUT) { fprintf(stderr, "FAIL: sheet-spawning press verified (%d)\\n", (int)sheetOut); return 15; }
 
+    /* 9. Large list of 220 unidentified AXRows must cap at 16 in text-only mode and still reach trailing Note Body Text View + verify in-window-item-created without row-count growth! */
+    NSMutableArray *manyRows = [NSMutableArray array];
+    for (int r = 0; r < 220; r++) {
+      NSMutableDictionary *cellText = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"AXRole": @"AXStaticText",
+        @"AXValue": [NSString stringWithFormat:@"Private User Note %d", r],
+      }];
+      NSMutableDictionary *rowObj = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"AXRole": @"AXRow",
+        @"AXEnabled": @YES,
+        @"AXSelected": @NO,
+        @"AXChildren": @[cellText],
+      }];
+      [manyRows addObject:rowObj];
+    }
+    NSMutableDictionary *noteBody = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"AXRole": @"AXTextArea",
+      @"AXIdentifier": @"Note Body Text View",
+      @"AXEnabled": @YES,
+      @"AXValue": @"Existing user note content",
+      @"_settable:AXValue": @YES,
+    }];
+    NSMutableDictionary *newNoteBtn = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"AXRole": @"AXButton",
+      @"AXIdentifier": @"new-note-inwin",
+      @"AXTitle": @"New Note",
+      @"AXEnabled": @YES,
+      @"_onPress": ^(NSMutableDictionary *selfDict) {
+        (void)selfDict;
+        noteBody[@"AXValue"] = @"\\n";
+      },
+    }];
+    NSMutableDictionary *stuckBtn = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"AXRole": @"AXButton",
+      @"AXIdentifier": @"stuck-note-inwin",
+      @"AXTitle": @"Stuck Note",
+      @"AXEnabled": @YES,
+      @"_onPress": ^(NSMutableDictionary *selfDict) { (void)selfDict; },
+    }];
+    NSMutableDictionary *bigList = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"AXRole": @"AXTable",
+      @"AXChildren": manyRows,
+    }];
+    NSMutableDictionary *bigWin = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"AXRole": @"AXWindow",
+      @"AXSubrole": @"AXStandardWindow",
+      @"AXTitle": @"All iCloud – 220 notes",
+      @"AXDocument": @"file:///tmp/notes.db",
+      @"AXChildren": @[bigList, noteBody, newNoteBtn, stuckBtn],
+    }];
+    g_mock_app = [NSMutableDictionary dictionaryWithDictionary:@{ @"AXWindows": @[bigWin] }];
+    const char *editRoles[] = { "AXTextArea" };
+    const char *editIds[] = { NULL };
+    char *bigJson = assist_collect_app_controls_scoped_visual_p2_json(
+      4242, 1000, 400, true, false, true, 0, allowedDocs, 1, editRoles, editIds, 1, NULL, 0, &secReads
+    );
+    NSString *bigStr = [NSString stringWithUTF8String:bigJson];
+    free(bigJson);
+    if ([bigStr containsString:@"Private User Note"]) { fprintf(stderr, "FAIL: leaked unidentified row child text\\n"); return 16; }
+    NSDictionary *bigObs = [NSJSONSerialization JSONObjectWithData:[bigStr dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    NSArray *bigCtrls = bigObs[@"windows"][0][@"controls"];
+    int unidRows = 0;
+    NSDictionary *foundBody = nil;
+    NSDictionary *foundNewBtn = nil;
+    NSDictionary *foundStuckBtn = nil;
+    for (NSDictionary *c in bigCtrls) {
+      if ([c[@"role"] isEqualToString:@"AXRow"] && [(NSString *)c[@"identifier"] length] == 0) unidRows++;
+      if ([c[@"identifier"] isEqualToString:@"Note Body Text View"]) foundBody = c;
+      if ([c[@"identifier"] isEqualToString:@"new-note-inwin"]) foundNewBtn = c;
+      if ([c[@"identifier"] isEqualToString:@"stuck-note-inwin"]) foundStuckBtn = c;
+    }
+    if (unidRows != 16) { fprintf(stderr, "FAIL: expected 16 capped unidentified rows, got %d\\n", unidRows); return 17; }
+    if (foundBody == nil || ![foundBody[@"editable"] boolValue] || foundBody[@"elementToken"] == nil) {
+      fprintf(stderr, "FAIL: trailing Note Body Text View missing or non-editable\\n"); return 18;
+    }
+    /* Stuck button leaves Note Body Text View non-empty -> MUST time out! */
+    AssistUiActionOutcome stuckOut = assist_execute_ui_action_with_token(
+      4242, [(NSString *)foundStuckBtn[@"elementToken"] UTF8String], "stuck-note-inwin", "Stuck Note", 0,
+      "All iCloud – 220 notes", "file:///tmp/notes.db",
+      ASSIST_UI_ACTION_PRESS, false, false, ASSIST_UI_EFFECT_IN_WINDOW_ITEM_CREATED, "Note Body Text View",
+      allowedDocs, 1, 1, 0, true, 0, 500, 120, detail, sizeof(detail)
+    );
+    if (stuckOut != ASSIST_UI_VERIFY_TIMEOUT) { fprintf(stderr, "FAIL: stuck in-window-item-created did not timeout (%d)\\n", (int)stuckOut); return 19; }
+    /* New Note button clears Note Body Text View without changing row count -> MUST verify! */
+    AssistUiActionOutcome newNoteOut = assist_execute_ui_action_with_token(
+      4242, [(NSString *)foundNewBtn[@"elementToken"] UTF8String], "new-note-inwin", "New Note", 0,
+      "All iCloud – 220 notes", "file:///tmp/notes.db",
+      ASSIST_UI_ACTION_PRESS, false, false, ASSIST_UI_EFFECT_IN_WINDOW_ITEM_CREATED, "Note Body Text View",
+      allowedDocs, 1, 1, 0, true, 0, 500, 300, detail, sizeof(detail)
+    );
+    if (newNoteOut != ASSIST_UI_VERIFIED) { fprintf(stderr, "FAIL: in-window-item-created did not verify (%d: %s)\\n", (int)newNoteOut, detail); return 20; }
+
     printf("P2C_NATIVE_PROBE_OK\\n");
     return 0;
   }

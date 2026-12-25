@@ -236,6 +236,15 @@ export type DesktopAssistHostEvent =
     readonly detail: string
   }
   | {
+    readonly type: 'turn_completed'
+    readonly sessionId: string
+    readonly turnSeq: number
+    readonly outcome: string
+    readonly verifiedEdits: number
+    readonly verifiedActions: number
+    readonly summary: string
+  }
+  | {
     readonly type: 'worker_result'
     readonly sessionId: string
     readonly outcome: string
@@ -3671,6 +3680,17 @@ export class DesktopAssistService {
                 controlIdentifier: typeof ev.controlIdentifier === 'string' ? ev.controlIdentifier : '',
                 detail: typeof ev.detail === 'string' ? ev.detail : '',
               })
+            } else if (ev.type === 'turn_completed') {
+              if (isStatusTerminal() || !helperPublishedSeen || !handshakeSeen || nativeStopSeen) return
+              request.onEvent?.({
+                type: 'turn_completed',
+                sessionId: typeof ev.sessionId === 'string' && ev.sessionId.length > 0 ? ev.sessionId : boundSessionId,
+                turnSeq: typeof ev.turnSeq === 'number' ? ev.turnSeq : 1,
+                outcome: typeof ev.outcome === 'string' ? ev.outcome : 'completed',
+                verifiedEdits: typeof ev.verifiedEdits === 'number' ? ev.verifiedEdits : 0,
+                verifiedActions: typeof ev.verifiedActions === 'number' ? ev.verifiedActions : 0,
+                summary: typeof ev.summary === 'string' ? ev.summary : '',
+              })
             } else if (ev.type === 'worker_result') {
               if (linkageViolatedError !== undefined || supervisorErrorSeen) return
               if (terminalResultReceived || terminalResultSettled) {
@@ -3835,9 +3855,8 @@ export class DesktopAssistService {
         void exited.then((code) => {
           abortAllBarTranscriptions()
           const trimmedErr = supervisorStderrTail.trim()
-          const msg = trimmedErr.length > 0
-            ? trimmedErr
-            : `Supervisor exited with code ${String(code)} before helper handshake completed`
+          const baseMsg = `Supervisor exited with code ${String(code)} before helper handshake completed`
+          const msg = trimmedErr.length > 0 ? `${baseMsg}: ${trimmedErr}` : baseMsg
           finishPub({ ok: false, reason: msg })
           settleHandshakeReady({ ok: false, error: msg })
           if (terminalResult === undefined && !nativeStopSeen && code !== 0) {
@@ -4609,7 +4628,7 @@ export class DesktopAssistService {
         if (this.activeRunView !== undefined) {
           this.activeRunView = applyAssistHostEventToRunView(this.activeRunView, ev)
         }
-        if (ev.type === 'worker_result') {
+        if (ev.type === 'worker_result' || ev.type === 'turn_completed') {
           this.lastCompletedRun = {
             runId: this.activeRunView?.runId ?? 'completed',
             ...(ev.sessionId.length > 0 ? { sessionId: ev.sessionId } : {}),
@@ -4618,7 +4637,7 @@ export class DesktopAssistService {
             outcome: ev.outcome,
             verifiedEdits: ev.verifiedEdits,
             summary: ev.summary,
-            ...(ev.error === undefined ? {} : { error: ev.error }),
+            ...(ev.type === 'worker_result' && ev.error !== undefined ? { error: ev.error } : {}),
           }
         }
       },
@@ -5413,7 +5432,7 @@ export function applyAssistHostEventToRunView(
     const text = ev.instruction.trim() || ev.label.trim()
     return text.length > 0 ? { ...cur, lastGuidance: text } : cur
   }
-  if (ev.type === 'worker_result' && ev.sessionId.length > 0) {
+  if ((ev.type === 'worker_result' || ev.type === 'turn_completed') && ev.sessionId.length > 0) {
     return { ...cur, sessionId: ev.sessionId }
   }
   return cur

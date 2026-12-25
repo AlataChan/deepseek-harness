@@ -468,6 +468,44 @@ do {
     "missing LaunchConfig cap must stay text-only"
   )
 
+  assertTrue(
+    CaptureMask.validateObserveAppRequest(
+      reqObj: parseJsonObj(#"{"op":"observe_app","requestId":1}"#),
+      launchMaxCropBytes: nil,
+      launchMaxCropPixels: nil,
+      effectiveImagePolicy: "text-only"
+    ) == .textOnly,
+    "multiplexed requestId on text-only observe_app must succeed"
+  )
+  assertTrue(
+    CaptureMask.validateObserveAppRequest(
+      reqObj: parseJsonObj(#"{"op":"observe_app","requestId":42,"imageLimits":{"maxCropBytes":65536,"maxCropPixels":65536}}"#),
+      launchMaxCropBytes: 524288,
+      launchMaxCropPixels: 1048576,
+      effectiveImagePolicy: "masked"
+    ) == .captureAllowed(limits: .init(maxCropBytes: 65536, maxCropPixels: 65536)),
+    "multiplexed requestId with narrowing imageLimits must succeed"
+  )
+  for badReqIdJson in [
+    #"{"op":"observe_app","requestId":"1"}"#,
+    #"{"op":"observe_app","requestId":0}"#,
+    #"{"op":"observe_app","requestId":-1}"#,
+    #"{"op":"observe_app","requestId":1.5}"#,
+    #"{"op":"observe_app","requestId":true}"#,
+  ] {
+    let dBadReq = CaptureMask.validateObserveAppRequest(
+      reqObj: parseJsonObj(badReqIdJson),
+      launchMaxCropBytes: 524288,
+      launchMaxCropPixels: 1048576,
+      effectiveImagePolicy: "text-only"
+    )
+    if case .rejectForbidden = dBadReq {
+      /* expected */
+    } else {
+      fail("invalid requestId payload was not rejected: \(badReqIdJson)")
+    }
+  }
+
   for forbiddenKey in ["path", "imagePath", "filePath", "windowId", "windowIndex", "target", "cropRect", "reuseView", "attachmentId"] {
     let dForbidden = CaptureMask.validateObserveAppRequest(
       reqObj: parseJsonObj("{\"op\":\"observe_app\",\"\(forbiddenKey)\":\"x\"}"),
@@ -1250,6 +1288,7 @@ enum { kAXErrorSuccess = 0, kAXErrorAttributeUnsupported = 1, kAXErrorNoValue = 
 #define kAXWindowsAttribute CFSTR("windows")
 #define kAXMinimizedAttribute CFSTR("minimized")
 #define kAXDocumentAttribute CFSTR("doc")
+#define kAXMenuBarAttribute CFSTR("menubar")
 #define AXUIElementGetTypeID CFDictionaryGetTypeID
 
 typedef struct {

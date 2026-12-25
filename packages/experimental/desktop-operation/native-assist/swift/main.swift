@@ -2012,7 +2012,7 @@ func runHighlightWindow(pid: Int32, windowId: UInt32, durationMs: Int32) -> Neve
   exit(0)
 }
 
-func runSelfTestCaptureMask() {
+func runSelfTestCaptureMask() -> Bool {
   MacOSCompat.logStartupSummary()
   let maskRes = CaptureMask.runSelfTestMaskAlignment()
   let fitPlacement = DrawGeometry.placeHighlight(
@@ -2025,8 +2025,38 @@ func runSelfTestCaptureMask() {
     targetRect: CGRect(x: 10, y: 10, width: 70, height: 30),
     labelSize: CGSize(width: 140, height: 36)
   )
+  let obsTextWithReqId = CaptureMask.validateObserveAppRequest(
+    reqObj: ["op": "observe_app", "requestId": 1],
+    launchMaxCropBytes: nil,
+    launchMaxCropPixels: nil,
+    effectiveImagePolicy: "text-only"
+  )
+  let obsMaskedWithReqId = CaptureMask.validateObserveAppRequest(
+    reqObj: ["op": "observe_app", "requestId": 2, "imageLimits": ["maxCropBytes": 65536, "maxCropPixels": 65536]],
+    launchMaxCropBytes: 524288,
+    launchMaxCropPixels: 1048576,
+    effectiveImagePolicy: "masked"
+  )
+  let obsForbiddenWithReqId = CaptureMask.validateObserveAppRequest(
+    reqObj: ["op": "observe_app", "requestId": 1, "windowId": 9],
+    launchMaxCropBytes: nil,
+    launchMaxCropPixels: nil,
+    effectiveImagePolicy: "text-only"
+  )
+  let obsBadReqId = CaptureMask.validateObserveAppRequest(
+    reqObj: ["op": "observe_app", "requestId": "bad"],
+    launchMaxCropBytes: nil,
+    launchMaxCropPixels: nil,
+    effectiveImagePolicy: "text-only"
+  )
+  let observeRequestWireOk = (obsTextWithReqId == .textOnly)
+    && (obsMaskedWithReqId == .captureAllowed(limits: .init(maxCropBytes: 65536, maxCropPixels: 65536)))
+    && (obsForbiddenWithReqId == .rejectForbidden(error: "forbidden_observe_app_parameter"))
+    && (obsBadReqId == .rejectForbidden(error: "forbidden_observe_app_parameter"))
+  let allOk = maskRes.ok && fitPlacement.fits && !fitPlacement.fallbackToText && !tightPlacement.fits && tightPlacement.fallbackToText && observeRequestWireOk
   emitJSON([
-    "ok": maskRes.ok && fitPlacement.fits && !fitPlacement.fallbackToText && !tightPlacement.fits && tightPlacement.fallbackToText,
+    "ok": allOk,
+    "observeRequestWireOk": observeRequestWireOk,
     "maskAlignment": [
       "ok": maskRes.ok,
       "maskedCount": maskRes.maskedCount,
@@ -2042,6 +2072,7 @@ func runSelfTestCaptureMask() {
       "tightFallback": tightPlacement.fallbackToText,
     ],
   ])
+  return allOk
 }
 
 @MainActor
@@ -4368,7 +4399,20 @@ func runServe(configPath: String) {
         #endif
       case "turn_completed":
         let completedSeq = (reqObj["turnSeq"] as? Int) ?? 1
+        let outcomeStr = (reqObj["outcome"] as? String) ?? "completed"
+        let verifiedEditsVal = (reqObj["verifiedEdits"] as? Int) ?? 0
+        let verifiedActionsVal = (reqObj["verifiedActions"] as? Int) ?? 0
+        let summaryStr = (reqObj["summary"] as? String) ?? ""
         let speakText = (reqObj["speakText"] as? String) ?? ""
+        emitJSON([
+          "event": "turn_completed",
+          "sessionId": expectedSessionIdVal,
+          "turnSeq": completedSeq,
+          "outcome": outcomeStr,
+          "verifiedEdits": verifiedEditsVal,
+          "verifiedActions": verifiedActionsVal,
+          "summary": String(summaryStr.prefix(400)),
+        ])
         onTurnCompleted(completedSeq, speakText)
         respObj = ["ok": true, "turnSeq": completedSeq]
       case "turn_settled":
@@ -5183,8 +5227,7 @@ if argv.contains("--highlight-window") {
 }
 
 if argv.contains("--self-test-capture-mask") {
-  runSelfTestCaptureMask()
-  exit(0)
+  exit(runSelfTestCaptureMask() ? 0 : 1)
 }
 
 if argv.contains("--recovery-check") {

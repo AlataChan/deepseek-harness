@@ -1164,7 +1164,7 @@ typedef struct {
   CGRect bounds;
 } AssistObservedWindowEntry;
 
-#define MAX_OBSERVED_CONTROLS 256
+#define MAX_OBSERVED_CONTROLS 1024
 #define MAX_OBSERVED_WINDOWS 64
 static pthread_mutex_t g_obs_registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 static AssistObservedControlEntry g_obs_registry[MAX_OBSERVED_CONTROLS];
@@ -1521,6 +1521,7 @@ typedef struct {
   bool missing_mask_geometry;
   bool has_sheets_or_overlays;
   int nodes_visited;
+  int unidentified_rows_emitted;
   CGRect window_bounds;
 } AssistWindowVisualAudit;
 
@@ -1689,7 +1690,10 @@ static void collect_controls_recursive_impl(
     audit->enumeration_complete = false;
     return;
   }
-  if (depth > 16 || (int)controls.count >= max_nodes || audit->nodes_visited >= max_nodes) {
+  int max_visited_nodes = collect_visual_audit
+    ? max_nodes
+    : ((max_nodes > 0 && max_nodes < 16384 / 16) ? (max_nodes * 16) : 16384);
+  if (depth > 16 || (int)controls.count >= max_nodes || audit->nodes_visited >= max_visited_nodes) {
     audit->enumeration_complete = false;
     return;
   }
@@ -1874,6 +1878,15 @@ static void collect_controls_recursive_impl(
        so user note/document titles never leak into observe_app. */
     bool row_or_tab = is_row_or_tab_control(role, inside_tab_group);
     bool allow_row_or_tab_label = row_or_tab && is_identifier_in_list(identifier, ui_allowed_identifiers, ui_allowed_identifiers_count);
+    bool is_unidentified_list_row = ([role isEqualToString:@"AXRow"] || [role isEqualToString:@"AXOutlineRow"])
+      && identifier.length == 0
+      && !allow_row_or_tab_label;
+    if (is_unidentified_list_row && !collect_visual_audit) {
+      if (audit->unidentified_rows_emitted >= 16) {
+        return;
+      }
+      audit->unidentified_rows_emitted++;
+    }
     NSString *static_label = nil;
     if (!row_or_tab || allow_row_or_tab_label) {
       CFTypeRef title_ui_ref = NULL;
@@ -2042,6 +2055,9 @@ static void collect_controls_recursive_impl(
       entry[@"editRevision"] = observed_edit_revision;
     }
     [controls addObject:entry];
+    if (is_unidentified_list_row && !collect_visual_audit) {
+      return;
+    }
   } else if (!is_known_container_role(role)) {
     /* Unclassified role -> never disclose pixels from a window containing unknown elements. */
     audit->unknown_child_encountered = true;
@@ -2065,7 +2081,7 @@ static void collect_controls_recursive_impl(
         || [role isEqualToString:@"AXList"];
       bool child_inside_tab_group = [role isEqualToString:@"AXTabGroup"];
       for (CFIndex i = 0; i < cnt; i++) {
-        if ((int)controls.count >= max_nodes || audit->nodes_visited >= max_nodes) {
+        if ((int)controls.count >= max_nodes || audit->nodes_visited >= max_visited_nodes) {
           audit->enumeration_complete = false;
           break;
         }
@@ -3702,36 +3718,13 @@ static bool read_selectable_state(AXUIElementRef control, NSString *role, bool *
   return false;
 }
 
-static size_t ax_window_count_rows(AXUIElementRef root, int depth) {
-  if (root == NULL || depth > 14) return 0;
-  size_t count = 0;
-  NSString *role = ax_copy_string(root, kAXRoleAttribute) ?: @"";
-  if ([role isEqualToString:@"AXRow"] || [role isEqualToString:@"AXOutlineRow"]) {
-    count += 1;
-  }
-  CFTypeRef kids_ref = NULL;
-  if (AXUIElementCopyAttributeValue(root, kAXChildrenAttribute, &kids_ref) == kAXErrorSuccess
-      && kids_ref != NULL
-      && CFGetTypeID(kids_ref) == CFArrayGetTypeID()) {
-    CFArrayRef kids = (CFArrayRef)kids_ref;
-    CFIndex n = CFArrayGetCount(kids);
-    for (CFIndex i = 0; i < n; i++) {
-      AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(kids, i);
-      count += ax_window_count_rows(child, depth + 1);
-      if (count >= 10000) break;
-    }
-    CFRelease(kids_ref);
-  }
-  return count;
-}
-
 static bool ax_window_editable_target_is_empty(
   AXUIElementRef root,
   NSString *target_id,
   int depth,
   bool *out_found
 ) {
-  if (root == NULL || target_id.length == 0 || depth > 14) return false;
+  if (root == NULL || target_id.length == 0 || depth > 16) return false;
   NSString *ident = ax_copy_string(root, kAXIdentifierAttribute) ?: @"";
   if ([ident isEqualToString:target_id]) {
     NSString *role = ax_copy_string(root, kAXRoleAttribute) ?: @"";
@@ -3741,7 +3734,9 @@ static bool ax_window_editable_target_is_empty(
       if (out_found != NULL) *out_found = true;
       AXError val_err = kAXErrorSuccess;
       NSString *val = ax_copy_string_strict(root, kAXValueAttribute, &val_err);
-      return (val_err == kAXErrorSuccess && val != nil && val.length == 0);
+      return (val_err == kAXErrorSuccess
+        && val != nil
+        && [val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length == 0);
     }
   }
   CFTypeRef kids_ref = NULL;
@@ -3988,8 +3983,6 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
     NSSet<NSNumber *> *pre_all_window_ids = nil;
     size_t pre_all_window_count = 0;
     bool pre_win_fullscreen = false;
-    size_t pre_row_count = 0;
-    bool pre_target_empty = false;
     NSString *target_id_ns = (expected_target_identifier != NULL && expected_target_identifier[0] != '\0')
       ? [NSString stringWithUTF8String:expected_target_identifier]
       : @"";
@@ -4123,9 +4116,6 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
           outcome = ASSIST_UI_REFUSED_PRECONDITION;
           goto cleanup;
         }
-        pre_row_count = ax_window_count_rows(win, 0);
-        bool pre_found = false;
-        pre_target_empty = ax_window_editable_target_is_empty(win, target_id_ns, 0, &pre_found);
       }
     } else {
       CFRelease(control);
@@ -4275,10 +4265,9 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
             outcome = ASSIST_UI_VERIFY_TIMEOUT;
             break;
           }
-          size_t post_row_count = ax_window_count_rows(win, 0);
           bool post_found = false;
           bool post_target_empty = ax_window_editable_target_is_empty(win, target_id_ns, 0, &post_found);
-          if (post_found && post_target_empty && (post_row_count > pre_row_count || pre_target_empty)) {
+          if (post_found && post_target_empty) {
             verified = true;
             snprintf(out_detail, out_detail_len, "in-window item creation verified with empty editable target");
             break;

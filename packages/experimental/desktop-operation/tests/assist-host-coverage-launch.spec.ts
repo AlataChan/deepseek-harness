@@ -57,6 +57,8 @@ const SENTINEL_SOCK_RE = /^\/tmp\/octs-[0-9a-f]{14}\.s$/
 
 interface FakeSupervisorChild {
   readonly proc: ChildProcess
+  readonly stdout: PassThrough
+  readonly stderr: PassThrough
   readonly controlStream: PassThrough
   readonly statusStream: PassThrough
   readonly killSignals: string[]
@@ -167,6 +169,8 @@ vi.mock('node:child_process', async (importOriginal) => {
     }
     return {
       proc,
+      stdout,
+      stderr,
       controlStream,
       statusStream,
       killSignals,
@@ -1124,6 +1128,8 @@ describe('DesktopAssistService.launchTask native uint64 event & relay protocol m
     child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: '110', revocationSeq: 0 })
     child.emitStatus({ type: 'control_event', action: 'observer_pause', monotonicNs: '120', revocationSeq: 1 })
     child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: '130', revocationSeq: 2 })
+    child.emitStatus({ type: 'turn_completed', sessionId: boundSessionId, turnSeq: 1, outcome: 'completed', verifiedEdits: 1, verifiedActions: 1, summary: 'turn 1 ok' })
+    child.emitStatus({ type: 'turn_completed' })
 
     // 4. worker_result with explicit error string (arrives before any stop)
     child.emitStatus({
@@ -1160,6 +1166,7 @@ describe('DesktopAssistService.launchTask native uint64 event & relay protocol m
     child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: '999', revocationSeq: 9 })
     child.emitStatus({ type: 'step_guidance', label: 'dropped', instruction: 'dropped' })
     child.emitStatus({ type: 'edit_outcome', ok: true, controlIdentifier: 'dropped', detail: 'dropped' })
+    child.emitStatus({ type: 'turn_completed', sessionId: boundSessionId, turnSeq: 2, outcome: 'completed', verifiedEdits: 0, verifiedActions: 0, summary: 'dropped' })
     child.emitStatus({ type: 'worker_result', sessionId: boundSessionId, outcome: 'dropped' })
     child.emitStatus({ type: 'helper_published', helperPid: SYNTH_HELPER_PID, helperPgid: SYNTH_HELPER_PID })
 
@@ -1175,6 +1182,8 @@ describe('DesktopAssistService.launchTask native uint64 event & relay protocol m
       'control_event',
       'control_event',
       'control_event',
+      'turn_completed',
+      'turn_completed',
       'worker_result',
     ])
     const actions = events
@@ -1891,5 +1900,117 @@ describe('DesktopAssistService.launchTask native uint64 event & relay protocol m
     if (!launched5.ok) return
     const stop5 = await launched5.stop()
     expect(stop5.confirmed).toBe(false)
+  })
+
+  it('synthesizes error terminalResult with sanitized stderr tail on abnormal exit before and after handshake', async () => {
+    // 1. Post-handshake abnormal non-zero exit with stdout + stderr tail synthesizes error terminalResult bound to sessionId
+    const baseDir1 = await makeTempDir('assist-stderr-post-')
+    const fixture1 = await createSealedFixture(baseDir1)
+    const td1 = makeInMemoryTeardownOps(fixture1.sealedNodePath, fixture1.sealedHelperPath)
+    const shell1 = createFakeShellChannel()
+    const svc1 = makeService(fixture1, td1.ops, {}, { shellLivenessChannel: shell1 })
+    let launchMsg1: Record<string, unknown> | undefined
+    mockState.spawnHandler = (_cmd, _args, _opts, c) => {
+      void c.waitForLaunchMessage().then((msg) => {
+        launchMsg1 = msg
+        c.emitStatus({
+          type: 'helper_published',
+          helperPid: SYNTH_HELPER_PID,
+          helperPgid: SYNTH_HELPER_PID,
+          helperPath: fixture1.sealedHelperPath,
+        })
+      })
+    }
+    const launched1 = await svc1.launchTask(makeLaunchRequest(fixture1.allowedDoc))
+    expect(launched1.ok).toBe(true)
+    if (!launched1.ok) return
+    const ticketId1 = String((launchMsg1!.helperConfig as Record<string, unknown>).ticketId)
+    const boundSessionId1 = `sess_${ticketId1}`
+    const child1 = getLastSupervisorChild(fixture1.sealedHelperPath)
+    child1.emitStatus({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
+    child1.emitStatus({
+      type: 'handshake_ready',
+      ticketId: ticketId1,
+      sessionId: boundSessionId1,
+      workerPid: SYNTH_WORKER_PID,
+    })
+    expect((await launched1.handshakeReady).ok).toBe(true)
+    child1.stdout.write('drained stdout\n')
+    child1.stderr.write(`fatal worker${String.fromCharCode(7)}crash\n`)
+    await Promise.resolve()
+    child1.emitExit(2)
+    expect(await launched1.result).toEqual({
+      sessionId: boundSessionId1,
+      outcome: 'error',
+      verifiedEdits: 0,
+      summary: '',
+      error: 'fatal worker crash',
+    })
+    await launched1.stop()
+
+    // 2. Pre-handshake abnormal non-zero exit with empty stderr falls back to exit-code message without sessionId
+    const baseDir2 = await makeTempDir('assist-stderr-pre-empty-')
+    const fixture2 = await createSealedFixture(baseDir2)
+    const td2 = makeInMemoryTeardownOps(fixture2.sealedNodePath, fixture2.sealedHelperPath)
+    const svc2 = makeService(fixture2, td2.ops, {}, { shellLivenessChannel: createFakeShellChannel() })
+    mockState.spawnHandler = (_cmd, _args, _opts, c) => {
+      void c.waitForLaunchMessage().then(() => {
+        c.emitStatus({
+          type: 'helper_published',
+          helperPid: SYNTH_HELPER_PID,
+          helperPgid: SYNTH_HELPER_PID,
+          helperPath: fixture2.sealedHelperPath,
+        })
+      })
+    }
+    const launched2 = await svc2.launchTask(makeLaunchRequest(fixture2.allowedDoc))
+    expect(launched2.ok).toBe(true)
+    if (!launched2.ok) return
+    getLastSupervisorChild(fixture2.sealedHelperPath).emitExit(3)
+    expect(await launched2.handshakeReady).toEqual({
+      ok: false,
+      error: 'Supervisor exited with code 3 before helper handshake completed',
+    })
+    expect(await launched2.result).toEqual({
+      outcome: 'error',
+      verifiedEdits: 0,
+      summary: '',
+      error: 'Assistance process exited with code 3',
+    })
+    await launched2.stop()
+
+    // 3. Pre-handshake abnormal non-zero exit with non-empty stderr appends sanitized stderr tail to handshakeReady error
+    const baseDir3 = await makeTempDir('assist-stderr-pre-tail-')
+    const fixture3 = await createSealedFixture(baseDir3)
+    const td3 = makeInMemoryTeardownOps(fixture3.sealedNodePath, fixture3.sealedHelperPath)
+    const svc3 = makeService(fixture3, td3.ops, {}, { shellLivenessChannel: createFakeShellChannel() })
+    mockState.spawnHandler = (_cmd, _args, _opts, c) => {
+      void c.waitForLaunchMessage().then(() => {
+        c.emitStatus({
+          type: 'helper_published',
+          helperPid: SYNTH_HELPER_PID,
+          helperPgid: SYNTH_HELPER_PID,
+          helperPath: fixture3.sealedHelperPath,
+        })
+      })
+    }
+    const launched3 = await svc3.launchTask(makeLaunchRequest(fixture3.allowedDoc))
+    expect(launched3.ok).toBe(true)
+    if (!launched3.ok) return
+    const child3 = getLastSupervisorChild(fixture3.sealedHelperPath)
+    child3.stderr.write('early crash')
+    await Promise.resolve()
+    child3.emitExit(4)
+    expect(await launched3.handshakeReady).toEqual({
+      ok: false,
+      error: 'Supervisor exited with code 4 before helper handshake completed: early crash',
+    })
+    expect(await launched3.result).toEqual({
+      outcome: 'error',
+      verifiedEdits: 0,
+      summary: '',
+      error: 'early crash',
+    })
+    await launched3.stop()
   })
 })

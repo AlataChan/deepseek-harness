@@ -24,7 +24,7 @@ enum CaptureMask {
   static let minVisualCuePoints = 16.0
 
   private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-  private static let allowedObserveAppKeys: Set<String> = ["op", "imageLimits"]
+  private static let allowedObserveAppKeys: Set<String> = ["op", "imageLimits", "requestId"]
   private static let allowedImageLimitsKeys: Set<String> = ["maxCropBytes", "maxCropPixels"]
 
   struct EffectiveLaunchImagePolicy: Equatable, Sendable {
@@ -342,6 +342,10 @@ enum CaptureMask {
       if !allowedObserveAppKeys.contains(key) {
         return .rejectForbidden(error: "forbidden_observe_app_parameter")
       }
+    }
+    if let rawReqId = reqObj["requestId"],
+       parseStrictPositiveInt(rawReqId, upperBound: Int.max) == nil {
+      return .rejectForbidden(error: "forbidden_observe_app_parameter")
     }
     guard effectiveImagePolicy == "masked" else {
       return .textOnly

@@ -1461,7 +1461,7 @@ export async function executeAssistSupervisorCli(
                 ...(typeof ev.code === 'string' ? { code: ev.code } : {}),
                 reason: typeof ev.error === 'string' ? ev.error : 'worker initialization failed',
               })
-            } else if (ev.event === 'step_guidance' || ev.event === 'edit_outcome' || ev.event === 'worker_result') {
+            } else if (ev.event === 'step_guidance' || ev.event === 'edit_outcome' || ev.event === 'turn_completed' || ev.event === 'worker_result') {
               if (nativeStopEmitted) {
                 initiateTerminalStop(currentLaunch, {
                   type: 'error',
@@ -1491,6 +1491,16 @@ export async function executeAssistSupervisorCli(
                   ...(typeof ev.outcomeCode === 'number' ? { outcomeCode: ev.outcomeCode } : {}),
                   controlIdentifier: typeof ev.controlIdentifier === 'string' ? ev.controlIdentifier : '',
                   detail: typeof ev.detail === 'string' ? ev.detail : '',
+                })
+              } else if (ev.event === 'turn_completed') {
+                emitStatus({
+                  type: 'turn_completed',
+                  sessionId: typeof ev.sessionId === 'string' ? ev.sessionId : '',
+                  turnSeq: typeof ev.turnSeq === 'number' ? ev.turnSeq : 1,
+                  outcome: typeof ev.outcome === 'string' ? ev.outcome : 'completed',
+                  verifiedEdits: typeof ev.verifiedEdits === 'number' ? ev.verifiedEdits : 0,
+                  verifiedActions: typeof ev.verifiedActions === 'number' ? ev.verifiedActions : 0,
+                  summary: typeof ev.summary === 'string' ? ev.summary : '',
                 })
               } else {
                 stage = 'completed'
