@@ -894,6 +894,24 @@ static bool ax_copy_int_strict(AXUIElementRef element, CFStringRef attr, int64_t
   return ok;
 }
 
+static NSString *ax_copy_editable_text_value_strict(AXUIElementRef element, AXError *out_err) {
+  AXError err = kAXErrorSuccess;
+  NSString *val = ax_copy_string_strict(element, kAXValueAttribute, &err);
+  if (err == kAXErrorSuccess && val != nil) {
+    if (out_err != NULL) *out_err = kAXErrorSuccess;
+    return val;
+  }
+  if (err == kAXErrorNoValue) {
+    int64_t num_chars = -1;
+    if (ax_copy_int_strict(element, CFSTR("AXNumberOfCharacters"), &num_chars) && num_chars == 0) {
+      if (out_err != NULL) *out_err = kAXErrorSuccess;
+      return @"";
+    }
+  }
+  if (out_err != NULL) *out_err = err;
+  return nil;
+}
+
 static bool is_identifier_in_list(NSString *identifier, const char * const *list, size_t count) {
   if (identifier == nil || identifier.length == 0 || list == NULL || count == 0) return false;
   const char *cid = identifier.UTF8String;
@@ -1937,7 +1955,9 @@ static void collect_controls_recursive_impl(
           return;
         }
         AXError val_err = kAXErrorSuccess;
-        NSString *val = ax_copy_string_strict(element, kAXValueAttribute, &val_err);
+        NSString *val = supports_cas
+          ? ax_copy_string_strict(element, kAXValueAttribute, &val_err)
+          : ax_copy_editable_text_value_strict(element, &val_err);
         if (val_err == kAXErrorSuccess && val != nil) {
           is_empty = (val.length == 0);
           sha256_hex_nsstring(val, value_sha, sizeof(value_sha));
@@ -3391,7 +3411,9 @@ AssistEditOutcome assist_execute_background_edit_with_token(
 
     /* Fail closed on kAXValueAttribute read error: NEVER treat AX error as empty string! */
     AXError pre_val_err = kAXErrorSuccess;
-    NSString *current_val = ax_copy_string_strict(control, kAXValueAttribute, &pre_val_err);
+    NSString *current_val = use_cas_write
+      ? ax_copy_string_strict(control, kAXValueAttribute, &pre_val_err)
+      : ax_copy_editable_text_value_strict(control, &pre_val_err);
     if (pre_val_err != kAXErrorSuccess || current_val == nil) {
       CFRelease(control);
       CFRelease(app);
@@ -3484,7 +3506,9 @@ AssistEditOutcome assist_execute_background_edit_with_token(
         break;
       }
       AXError rb_err = kAXErrorSuccess;
-      NSString *readback = ax_copy_string_strict(control, kAXValueAttribute, &rb_err);
+      NSString *readback = use_cas_write
+        ? ax_copy_string_strict(control, kAXValueAttribute, &rb_err)
+        : ax_copy_editable_text_value_strict(control, &rb_err);
       if (assist_monotonic_ns() > deadline_ns) {
         snprintf(out_detail, out_detail_len, "readback exceeded absolute deadline");
         outcome = ASSIST_EDIT_READBACK_TIMEOUT;
@@ -3729,11 +3753,11 @@ static bool ax_window_editable_target_is_empty(
   if ([ident isEqualToString:target_id]) {
     NSString *role = ax_copy_string(root, kAXRoleAttribute) ?: @"";
     if (is_supported_editable_role(role)
-        && ax_copy_bool(root, kAXEnabledAttribute, false)
+        && ax_copy_bool(root, kAXEnabledAttribute, true)
         && control_supports_standard_ax_value_write(root)) {
       if (out_found != NULL) *out_found = true;
       AXError val_err = kAXErrorSuccess;
-      NSString *val = ax_copy_string_strict(root, kAXValueAttribute, &val_err);
+      NSString *val = ax_copy_editable_text_value_strict(root, &val_err);
       return (val_err == kAXErrorSuccess
         && val != nil
         && [val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length == 0);
@@ -4354,7 +4378,7 @@ bool assist_recovery_read_field(
     }
     /* Fail closed on AX value read error: NEVER report isEmpty=true on AX failure! */
     AXError val_err = kAXErrorSuccess;
-    NSString *val = ax_copy_string_strict(control, kAXValueAttribute, &val_err);
+    NSString *val = ax_copy_editable_text_value_strict(control, &val_err);
     if (val_err != kAXErrorSuccess || val == nil) {
       snprintf(out_detail, out_detail_len, "AX value read failed during recovery check (%d)", (int)val_err);
       CFRelease(control);

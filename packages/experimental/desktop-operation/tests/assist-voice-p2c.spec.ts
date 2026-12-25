@@ -1055,7 +1055,6 @@ int main(void) {
     NSMutableDictionary *noteBody = [NSMutableDictionary dictionaryWithDictionary:@{
       @"AXRole": @"AXTextArea",
       @"AXIdentifier": @"Note Body Text View",
-      @"AXEnabled": @YES,
       @"AXValue": @"Existing user note content",
       @"_settable:AXValue": @YES,
     }];
@@ -1066,7 +1065,8 @@ int main(void) {
       @"AXEnabled": @YES,
       @"_onPress": ^(NSMutableDictionary *selfDict) {
         (void)selfDict;
-        noteBody[@"AXValue"] = @"\\n";
+        [noteBody removeObjectForKey:@"AXValue"];
+        noteBody[@"AXNumberOfCharacters"] = @0;
       },
     }];
     NSMutableDictionary *stuckBtn = [NSMutableDictionary dictionaryWithDictionary:@{
@@ -1128,6 +1128,31 @@ int main(void) {
       allowedDocs, 1, 1, 0, true, 0, 500, 300, detail, sizeof(detail)
     );
     if (newNoteOut != ASSIST_UI_VERIFIED) { fprintf(stderr, "FAIL: in-window-item-created did not verify (%d: %s)\\n", (int)newNoteOut, detail); return 20; }
+    /* Re-observe empty note (AXEnabled unsupported, AXValue=kAXErrorNoValue, AXNumberOfCharacters=0) and execute background edit -> MUST verify! */
+    noteBody[@"AXParent"] = bigWin;
+    char *emptyObsJson = assist_collect_app_controls_scoped_visual_p2_json(
+      4242, 1000, 400, true, false, true, 0, allowedDocs, 1, editRoles, editIds, 1, NULL, 0, &secReads
+    );
+    NSString *emptyObsStr = [NSString stringWithUTF8String:emptyObsJson];
+    free(emptyObsJson);
+    NSDictionary *emptyObs = [NSJSONSerialization JSONObjectWithData:[emptyObsStr dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    NSDictionary *emptyBody = nil;
+    for (NSDictionary *c in emptyObs[@"windows"][0][@"controls"]) {
+      if ([c[@"identifier"] isEqualToString:@"Note Body Text View"]) emptyBody = c;
+    }
+    if (emptyBody == nil || ![emptyBody[@"editable"] boolValue] || ![emptyBody[@"isEmpty"] boolValue]
+        || emptyBody[@"elementToken"] == nil || [(NSString *)emptyBody[@"localValueSha256"] length] != 64) {
+      fprintf(stderr, "FAIL: empty ICTextView observe failed: %s\\n", emptyObsStr.UTF8String); return 21;
+    }
+    AssistEditOutcome emptyEditOut = assist_execute_background_edit_with_token(
+      4242, [(NSString *)emptyBody[@"elementToken"] UTF8String], "Note Body Text View", "", 0,
+      "All iCloud – 220 notes", "file:///tmp/notes.db",
+      [(NSString *)emptyBody[@"localValueSha256"] UTF8String], NULL, allowedDocs, 1,
+      "我准备好了", 1, 0, true, 0, 500, 300, detail, sizeof(detail)
+    );
+    if (emptyEditOut != ASSIST_EDIT_VERIFIED || ![noteBody[@"AXValue"] isEqualToString:@"我准备好了"]) {
+      fprintf(stderr, "FAIL: empty ICTextView edit failed (%d: %s, val=%@)\\n", (int)emptyEditOut, detail, noteBody[@"AXValue"]); return 22;
+    }
 
     printf("P2C_NATIVE_PROBE_OK\\n");
     return 0;
