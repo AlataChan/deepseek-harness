@@ -77,6 +77,7 @@ export type UiActionExpectedEffect =
   | 'in-scope-window-opened'
   | 'target-control-appeared'
   | 'target-control-disappeared'
+  | 'in-window-item-created'
 
 /** Positive per-control match criteria for one `uiActionAllowlist` rule. */
 export interface UiActionMatchRule {
@@ -241,7 +242,7 @@ export const DEFAULT_ASSIST_POLICY_CONFIG: DesktopAssistPolicyConfig = {
   helperShutdownGraceMs: 1_500,
   replacementReconcileAttemptMs: 5_000,
   maxObservationNodes: 400,
-  maxObservationBytes: 32_768,
+  maxObservationBytes: 163_840,
   maxCropPixels: 1_048_576,
   maxCropBytes: 524_288,
   approvedRoutes: [
@@ -343,6 +344,7 @@ const UI_ACTION_EXPECTED_EFFECTS = new Set<string>([
   'in-scope-window-opened',
   'target-control-appeared',
   'target-control-disappeared',
+  'in-window-item-created',
 ])
 
 function assertBoundedInteger(name: string, value: number, min: number, max: number): void {
@@ -364,46 +366,60 @@ function freezeAndValidateUiActionEntry(entry: UiActionAllowlistEntry): UiAction
       throw new Error(`desktop-assist: uiActionAllowlist.${field} must be a non-empty concrete value without wildcards`)
     }
   }
-  if (entry.action === 'press') {
-    if (!UI_ACTION_PRESS_ROLES.has(entry.controlRole)) {
-      throw new Error(`desktop-assist: uiActionAllowlist press action does not admit role '${String(entry.controlRole)}'`)
+  const action: string = entry.action
+  const role: string = entry.controlRole
+  if (action === 'press') {
+    if (!UI_ACTION_PRESS_ROLES.has(role)) {
+      throw new Error(`desktop-assist: uiActionAllowlist press action does not admit role '${role}'`)
     }
     if (entry.expectedEffect === undefined || !UI_ACTION_EXPECTED_EFFECTS.has(entry.expectedEffect)) {
       throw new Error('desktop-assist: uiActionAllowlist press entry requires a valid target-anchored expectedEffect')
     }
     if (
-      (entry.expectedEffect === 'target-control-appeared' || entry.expectedEffect === 'target-control-disappeared')
-      && (typeof entry.expectedTargetIdentifier !== 'string' || entry.expectedTargetIdentifier.trim() === '' || entry.expectedTargetIdentifier.includes('*'))
+      (
+        entry.expectedEffect === 'target-control-appeared'
+        || entry.expectedEffect === 'target-control-disappeared'
+        || entry.expectedEffect === 'in-window-item-created'
+      )
+      && (
+        typeof entry.expectedTargetIdentifier !== 'string'
+        || entry.expectedTargetIdentifier.trim() === ''
+        || entry.expectedTargetIdentifier.includes('*')
+      )
     ) {
       throw new Error(`desktop-assist: uiActionAllowlist ${entry.expectedEffect} requires a non-empty non-wildcard expectedTargetIdentifier`)
     }
-  } else if (entry.action === 'toggle') {
-    if (entry.controlRole !== 'AXCheckBox') {
-      throw new Error(`desktop-assist: uiActionAllowlist toggle action admits only AXCheckBox (got '${String(entry.controlRole)}')`)
+  } else if (action === 'toggle') {
+    if (role !== 'AXCheckBox') {
+      throw new Error(`desktop-assist: uiActionAllowlist toggle action admits only AXCheckBox (got '${role}')`)
     }
-  } else if (entry.action === 'select') {
-    if (!UI_ACTION_SELECT_ROLES.has(entry.controlRole)) {
-      throw new Error(`desktop-assist: uiActionAllowlist select action does not admit role '${String(entry.controlRole)}'`)
+  } else if (action === 'select') {
+    if (!UI_ACTION_SELECT_ROLES.has(role)) {
+      throw new Error(`desktop-assist: uiActionAllowlist select action does not admit role '${role}'`)
     }
   } else {
-    throw new Error(`desktop-assist: unsupported uiActionAllowlist action '${String(entry.action)}'`)
+    throw new Error(`desktop-assist: unsupported uiActionAllowlist action '${action}'`)
   }
 
-  const rawId = entry.match?.controlIdentifier
+  const matchRule = Reflect.get(entry, 'match') as UiActionMatchRule | undefined
+  const rawId = matchRule?.controlIdentifier
   const hasId = typeof rawId === 'string' && rawId.trim().length > 0
   if (rawId !== undefined && (!hasId || rawId.includes('*'))) {
     throw new Error('desktop-assist: uiActionAllowlist controlIdentifier must be non-empty and must not contain wildcards')
   }
-  const rawLabels = entry.match?.exactStaticLabels
+  const rawLabels = matchRule?.exactStaticLabels
   const hasLabels = Array.isArray(rawLabels) && rawLabels.length > 0
   if (rawLabels !== undefined) {
     if (!Array.isArray(rawLabels) || rawLabels.length === 0 || rawLabels.some(l => typeof l !== 'string' || l.trim() === '')) {
       throw new Error('desktop-assist: uiActionAllowlist exactStaticLabels must contain non-empty strings')
     }
   }
-  if (UI_ACTION_IDENTIFIER_ONLY_ROLES.has(entry.controlRole)) {
+  const frozenLabels: readonly string[] | undefined = rawLabels !== undefined && hasLabels
+    ? Object.freeze(rawLabels.slice())
+    : undefined
+  if (UI_ACTION_IDENTIFIER_ONLY_ROLES.has(role)) {
     if (!hasId || rawLabels !== undefined) {
-      throw new Error(`desktop-assist: uiActionAllowlist role '${entry.controlRole}' requires controlIdentifier and forbids exactStaticLabels`)
+      throw new Error(`desktop-assist: uiActionAllowlist role '${role}' requires controlIdentifier and forbids exactStaticLabels`)
     }
   } else if (!hasId && !hasLabels) {
     throw new Error('desktop-assist: uiActionAllowlist entry requires non-empty controlIdentifier or exactStaticLabels')
@@ -420,7 +436,7 @@ function freezeAndValidateUiActionEntry(entry: UiActionAllowlistEntry): UiAction
     ...(entry.expectedTargetIdentifier === undefined ? {} : { expectedTargetIdentifier: entry.expectedTargetIdentifier }),
     match: Object.freeze({
       ...(hasId ? { controlIdentifier: rawId } : {}),
-      ...(hasLabels ? { exactStaticLabels: Object.freeze([...rawLabels]) } : {}),
+      ...(frozenLabels === undefined ? {} : { exactStaticLabels: frozenLabels }),
     }),
   })
 }

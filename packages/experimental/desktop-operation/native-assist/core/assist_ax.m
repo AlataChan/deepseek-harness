@@ -3702,6 +3702,69 @@ static bool read_selectable_state(AXUIElementRef control, NSString *role, bool *
   return false;
 }
 
+static size_t ax_window_count_rows(AXUIElementRef root, int depth) {
+  if (root == NULL || depth > 14) return 0;
+  size_t count = 0;
+  NSString *role = ax_copy_string(root, kAXRoleAttribute) ?: @"";
+  if ([role isEqualToString:@"AXRow"] || [role isEqualToString:@"AXOutlineRow"]) {
+    count += 1;
+  }
+  CFTypeRef kids_ref = NULL;
+  if (AXUIElementCopyAttributeValue(root, kAXChildrenAttribute, &kids_ref) == kAXErrorSuccess
+      && kids_ref != NULL
+      && CFGetTypeID(kids_ref) == CFArrayGetTypeID()) {
+    CFArrayRef kids = (CFArrayRef)kids_ref;
+    CFIndex n = CFArrayGetCount(kids);
+    for (CFIndex i = 0; i < n; i++) {
+      AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(kids, i);
+      count += ax_window_count_rows(child, depth + 1);
+      if (count >= 10000) break;
+    }
+    CFRelease(kids_ref);
+  }
+  return count;
+}
+
+static bool ax_window_editable_target_is_empty(
+  AXUIElementRef root,
+  NSString *target_id,
+  int depth,
+  bool *out_found
+) {
+  if (root == NULL || target_id.length == 0 || depth > 14) return false;
+  NSString *ident = ax_copy_string(root, kAXIdentifierAttribute) ?: @"";
+  if ([ident isEqualToString:target_id]) {
+    NSString *role = ax_copy_string(root, kAXRoleAttribute) ?: @"";
+    if (is_supported_editable_role(role)
+        && ax_copy_bool(root, kAXEnabledAttribute, false)
+        && control_supports_standard_ax_value_write(root)) {
+      if (out_found != NULL) *out_found = true;
+      AXError val_err = kAXErrorSuccess;
+      NSString *val = ax_copy_string_strict(root, kAXValueAttribute, &val_err);
+      return (val_err == kAXErrorSuccess && val != nil && val.length == 0);
+    }
+  }
+  CFTypeRef kids_ref = NULL;
+  if (AXUIElementCopyAttributeValue(root, kAXChildrenAttribute, &kids_ref) == kAXErrorSuccess
+      && kids_ref != NULL
+      && CFGetTypeID(kids_ref) == CFArrayGetTypeID()) {
+    CFArrayRef kids = (CFArrayRef)kids_ref;
+    CFIndex n = CFArrayGetCount(kids);
+    for (CFIndex i = 0; i < n; i++) {
+      AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(kids, i);
+      bool child_found = false;
+      bool child_empty = ax_window_editable_target_is_empty(child, target_id, depth + 1, &child_found);
+      if (child_found) {
+        if (out_found != NULL) *out_found = true;
+        CFRelease(kids_ref);
+        return child_empty;
+      }
+    }
+    CFRelease(kids_ref);
+  }
+  return false;
+}
+
 AssistUiActionOutcome assist_execute_ui_action_with_token(
   int32_t target_pid,
   const char *element_token,
@@ -3925,6 +3988,8 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
     NSSet<NSNumber *> *pre_all_window_ids = nil;
     size_t pre_all_window_count = 0;
     bool pre_win_fullscreen = false;
+    size_t pre_row_count = 0;
+    bool pre_target_empty = false;
     NSString *target_id_ns = (expected_target_identifier != NULL && expected_target_identifier[0] != '\0')
       ? [NSString stringWithUTF8String:expected_target_identifier]
       : @"";
@@ -4049,6 +4114,18 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
           outcome = ASSIST_UI_REFUSED_PRECONDITION;
           goto cleanup;
         }
+      } else if (expected_effect == ASSIST_UI_EFFECT_IN_WINDOW_ITEM_CREATED) {
+        if (target_id_ns.length == 0) {
+          CFRelease(control);
+          CFRelease(win);
+          CFRelease(app);
+          snprintf(out_detail, out_detail_len, "in-window-item-created requires expectedTargetIdentifier");
+          outcome = ASSIST_UI_REFUSED_PRECONDITION;
+          goto cleanup;
+        }
+        pre_row_count = ax_window_count_rows(win, 0);
+        bool pre_found = false;
+        pre_target_empty = ax_window_editable_target_is_empty(win, target_id_ns, 0, &pre_found);
       }
     } else {
       CFRelease(control);
@@ -4188,6 +4265,22 @@ AssistUiActionOutcome assist_execute_ui_action_with_token(
           if (gone) {
             verified = true;
             snprintf(out_detail, out_detail_len, "expected target control disappeared without modal sheet");
+            break;
+          }
+        } else if (expected_effect == ASSIST_UI_EFFECT_IN_WINDOW_ITEM_CREATED) {
+          bool sheet_err = false;
+          bool has_sheet = ax_window_has_sheets(win, &sheet_err);
+          if (has_sheet || sheet_err) {
+            snprintf(out_detail, out_detail_len, "press spawned a modal sheet; item creation not verified");
+            outcome = ASSIST_UI_VERIFY_TIMEOUT;
+            break;
+          }
+          size_t post_row_count = ax_window_count_rows(win, 0);
+          bool post_found = false;
+          bool post_target_empty = ax_window_editable_target_is_empty(win, target_id_ns, 0, &post_found);
+          if (post_found && post_target_empty && (post_row_count > pre_row_count || pre_target_empty)) {
+            verified = true;
+            snprintf(out_detail, out_detail_len, "in-window item creation verified with empty editable target");
             break;
           }
         }

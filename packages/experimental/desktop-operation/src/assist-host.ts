@@ -3173,6 +3173,15 @@ export class DesktopAssistService {
       }
 
       const spawnedChild = child
+      let supervisorStderrTail = ''
+      spawnedChild.stdout?.on('error', () => { /* ignore */ })
+      spawnedChild.stdout?.on('data', () => { /* drain stdout so pipe never blocks */ })
+      spawnedChild.stderr?.on('error', () => { /* ignore */ })
+      spawnedChild.stderr?.on('data', (chunk: Buffer | string) => {
+        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+        const cleaned = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, ' ')
+        supervisorStderrTail = (supervisorStderrTail + cleaned).slice(-1_024)
+      })
       const verifiedSupPgid = supProbe.pgid
       const exited = new Promise<number>((resolveExit) => {
         spawnedChild.once('error', () => { resolveExit(1) })
@@ -3825,9 +3834,21 @@ export class DesktopAssistService {
 
         void exited.then((code) => {
           abortAllBarTranscriptions()
-          const msg = `Supervisor exited with code ${String(code)} before helper handshake completed`
+          const trimmedErr = supervisorStderrTail.trim()
+          const msg = trimmedErr.length > 0
+            ? trimmedErr
+            : `Supervisor exited with code ${String(code)} before helper handshake completed`
           finishPub({ ok: false, reason: msg })
           settleHandshakeReady({ ok: false, error: msg })
+          if (terminalResult === undefined && !nativeStopSeen && code !== 0) {
+            terminalResult = {
+              ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
+              outcome: 'error',
+              verifiedEdits: 0,
+              summary: '',
+              error: trimmedErr.length > 0 ? trimmedErr : `Assistance process exited with code ${String(code)}`,
+            }
+          }
           settleTerminalResult(terminalResult)
         })
       })
@@ -4614,6 +4635,22 @@ export class DesktopAssistService {
         reason: hs.error ?? 'Native confirmation was cancelled or failed',
       }
     }
+    void launch.result.then((termRes) => {
+      if (this.lastCompletedRun !== undefined || termRes === undefined) return
+      const resolvedSessionId = termRes.sessionId !== undefined && termRes.sessionId.length > 0
+        ? termRes.sessionId
+        : hs.sessionId
+      this.lastCompletedRun = {
+        runId: launch.runId,
+        ...(resolvedSessionId === undefined ? {} : { sessionId: resolvedSessionId }),
+        appDisplayName,
+        mode: input.mode,
+        outcome: termRes.outcome,
+        verifiedEdits: termRes.verifiedEdits,
+        summary: termRes.summary,
+        ...(termRes.error === undefined ? {} : { error: termRes.error }),
+      }
+    })
     return {
       ok: true,
       runId: launch.runId,

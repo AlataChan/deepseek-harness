@@ -412,7 +412,106 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     expect(await rtRace.executeObserveApp('a1')).toEqual({ status: 'waiting' })
     onObserveHook = undefined
 
-    /* maxObservationBytes exceeded throws. */
+    /* Trim low-priority unlabeled non-actionable controls to fit a tight maxObservationBytes while preserving actionable ones. */
+    const densePolicy = makePolicy({
+      editEnabled: true,
+      multiTurnEnabled: true,
+      uiActionsEnabled: true,
+      maxObservationBytes: 900,
+      uiActionAllowlist: [{
+        bundleId: 'com.apple.Notes',
+        signingTeam: 'apple',
+        minVersion: '1.0',
+        maxVersion: '9999.99',
+        action: 'press',
+        controlRole: 'AXMenuItem',
+        expectedEffect: 'in-window-item-created',
+        expectedTargetIdentifier: 'Note Body Text View',
+        match: { exactStaticLabels: ['File > New Note'] },
+      }],
+    })
+    expect(() => resolveAssistPolicyConfig({
+      ...densePolicy,
+      uiActionAllowlist: [{
+        bundleId: 'com.apple.Notes',
+        signingTeam: 'apple',
+        minVersion: '1.0',
+        maxVersion: '9999.99',
+        action: 'press',
+        controlRole: 'AXMenuItem',
+        expectedEffect: 'in-window-item-created',
+        match: { exactStaticLabels: ['File > New Note'] },
+      }],
+    })).toThrow(/expectedTargetIdentifier/)
+    const denseControls = [
+      {
+        windowIndex: 0,
+        role: 'AXTextArea',
+        identifier: 'Note Body Text View',
+        staticLabel: '',
+        enabled: true,
+        focused: false,
+        editable: true,
+        isEmpty: true,
+      },
+      {
+        windowIndex: 0,
+        role: 'AXMenuItem',
+        identifier: 'menubar:File>New Note',
+        staticLabel: 'File > New Note',
+        enabled: true,
+        focused: false,
+        editable: false,
+        isEmpty: true,
+      },
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        windowIndex: 0,
+        role: 'AXRow',
+        identifier: '',
+        staticLabel: '',
+        enabled: true,
+        focused: false,
+        editable: false,
+        isEmpty: true,
+        elementToken: `tok_row_${String(idx)}`,
+      })),
+      ...Array.from({ length: 6 }, (_, idx) => ({
+        windowIndex: 0,
+        role: 'AXMenuItem',
+        identifier: `menubar:Edit>Item${String(idx)}`,
+        staticLabel: `Edit > Unrelated Item ${String(idx)}`,
+        enabled: true,
+        focused: false,
+        editable: false,
+        isEmpty: true,
+      })),
+    ]
+    obsResponse = {
+      ok: true,
+      revocationSeq: 1,
+      secureReadsAttempted: 0,
+      windows: [{ windowIndex: 0, title: 'Notes', document: 'octopus-app://58265', controls: denseControls }],
+    }
+    const rtDense = new DesktopAssistRuntime(densePolicy, helper, writer, undefined, () => 1_500)
+    rtDense.consumeTicketForAgentSetup(makeTicket(densePolicy, {
+      ticketId: 't-dense',
+      mode: 'edit',
+      targetBundleId: 'com.apple.Notes',
+      targetSigningTeam: 'apple',
+      targetVersion: '4.13',
+      allowedDocuments: ['octopus-app://58265'],
+      imagePolicy: 'text-only',
+    }), 'a1', 's-dense').commit()
+    const denseObs = await rtDense.executeObserveApp('a1')
+    expect(denseObs.status).toBe('observed')
+    if (denseObs.status === 'observed') {
+      expect(Buffer.byteLength(JSON.stringify(denseObs.windows), 'utf8')).toBeLessThanOrEqual(900)
+      const roles = denseObs.windows[0]!.controls.map(c => c.role)
+      expect(roles).toContain('AXTextArea')
+      expect(denseObs.windows[0]!.controls.some(c => c.staticLabel === 'File > New Note' && c.uiActionQualified === true)).toBe(true)
+    }
+
+    /* maxObservationBytes exceeded throws when even minimal output cannot fit. */
     const tinyPolicy = makePolicy({ maxObservationBytes: 20 })
     const rtTiny = new DesktopAssistRuntime(tinyPolicy, helper, writer, undefined, () => 1_500)
     rtTiny.consumeTicketForAgentSetup(makeTicket(tinyPolicy, { ticketId: 't-tiny', mode: 'guide', imagePolicy: 'text-only' }), 'a1', 's-tiny').commit()

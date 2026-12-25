@@ -950,4 +950,98 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
 
     await fiber.dispose()
   })
+
+  it('populates lastCompletedRun from launch.result when a post-handshake failure settles without a worker_result event', async () => {
+    const editAllowlist = [{
+      bundleId: '*',
+      signingTeam: '*',
+      minVersion: '0.0',
+      maxVersion: '9999.99',
+      controlRole: 'AXTextArea' as const,
+    }]
+    const svc = new DesktopAssistService({ guideEnabled: true, editEnabled: true, editAllowlist }, [], makeHostOps({
+      sealedPolicy: {
+        ...DEFAULT_ASSIST_POLICY_CONFIG,
+        guideEnabled: true,
+        editEnabled: true,
+        editAllowlist,
+      },
+    }))
+    let resolveTermResult!: (v: {
+      readonly sessionId?: string
+      readonly outcome: string
+      readonly verifiedEdits: number
+      readonly summary: string
+      readonly error?: string
+    }) => void
+    const termPromise = new Promise<{
+      readonly sessionId?: string
+      readonly outcome: string
+      readonly verifiedEdits: number
+      readonly summary: string
+      readonly error?: string
+    }>((r) => { resolveTermResult = r })
+    svc.launchTask = async () => ({
+      ok: true,
+      runId: 'run-post-err',
+      route: {
+        providerId: 'deepseek-official',
+        modelId: 'deepseek-flash',
+        canonicalEndpointUrl: 'https://api.deepseek.com/anthropic/v1/messages',
+        adapterId: 'llm-deepseek',
+        credentialRef: 'DEEPSEEK_API_KEY',
+        isLoopbackHttp: false,
+        routeDigest: 'abc',
+      },
+      supervisorPid: 1001,
+      helperPid: 1002,
+      helperPgid: 1001,
+      handshakeReady: Promise.resolve({ ok: true, sessionId: 'sess-post-err' }),
+      result: termPromise,
+      stop: async () => ({
+        confirmed: true,
+        removedRecord: true,
+        unpublishedQuiescent: true,
+        ambiguousHoldersDetected: false,
+        signalsSent: [],
+        reason: 'stopped',
+      }),
+      exited: Promise.resolve(1),
+    })
+
+    const res = await svc.startInteractiveTask({
+      mode: 'edit',
+      taskText: 'Write note',
+      targetPid: 58265,
+      targetBundleId: 'com.apple.Notes',
+      targetSigningTeam: 'apple',
+      targetVersion: '4.13',
+      appDisplayName: 'Notes',
+      allowedDocuments: ['octopus-app://58265'],
+      preferTextOnly: true,
+      locale: 'zh',
+    })
+    expect(res).toEqual({ ok: true, runId: 'run-post-err', sessionId: 'sess-post-err' })
+
+    resolveTermResult({
+      outcome: 'error',
+      verifiedEdits: 0,
+      summary: '',
+      error: 'observation exceeded budget',
+    })
+    await termPromise
+    await Promise.resolve()
+
+    const snap = svc.inspectSetup({ includeProbe: false })
+    expect(snap.lastCompletedRun).toEqual({
+      runId: 'run-post-err',
+      sessionId: 'sess-post-err',
+      appDisplayName: 'Notes',
+      mode: 'edit',
+      outcome: 'error',
+      verifiedEdits: 0,
+      summary: '',
+      error: 'observation exceeded budget',
+    })
+  })
 })

@@ -828,13 +828,19 @@ describe('executeAssistWorkerCli sealed .app manifest ceiling, editAllowlist nar
       }
     }
 
-    /* Failure AFTER onWorkerInitialized does NOT emit worker_setup_error. */
+    /* Failure AFTER onWorkerInitialized does NOT emit worker_setup_error, and reports error via worker_result. */
     const postReadyErrors: Array<Record<string, unknown>> = []
+    const postReadyResults: Array<Record<string, unknown>> = []
     const peerPost = attachHelperPeer((msg, p) => {
       if (msg.op === 'worker_ready') p.sendJson({ ok: true })
       else if (msg.op === 'worker_setup_error') {
         postReadyErrors.push(msg)
         p.sendJson({ ok: true })
+      } else if (msg.op === 'worker_result') {
+        postReadyResults.push(msg)
+        p.sendJson({ ok: true })
+      } else if (msg.op === 'stop') {
+        p.sendJson({ ok: true, revocationSeq: 1 })
       }
     })
     const postCode = await executeAssistWorkerCli({
@@ -852,6 +858,12 @@ describe('executeAssistWorkerCli sealed .app manifest ceiling, editAllowlist nar
     })
     expect(postCode).toBe(1)
     expect(postReadyErrors).toEqual([])
+    expect(postReadyResults).toHaveLength(1)
+    expect(postReadyResults[0]).toMatchObject({
+      outcome: 'error',
+      verifiedEdits: 0,
+      error: 'post-ready failure',
+    })
   })
 })
 

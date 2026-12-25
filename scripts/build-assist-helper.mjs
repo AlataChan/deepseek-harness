@@ -209,6 +209,22 @@ export function createPilotManifestMetadata(fixtureSigningTeam = 'adhoc') {
           bundleId: 'com.apple.Notes',
           signingTeam: 'apple',
           minVersion: '1.0',
+          maxVersion: '9999.99',
+          action: 'press',
+          controlRole: 'AXMenuItem',
+          expectedEffect: 'in-window-item-created',
+          expectedTargetIdentifier: 'Note Body Text View',
+          match: {
+            exactStaticLabels: [
+              'File > New Note',
+              '文件 > 新建备忘录',
+            ],
+          },
+        },
+        {
+          bundleId: 'com.apple.Notes',
+          signingTeam: 'apple',
+          minVersion: '1.0',
           maxVersion: '99.99',
           action: 'press',
           controlRole: 'AXDisclosureTriangle',

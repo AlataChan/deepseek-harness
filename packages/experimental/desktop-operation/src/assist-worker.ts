@@ -1659,6 +1659,7 @@ export async function runSealedAssistWorkerSession(options: {
           options.policy.multiTurnEnabled
           && activeRuntime.getState() === 'active'
           && !activeRuntime.getRevocationSignal().aborted
+          && lastTurnEndKind !== undefined
           && lastTurnEndKind !== 'aborted'
         ) {
           try {
@@ -2263,7 +2264,7 @@ export async function executeAssistWorkerCli(
       if (msg.includes('version')) return 'version-excluded'
       return 'worker-init-failed'
     }
-    const initState = { ready: false }
+    const initState = { ready: false, readyAccepted: false }
     try {
       const result = await ops.runSession({
         dshHome,
@@ -2332,6 +2333,7 @@ export async function executeAssistWorkerCli(
           }
           initState.ready = true
           await bridge.notifyWorkerReady(sid, Math.min(policy.helperHandshakeTimeoutMs, 1_500))
+          initState.readyAccepted = true
         },
         onBeforeStop: async (termRes) => {
           if (bridge.isClosed()) return
@@ -2352,10 +2354,24 @@ export async function executeAssistWorkerCli(
       bridge.close()
       return result.ok ? 0 : 1
     } catch (sessionErr: unknown) {
+      const detail = sessionErr instanceof Error ? sessionErr.message : String(sessionErr)
       if (!initState.ready) {
-        const detail = sessionErr instanceof Error ? sessionErr.message : String(sessionErr)
         try {
           await bridge.notifyWorkerSetupError(classifySetupError(sessionErr), detail)
+        } catch { /* helper socket closed */ }
+      } else if (initState.readyAccepted && !bridge.isClosed()) {
+        try {
+          await bridge.notifyWorkerResult({
+            sessionId,
+            outcome: 'error',
+            verifiedEdits: 0,
+            summary: '',
+            error: detail.slice(0, 300),
+          }, Math.min(policy.helperShutdownGraceMs, 1_500))
+        } catch { /* helper socket closed */ }
+        try {
+          const minSeq = liveRuntime?.getLastObservedRevocationSeq() ?? 0
+          await bridge.sendStopAndAwaitAck(policy.helperShutdownGraceMs, minSeq)
         } catch { /* helper socket closed */ }
       }
       throw sessionErr

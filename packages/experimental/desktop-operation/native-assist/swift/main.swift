@@ -220,6 +220,7 @@ private func parseUiExpectedEffect(_ raw: String?) -> AssistUiExpectedEffect {
   case "in-scope-window-opened": return ASSIST_UI_EFFECT_IN_SCOPE_WINDOW_OPENED
   case "target-control-appeared": return ASSIST_UI_EFFECT_TARGET_CONTROL_APPEARED
   case "target-control-disappeared": return ASSIST_UI_EFFECT_TARGET_CONTROL_DISAPPEARED
+  case "in-window-item-created": return ASSIST_UI_EFFECT_IN_WINDOW_ITEM_CREATED
   default: return ASSIST_UI_EFFECT_NONE
   }
 }

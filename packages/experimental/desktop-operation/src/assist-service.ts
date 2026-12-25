@@ -1309,7 +1309,42 @@ export class DesktopAssistRuntime {
         })
       }
 
-      const serializedBytes = Buffer.byteLength(JSON.stringify(sanitizedWindows), 'utf8')
+      let serializedBytes = Buffer.byteLength(JSON.stringify(sanitizedWindows), 'utf8')
+      if (serializedBytes > this.policy.maxObservationBytes) {
+        const dropTailControls = (predicate: (c: SanitizedControlSummary) => boolean): void => {
+          for (let wi = sanitizedWindows.length - 1; wi >= 0 && serializedBytes > this.policy.maxObservationBytes; wi -= 1) {
+            const winEntry = sanitizedWindows[wi]
+            if (winEntry === undefined || winEntry.controls.length === 0) continue
+            const mutableControls = [...winEntry.controls]
+            let modified = false
+            for (let ci = mutableControls.length - 1; ci >= 0 && serializedBytes > this.policy.maxObservationBytes; ci -= 1) {
+              const candidateCtrl = mutableControls[ci]
+              if (candidateCtrl === undefined || !predicate(candidateCtrl)) continue
+              mutableControls.splice(ci, 1)
+              this.controlBindings.delete(candidateCtrl.controlRef)
+              modified = true
+              sanitizedWindows[wi] = {
+                ...winEntry,
+                controls: mutableControls,
+                digest: createHash('sha256').update(JSON.stringify(mutableControls)).digest('hex'),
+              }
+              serializedBytes = Buffer.byteLength(JSON.stringify(sanitizedWindows), 'utf8')
+            }
+            if (modified) {
+              sanitizedWindows[wi] = {
+                ...winEntry,
+                controls: mutableControls,
+                digest: createHash('sha256').update(JSON.stringify(mutableControls)).digest('hex'),
+              }
+              serializedBytes = Buffer.byteLength(JSON.stringify(sanitizedWindows), 'utf8')
+            }
+          }
+        }
+        dropTailControls(c => !c.editable && c.uiActionQualified !== true && c.staticLabel.length === 0)
+        if (serializedBytes > this.policy.maxObservationBytes) {
+          dropTailControls(c => !c.editable && c.uiActionQualified === false)
+        }
+      }
       if (serializedBytes > this.policy.maxObservationBytes) {
         throw new Error(`desktop-assist: observation summary exceeds maxObservationBytes (${String(serializedBytes)})`)
       }
