@@ -1,0 +1,39 @@
+# Octopus desktop assistance Stage P2.5: local voice state-machine upgrade
+
+English | [中文](2026-12-24-octopus-desktop-assistance-voice-p2-5.zh.md)
+
+## Summary
+
+**Design proposal for product and engineering review.** Extend [Stage P2 voice and interactive desktop assistance](2026-12-23-octopus-desktop-assistance-voice-p2.md) on Apple Silicon Macs with three local state-machine improvements inspired by full-duplex voice agents: spoken-progress context truncation on barge-in, session-scoped hands-free follow-up with local voice activity and semantic end-of-utterance detection, and five-stage monotonic latency telemetry.
+
+This stage introduces zero LiveKit, WebRTC SFU or Python agent dependencies, adds `0` bytes to the base DMG and keeps `deepseek-official` (`deepseek-flash` over HTTPS) unchanged. It reuses the Silero VAD and SenseVoiceSmall ONNX assets already verified on demand by [the local SenseVoice provider](../../packages/experimental/speech-to-text-sensevoice/README.md) inside [the desktop-operation overlay](../../packages/experimental/desktop-operation/README.md), keeping all raw PCM audio strictly volatile in memory and all new capabilities default-off in public releases until qualified.
+
+## Three state-machine upgrades
+
+| Upgrade | Owning modules | Runtime behavior |
+| --- | --- | --- |
+| Spoken-progress truncation | [AssistUI.swift](../../packages/experimental/desktop-operation/native-assist/swift/AssistUI.swift), [assist-worker.ts](../../packages/experimental/desktop-operation/src/assist-worker.ts) | Track `AVSpeechSynthesizerDelegate` `willSpeakRangeOfSpeechString` character offsets per `(turnSeq, utteranceId)`. When `< 20 ms` `stopSpeaking(at: .immediate)` fires on `barge_in_drain`, send `{ turnSeq, spokenPrefix, spokenComplete: false }` so the next follow-up prompt records only what the user actually heard alongside verified action outcomes. |
+| Session-scoped hands-free EOU | [assist-voice-host.ts](../../packages/experimental/desktop-operation/src/assist-voice-host.ts), [main.swift](../../packages/experimental/desktop-operation/native-assist/swift/main.swift) | Keep physical Push-to-Talk as default. When the user enables hands-free follow-up on the floating bar during `awaiting_followup`, run two-tier endpointing: Silero VAD detects speech boundaries, a `vadShortSilenceMs` (`380 ms`) pause runs a fast local SenseVoice pass, incomplete trailing clauses extend wait up to `semanticHoldMaxMs` (`1500 ms`), and complete utterances enter the `1200 ms` cancelable preview pill. |
+| Five-stage latency telemetry | [assist-protocol.ts](../../packages/experimental/desktop-operation/src/assist-protocol.ts), [verify-desktop-operation-macos-installed.mjs](../../scripts/verify-desktop-operation-macos-installed.mjs) | Record monotonic per-turn durations (`eouMs`, `sttMs`, `ttftMs`, `verifyMs`, `ttsStartMs`) across helper, Host and sealed worker with zero audio, transcript, title or field-value content, and export P50/P95 summaries to qualification benchmarks. |
+
+## Protocol, privacy and policy rules
+
+1. **UTF-8-safe spoken truncation and SessionEvent fidelity.** Convert `NSRange` UTF-16 character offsets from `AVSpeechSynthesizerDelegate` to valid UTF-8 scalar boundaries before emitting `spokenPrefix`. When speech finishes normally, emit `spokenComplete: true`; when interrupted by PTT, takeover, target input or mute, record the truncated prefix in the worker’s turn-settlement metadata before the next user `SessionEvent` is appended to `_no-cwd` JSONL (model-visible iff logged).
+2. **Bounded hands-free microphone lifetime and self-echo guard.** Never run wake-word detection or background listening outside an active paired session. Hands-free capture may arm only in `awaiting_followup` when `AVSpeechSynthesizer` is silent (suppressing acoustic self-triggering without requiring full WebRTC AEC; interrupting active speech still uses explicit PTT or click), zeroes and frees volatile PCM buffers immediately on transition to `paused`, `takeover`, `terminated` or `pausedLeaseTimeoutMs` expiry, and caps single-utterance buffers at `maxPttDurationMs` (`60000 ms`).
+3. **Deterministic bilingual semantic hold.** Evaluate only the local interim SenseVoice string in memory: hold up to `semanticHoldMaxMs` when the trimmed clause ends with hesitation fillers, trailing conjunctions/prepositions or a transitive action verb missing its object (Chinese `把`/`将`/`改成`/`填成`/`然后`/`以及`/`呃`/`那个`, English `to`/`into`/`with`/`and`/`then`/`uh`/`um`), and commit immediately at `vadShortSilenceMs` when the clause is syntactically closed or hits `semanticHoldMaxMs`. Speaking again during the `1200 ms` preview pill discards the pending draft and resumes capture.
+4. **Sealed policy defaults and validation.** Add `spokenProgressTruncationEnabled` (`false`), `handsFreeFollowupEnabled` (`false`), `vadShortSilenceMs` (`380`) and `semanticHoldMaxMs` (`1500`) to `DesktopAssistPolicyConfig` in [assist-config.ts](../../packages/experimental/desktop-operation/src/assist-config.ts). Reject `handsFreeFollowupEnabled: true` unless `multiTurnEnabled && voiceInputEnabled`, require `0 < vadShortSilenceMs < semanticHoldMaxMs <= 5000`, and keep `idleFollowupTimeoutMs` pause bounds capped by `maxPttDurationMs + barTranscribeTimeoutMs + transcriptPreviewMs`.
+
+## Staged delivery and acceptance
+
+| Sub-stage | Deliverable | Advancement evidence |
+| --- | --- | --- |
+| P2.5a · Spoken-progress truncation | `AVSpeechSynthesizerDelegate` offset tracking, UTF-16-to-UTF-8 boundary conversion, truncated `spokenPrefix` propagation on `barge_in_drain`/`turn_settled` and logged follow-up context annotation. | Interrupting multi-step Chinese/English/mixed guidance mid-sentence records exact heard prefix with zero broken UTF-8 code units; next follow-up resumes from the interrupted step without repeating verified edits. |
+| P2.5b · Five-stage latency telemetry | Monotonic five-stage timing collector (`eouMs`, `sttMs`, `ttftMs`, `verifyMs`, `ttsStartMs`), privacy scrubber assertion and P50/P95 benchmark reporter. | Telemetry payloads contain numeric stage timings and turn ordinals only; `30` balanced voice turns on `Notes.app` and `TextEdit.app` report complete P50/P95 breakdowns with zero dropped stage markers. |
+| P2.5c · Session-scoped hands-free EOU | Opt-in floating-bar hands-free toggle in `awaiting_followup`, Silero VAD + bilingual semantic hold state machine, speaker-active guard and immediate buffer teardown on pause/takeover/termination. | Mid-sentence `700 ms` hesitation pauses (`"把部门改成……社区服务部"`) merge into one turn (`>= 90%` non-premature split rate across `30` scripted utterances), closed commands commit within `<= 550 ms` P50 EOU, and `AVSpeechSynthesizer` playback triggers zero self-captures. |
+
+## Release gates and rollback
+
+- **Package size and offline reuse.** Pass [the desktop bundle hygiene check](../../scripts/verify-desktop-cua-hygiene.mjs) with `< 15,000,000` bytes total compressed DMG delta, reusing the on-demand SenseVoice/Silero cache with zero bundled weights or media runtimes.
+- **Privacy, lifecycle and snapshot gates.** Verify zero raw audio bytes on disk or network, zero active microphone taps outside `awaiting_followup`/PTT, per-file 100% `test:coverage`, and updated [keyless recorded-session snapshots](../testing.md) covering mid-utterance barge-in truncation and semantic hold.
+- **Boundary isolation.** Leave official `apps/desktop`, `packages/bundle/desktop-app`, `desktop-companion` and `packages/core/agent-loop` unchanged, adding zero upstream patches to [the intake registry](../../scripts/upstream-intake-registry.ts).
+- **Independent rollback.** Keep `spokenProgressTruncationEnabled` and `handsFreeFollowupEnabled` independently switchable in the sealed policy manifest (`manifest`); disabling either restores Stage P2 physical PTT behavior without any SQLite or session-format migration.

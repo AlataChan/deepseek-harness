@@ -54,19 +54,58 @@ export function nestedCodeBundles(root: string): string[] {
   return bundles
 }
 
+/** Default Keychain certificate common name for persistent local macOS internal builds. */
+export const DEFAULT_LOCAL_CODESIGN_CERT_NAME = 'Octopus Local Dev'
+
+/**
+ * Resolve the macOS codesigning identity for local one-shot internal builds.
+ * Returns `'-'` in CI or release operations so automated builds stay deterministic,
+ * honors an explicit `OCTOPUS_LOCAL_CODESIGN_IDENTITY`, or auto-selects the exact
+ * `"Octopus Local Dev"` Keychain certificate when present so macOS TCC permissions
+ * survive local reinstalls.
+ * @param env - process environment variables.
+ * @returns codesigning identity string or `'-'` for ad-hoc signing.
+ */
+export function resolveLocalInternalCodesignIdentity(env: NodeJS.ProcessEnv = process.env): string {
+  if (
+    env.CI === 'true'
+    || env.CI === '1'
+    || env.GITHUB_ACTIONS === 'true'
+    || env.GITHUB_ACTIONS === '1'
+    || (env.DSH_RELEASE_OPERATION !== undefined && env.DSH_RELEASE_OPERATION.trim().length > 0)
+  ) {
+    return '-'
+  }
+  if (env.OCTOPUS_LOCAL_CODESIGN_IDENTITY !== undefined) {
+    const trimmed = env.OCTOPUS_LOCAL_CODESIGN_IDENTITY.trim()
+    return trimmed.length === 0 || trimmed === '-' ? '-' : trimmed
+  }
+  const listed = spawnSync('/usr/bin/security', ['find-identity', '-v', '-p', 'codesigning'], { encoding: 'utf8' })
+  if (
+    listed.status === 0
+    && typeof listed.stdout === 'string'
+    && listed.stdout.includes(`"${DEFAULT_LOCAL_CODESIGN_CERT_NAME}"`)
+  ) {
+    return DEFAULT_LOCAL_CODESIGN_CERT_NAME
+  }
+  return '-'
+}
+
 /**
  * Prepare all embedded native code for readiness without importing signing credentials.
  * The downloaded Node executable retains its verified signature until public signing.
  * @param app - assembled application directory.
+ * @param signingIdentity - ad-hoc `'-'` (default) or persistent local codesign identity.
  */
-export function prepareDesktopMachO(app: string): void {
+export function prepareDesktopMachO(app: string, signingIdentity = '-'): void {
+  const identity = signingIdentity.trim() || '-'
   const node = join(app, 'Contents/Resources/resources/node')
   const verifiedNode = spawnSync('/usr/bin/codesign', ['--verify', '--strict', node], { encoding: 'utf8' })
   if (verifiedNode.status !== 0) throw new Error(`Cannot verify downloaded Node: ${verifiedNode.stderr}`)
   const contents = join(app, 'Contents')
   for (const path of [...machOFiles(contents), ...nestedCodeBundles(contents)]) {
     if (path === node) continue
-    const signed = spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', path], { encoding: 'utf8' })
+    const signed = spawnSync('/usr/bin/codesign', ['--force', '--sign', identity, '--timestamp=none', path], { encoding: 'utf8' })
     if (signed.status !== 0) throw new Error(`Cannot prepare native code: ${path}: ${signed.stderr}`)
     const verified = spawnSync('/usr/bin/codesign', ['--verify', '--strict', path], { encoding: 'utf8' })
     if (verified.status !== 0) throw new Error(`Cannot verify prepared native code: ${path}: ${verified.stderr}`)
@@ -275,7 +314,7 @@ export function verifyAssistHelperAfterSeal(
 
   if (mode === 'public') {
     const entCheck = spawnSync('/usr/bin/codesign', ['--display', '--entitlements', ':-', helperPath], { encoding: 'utf8' })
-    const entOut = `${entCheck.stdout ?? ''}\n${entCheck.stderr ?? ''}`
+    const entOut = `${entCheck.stdout}\n${entCheck.stderr}`
     if (entCheck.status !== 0 || !entOut.includes('<key>com.apple.security.device.audio-input</key>')) {
       throw new Error(`Public assist helper lacks com.apple.security.device.audio-input entitlement (${helperPath}):\n${entOut}`)
     }
@@ -365,7 +404,9 @@ export function verifyAssistHelperAfterSeal(
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [app, identity, team, entitlements] = process.argv.slice(2)
-  if (app === '--prepare' && identity) prepareDesktopMachO(identity)
+  if (app === '--resolve-local-identity') {
+    process.stdout.write(`${resolveLocalInternalCodesignIdentity(process.env)}\n`)
+  } else if (app === '--prepare' && identity) prepareDesktopMachO(identity, team || '-')
   else if (app === '--verify-bundle' && identity && (team === 'internal' || team === 'public')) {
     verifyDesktopBundleSignatures(identity, team, entitlements)
     process.stdout.write(`verify-desktop-bundle-signatures OK: ${JSON.stringify({ app: identity, mode: team })}\n`)

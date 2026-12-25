@@ -448,6 +448,11 @@ export interface DesktopAssistHostOps {
     args: readonly string[],
     timeoutMs: number,
   ) => { readonly status: number | null; readonly stdout: string; readonly stderr?: string }
+  /** Optional seam for async `--request-microphone` helper invocation in tests. */
+  readonly requestMicrophoneCli?: (
+    helperPath: string,
+    timeoutMs: number,
+  ) => Promise<{ readonly status: number | null; readonly stdout: string }>
   /** Optional seam for inspecting responsible `.app` signing metadata (`CDHash` / signing mode). */
   readonly inspectResponsibleBuild?: (paths: SealedAssistBundlePaths) => DesktopAssistResponsibleBuildInfo
   /** Optional seam for resolving running target app version and signing team. */
@@ -4331,6 +4336,37 @@ export class DesktopAssistService {
   }
 
   /**
+   * Trigger the native macOS microphone authorization prompt when Microphone permission is still
+   * `not-determined`, falling back to opening the corresponding System Settings Privacy pane
+   * whenever permission was previously denied/restricted, the prompt was declined, or another
+   * pane was requested.
+   * @param pane - Privacy pane target (`accessibility`, `input-monitoring`, `screen-recording`, or `microphone`).
+   * @returns Whether authorization or System Settings navigation succeeded.
+   */
+  async openOrRequestPrivacySettings(pane: DesktopAssistPrivacyPane): Promise<DesktopAssistSimpleActionResult> {
+    if (pane === 'microphone' && this.ops.platform() === 'darwin' && this.ops.arch() === 'arm64') {
+      const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
+      if (sealed !== undefined) {
+        /* v8 ignore next -- production default invokes signed helper subprocess */
+        const cliRunner = this.ops.runHelperCli ?? defaultRunHelperCli
+        const probeRes = cliRunner(sealed.helperPath, ['--probe-permissions'], 2_500)
+        const probedMic = probeRes.status === 0 && probeRes.stdout.trim().length > 0
+          ? parseHelperProbeStdout(probeRes.stdout).permissions?.microphone
+          : undefined
+        if (probedMic === 'not-determined') {
+          /* v8 ignore next -- production default invokes signed helper subprocess */
+          const requestMic = this.ops.requestMicrophoneCli ?? defaultRequestMicrophoneCli
+          const reqRes = await requestMic(sealed.helperPath, 62_000)
+          if (reqRes.status === 0 && parseRequestMicrophoneStdout(reqRes.stdout) === 'authorized') {
+            return { ok: true, detail: 'authorized' }
+          }
+        }
+      }
+    }
+    return this.openPrivacySettings(pane)
+  }
+
+  /**
    * Reveal the responsible sealed `.app` bundle in Finder (`open -R`) as an accessible fallback to dragging.
    * @returns Whether Finder reveal succeeded.
    */
@@ -5179,6 +5215,46 @@ function defaultRunHelperCli(
   }
 }
 
+function defaultRequestMicrophoneCli(
+  helperPath: string,
+  timeoutMs: number,
+): Promise<{ readonly status: number | null; readonly stdout: string }> {
+  if (!existsSync(helperPath)) {
+    return Promise.resolve({ status: -1, stdout: '' })
+  }
+  return new Promise((resolveRun) => {
+    let settled = false
+    let stdout = ''
+    let child: ChildProcess
+    try {
+      child = spawn(helperPath, ['--request-microphone'], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+      })
+    } catch {
+      resolveRun({ status: -1, stdout: '' })
+      return
+    }
+    const finish = (status: number | null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolveRun({ status, stdout })
+    }
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM') } catch { /* ignore */ }
+      finish(-1)
+    }, Math.max(500, timeoutMs))
+    timer.unref()
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      if (stdout.length < 65_536) stdout += chunk
+    })
+    child.once('error', () => { finish(-1) })
+    child.once('close', (code) => { finish(code) })
+  })
+}
+
 function defaultRunOpenCommand(
   args: readonly string[],
 ): { readonly status: number | null; readonly stderr?: string } {
@@ -5358,6 +5434,26 @@ interface RawProbeWindowRow {
   readonly order: number
   readonly bounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
   readonly document?: string | undefined
+}
+
+function parseRequestMicrophoneStdout(
+  stdout: string,
+): 'authorized' | 'denied' | 'not-determined' | 'restricted' | undefined {
+  for (const line of stdout.trim().split('\n').reverse()) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('{')) continue
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (typeof parsed !== 'object' || parsed === null) continue
+      const mic = (parsed as Record<string, unknown>).microphone
+      if (mic === 'authorized' || mic === 'denied' || mic === 'not-determined' || mic === 'restricted') {
+        return mic
+      }
+    } catch {
+      /* ignore non-JSON diagnostic lines */
+    }
+  }
+  return undefined
 }
 
 function parseHelperProbeStdout(stdout: string): {

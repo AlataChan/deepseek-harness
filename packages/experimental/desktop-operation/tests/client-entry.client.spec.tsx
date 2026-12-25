@@ -1663,7 +1663,7 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     await act(async () => {
       vi.advanceTimersByTime(1_600)
     })
-    expect(pollCalls.some(c => c.probeApps === false)).toBe(true)
+    expect(pollCalls.some(c => !c.probeApps)).toBe(true)
     vi.useRealTimers()
   })
 
@@ -2029,7 +2029,7 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     await waitFor(() => { expect(document.querySelector('[data-assist-voice-stop-record]')).toBeTruthy() })
     fireEvent.click(document.querySelector('[data-assist-voice-stop-record]') as HTMLButtonElement)
     await waitFor(() => {
-      expect((screen.getByLabelText(zh['prepare.taskLabel']) as HTMLTextAreaElement).value).toBe('打开备忘录写会议纪要')
+      expect(screen.getByLabelText<HTMLTextAreaElement>(zh['prepare.taskLabel']).value).toBe('打开备忘录写会议纪要')
     })
 
     transcribeImpl = async () => ok({ ok: true, text: '补充预算评审', audioSeconds: 0.7, inferenceSeconds: 0.1 })
@@ -2037,7 +2037,7 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     await waitFor(() => { expect(document.querySelector('[data-assist-voice-stop-record]')).toBeTruthy() })
     fireEvent.click(document.querySelector('[data-assist-voice-stop-record]') as HTMLButtonElement)
     await waitFor(() => {
-      expect((screen.getByLabelText(zh['prepare.taskLabel']) as HTMLTextAreaElement).value).toBe('打开备忘录写会议纪要 补充预算评审')
+      expect(screen.getByLabelText<HTMLTextAreaElement>(zh['prepare.taskLabel']).value).toBe('打开备忘录写会议纪要 补充预算评审')
     })
 
     /* Select Ctrl+Alt+Space shortcut and launch. */
@@ -2108,10 +2108,10 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     expect(await okFalsePrepSrc.prepareVoiceModel()).toEqual({ ok: false, detail: 'VOICE_DISABLED' })
 
     /* Cover microphone permission row for authorized, restricted, not-determined, and unknown states. */
-    const expectedMicLabels = {
-      authorized: '已授权',
-      restricted: '未授权',
-      'not-determined': '首次语音时授权',
+    const expectedMicStates = {
+      authorized: { label: '已授权', dot: 'done', button: '打开系统设置' },
+      restricted: { label: '未授权', dot: 'error', button: '打开系统设置' },
+      'not-determined': { label: '待点击授权', dot: 'warning', button: '点击授权' },
     } as const
     for (const micPerm of ['authorized', 'restricted', 'not-determined'] as const) {
       const micSource = createAssistSource(makeRemote({
@@ -2130,17 +2130,75 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
       )
       await waitFor(() => {
         const row = document.querySelector('[data-assist-perm-row="microphone"]')
-        expect(row?.textContent).toContain(expectedMicLabels[micPerm])
+        expect(row?.textContent).toContain(expectedMicStates[micPerm].label)
+        expect(row?.textContent).toContain(expectedMicStates[micPerm].button)
+        expect(row?.querySelector('[data-state]')?.getAttribute('data-state')).toBe(expectedMicStates[micPerm].dot)
       })
     }
 
-    /* Cover unknown microphone state (voiceInputEnabled without probed permissions) and deduplicated error text. */
+    /* Cover 1-click microphone authorization button: shows spinner only while awaiting macOS, then refreshes to granted. */
+    let micAuthorizedNow = false
+    const micGate: { resolve: (() => void) | null } = { resolve: null }
+    let micRefreshCalls = 0
+    const micReqSource = createAssistSource(makeRemote({
+      getSetupSnapshot: async () => {
+        micRefreshCalls += 1
+        return ok(makeSnapshot({
+          permissions: {
+            accessibility: true,
+            inputMonitoring: true,
+            screenRecording: true,
+            microphone: micAuthorizedNow ? 'authorized' : 'not-determined',
+          },
+        }))
+      },
+      openPrivacySettings: async ({ pane }) => {
+        expect(pane).toBe('microphone')
+        await new Promise<void>((r) => { micGate.resolve = r })
+        micAuthorizedNow = true
+        return ok({ ok: true, detail: 'authorized' })
+      },
+    }).remote)
+    micReqSource.openModal('real')
+    rerender(
+      <DesktopAssistModal
+        source={micReqSource}
+        readComposerDraft={() => ''}
+        getUiLocale={() => 'zh'}
+        t={tZh}
+      />,
+    )
+    await waitFor(() => {
+      const row = document.querySelector('[data-assist-perm-row="microphone"]')
+      expect(row?.querySelector('[data-state]')?.getAttribute('data-state')).toBe('warning')
+    })
+    const micBtn = document.querySelector('[data-assist-perm-row="microphone"] button') as HTMLButtonElement
+    fireEvent.click(micBtn)
+    await waitFor(() => {
+      const row = document.querySelector('[data-assist-perm-row="microphone"]')
+      expect(row?.querySelector('[data-state]')?.getAttribute('data-state')).toBe('ongoing')
+      expect(row?.textContent).toContain('等待系统授权…')
+      expect((row?.querySelector('button') as HTMLButtonElement).disabled).toBe(true)
+    })
+    micGate.resolve?.()
+    await waitFor(() => {
+      const row = document.querySelector('[data-assist-perm-row="microphone"]')
+      expect(row?.querySelector('[data-state]')?.getAttribute('data-state')).toBe('done')
+      expect(row?.textContent).toContain('已授权')
+      expect(micRefreshCalls).toBeGreaterThanOrEqual(2)
+    })
+
+    /* Cover loading unknown row (spinner while loading) vs settled unknown row (static idle dot) and deduplicated error text. */
+    const setupGate: { resolve: (() => void) | null } = { resolve: null }
     const unknownMicSource = createAssistSource(makeRemote({
-      getSetupSnapshot: async () => ok(makeSnapshot({
-        guideEnabled: true,
-        canLaunchGuide: true,
-        permissions: undefined,
-      })),
+      getSetupSnapshot: async () => {
+        await new Promise<void>((r) => { setupGate.resolve = r })
+        return ok(makeSnapshot({
+          guideEnabled: true,
+          canLaunchGuide: true,
+          permissions: undefined,
+        }))
+      },
       getVoiceStatus: async () => ok({ ...voicePhase, voiceInputEnabled: true }),
       startTask: async () => ok({ ok: false, code: 'LAUNCH_FAILED', reason: 'same launch failure' }),
     }).remote)
@@ -2156,6 +2214,13 @@ describe('desktop-operation client entries, practice modal, real setup, and tool
     await waitFor(() => {
       const row = document.querySelector('[data-assist-perm-row="microphone"]')
       expect(row?.textContent).toContain('未检查')
+      expect(row?.querySelector('[data-state]')?.getAttribute('data-state')).toBe('ongoing')
+    })
+    setupGate.resolve?.()
+    await waitFor(() => {
+      const row = document.querySelector('[data-assist-perm-row="microphone"]')
+      expect(row?.textContent).toContain('未检查')
+      expect(row?.querySelector('[data-state]')?.getAttribute('data-state')).toBe('idle')
     })
     const taskBox = document.querySelector('textarea') as HTMLTextAreaElement
     fireEvent.change(taskBox, { target: { value: 'Play slides' } })

@@ -325,6 +325,95 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
     expect(failEmptyStderr.revealAppInFinder()).toEqual({ ok: false, detail: 'reveal_failed' })
   })
 
+  it('requests native microphone authorization when not-determined and falls back to System Settings otherwise', async () => {
+    const openCalls: string[][] = []
+    let micRequestCalls = 0
+    let requestOutcome: { status: number | null; stdout: string } = {
+      status: 0,
+      stdout: '[octopus-assist-helper][macos-compat] {}\n{"ok":true,"microphone":"authorized"}\n',
+    }
+    let probedMic: 'not-determined' | 'denied' | 'authorized' = 'not-determined'
+    let probeStatus = 0
+    const svc = new DesktopAssistService({}, [], makeHostOps({
+      runHelperCli: (_helper, args) => {
+        expect(args).toEqual(['--probe-permissions'])
+        return {
+          status: probeStatus,
+          stdout: probeStatus === 0
+            ? JSON.stringify({
+              ok: true,
+              permissions: {
+                accessibility: true,
+                inputMonitoring: true,
+                screenRecording: true,
+                microphone: probedMic,
+              },
+            })
+            : '',
+        }
+      },
+      requestMicrophoneCli: async () => {
+        micRequestCalls += 1
+        return requestOutcome
+      },
+      runOpenCommand: (args) => {
+        openCalls.push([...args])
+        return { status: 0 }
+      },
+    }))
+
+    const ctx = new Context()
+    const fiber = ctx.plugin(DesktopAssistRemote, { service: svc })
+    await fiber.await()
+    const remote = ctx.get('desktopAssistRemote')!
+
+    /* Undetermined -> native prompt succeeds -> returns authorized directly without opening System Settings. */
+    expect(await remote.openPrivacySettings({ pane: 'microphone' })).toEqual({ ok: true, detail: 'authorized' })
+    expect(micRequestCalls).toBe(1)
+    expect(openCalls).toEqual([])
+
+    /* Undetermined -> user declines or helper returns malformed/non-object JSON -> falls back to System Settings. */
+    for (const reply of [
+      { status: 0, stdout: '{"ok":true,"microphone":"denied"}\n' },
+      { status: 0, stdout: 'not-json\n{bad-json\nnull\n{"ok":true}\n' },
+      { status: 1, stdout: '' },
+    ]) {
+      requestOutcome = reply
+      expect(await remote.openPrivacySettings({ pane: 'microphone' })).toEqual({ ok: true, detail: 'microphone' })
+    }
+    expect(openCalls).toHaveLength(3)
+    expect(openCalls.every(a => a[0] === 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone')).toBe(true)
+
+    /* Already denied -> skips --request-microphone and opens System Settings directly. */
+    const callsBeforeDenied = micRequestCalls
+    probedMic = 'denied'
+    expect(await remote.openPrivacySettings({ pane: 'microphone' })).toEqual({ ok: true, detail: 'microphone' })
+    expect(micRequestCalls).toBe(callsBeforeDenied)
+
+    /* Probe failure -> opens System Settings directly. */
+    probeStatus = 1
+    expect(await remote.openPrivacySettings({ pane: 'microphone' })).toEqual({ ok: true, detail: 'microphone' })
+    expect(micRequestCalls).toBe(callsBeforeDenied)
+
+    /* Unsealed runtime -> falls back cleanly to System Settings. */
+    const unsealedOpens: string[][] = []
+    const unsealedSvc = new DesktopAssistService({}, [], makeHostOps({
+      execPath: () => '/usr/bin/node',
+      runOpenCommand: (args) => {
+        unsealedOpens.push([...args])
+        return { status: 0 }
+      },
+    }))
+    expect(await unsealedSvc.openOrRequestPrivacySettings('microphone')).toEqual({ ok: true, detail: 'microphone' })
+    expect(unsealedOpens).toEqual([['x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone']])
+
+    /* Non-macOS -> returns unsupported_platform. */
+    const winSvc = new DesktopAssistService({}, [], makeHostOps({ platform: () => 'win32', arch: () => 'x64' }))
+    expect(await winSvc.openOrRequestPrivacySettings('microphone')).toEqual({ ok: false, detail: 'unsupported_platform' })
+
+    await fiber.dispose()
+  })
+
   it('validates startInteractiveTask inputs, relays policy refusals, and tracks active run stop', async () => {
     const svc = new DesktopAssistService({}, [], makeHostOps())
     const ctx = new Context()

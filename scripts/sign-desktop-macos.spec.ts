@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  DEFAULT_LOCAL_CODESIGN_CERT_NAME,
   machOFiles,
   nestedCodeBundles,
   prepareDesktopMachO,
+  resolveLocalInternalCodesignIdentity,
   signDesktopMachO,
   verifyAssistHelperAfterSeal,
   verifyDesktopBundleSignatures,
@@ -34,12 +36,52 @@ it('prepares embedded addons and helpers while retaining the downloaded Node sig
     expect(native.mock.calls[0]?.[1]).toEqual(['--verify', '--strict', node])
     const signed = native.mock.calls.filter(call => call[1].includes('--force')).map(call => call[1].at(-1))
     expect(signed).toEqual([addon, helper])
+
+    native.mockClear()
+    prepareDesktopMachO(app, DEFAULT_LOCAL_CODESIGN_CERT_NAME)
+    const localSignedCalls = native.mock.calls.filter(call => call[1].includes('--force'))
+    expect(localSignedCalls.every(call => call[1][2] === DEFAULT_LOCAL_CODESIGN_CERT_NAME)).toBe(true)
+
     native.mockImplementation((_command, args) => ({
       status: args.includes('--verify') && args.at(-1) === addon ? 1 : 0,
       stderr: 'invalid addon signature',
     }))
     expect(() => { prepareDesktopMachO(app) }).toThrow(/verify prepared native code/)
   } finally { rmSync(app, { recursive: true, force: true }) }
+})
+
+describe('resolveLocalInternalCodesignIdentity', () => {
+  it('forces ad-hoc in CI/release, honors explicit override, and auto-detects only Octopus Local Dev', () => {
+    expect(resolveLocalInternalCodesignIdentity({ CI: 'true', OCTOPUS_LOCAL_CODESIGN_IDENTITY: 'Custom' })).toBe('-')
+    expect(resolveLocalInternalCodesignIdentity({ GITHUB_ACTIONS: 'true' })).toBe('-')
+    expect(resolveLocalInternalCodesignIdentity({ DSH_RELEASE_OPERATION: 'release' })).toBe('-')
+    expect(native).not.toHaveBeenCalled()
+
+    expect(resolveLocalInternalCodesignIdentity({ OCTOPUS_LOCAL_CODESIGN_IDENTITY: '  My Local Cert  ' })).toBe('My Local Cert')
+    expect(resolveLocalInternalCodesignIdentity({ OCTOPUS_LOCAL_CODESIGN_IDENTITY: '   ' })).toBe('-')
+    expect(resolveLocalInternalCodesignIdentity({ OCTOPUS_LOCAL_CODESIGN_IDENTITY: '-' })).toBe('-')
+    expect(native).not.toHaveBeenCalled()
+
+    /* Ignore arbitrary enterprise or unrelated certificates in Keychain. */
+    native.mockReturnValue({
+      status: 0,
+      stdout: '  1) 33B144884DEBEA24BDEE18812AF979B735263B55 "s-hi.agent@7AEDD847.cas"\n     1 valid identities found\n',
+      stderr: '',
+    })
+    expect(resolveLocalInternalCodesignIdentity({})).toBe('-')
+
+    /* Auto-select exact Octopus Local Dev certificate when present. */
+    native.mockReturnValue({
+      status: 0,
+      stdout: `  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "${DEFAULT_LOCAL_CODESIGN_CERT_NAME}"\n     1 valid identities found\n`,
+      stderr: '',
+    })
+    expect(resolveLocalInternalCodesignIdentity({})).toBe(DEFAULT_LOCAL_CODESIGN_CERT_NAME)
+
+    /* Fall back cleanly if security fails. */
+    native.mockReturnValue({ status: 1, stdout: '', stderr: 'keychain locked' })
+    expect(resolveLocalInternalCodesignIdentity({})).toBe('-')
+  })
 })
 
 describe('native desktop signing inventory', () => {

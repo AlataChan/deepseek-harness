@@ -1861,6 +1861,22 @@ func probeMicrophoneAuthorizationStatus() -> String {
   }
 }
 
+func runRequestMicrophone() {
+  MacOSCompat.logStartupSummary()
+  let current = AVCaptureDevice.authorizationStatus(for: .audio)
+  if current == .notDetermined {
+    let sem = DispatchSemaphore(value: 0)
+    AVCaptureDevice.requestAccess(for: .audio) { _ in
+      sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 60.0)
+  }
+  emitJSON([
+    "ok": true,
+    "microphone": probeMicrophoneAuthorizationStatus(),
+  ])
+}
+
 func runProbePermissions() {
   MacOSCompat.logStartupSummary()
   var perms = AssistPermissions()
@@ -5091,6 +5107,11 @@ if argv.contains("--probe-ancestor-ax-liveness") {
   let elapsedMs = (assist_monotonic_ns() - t0) / 1_000_000
   emitJSON(["ok": alive, "pid": pid, "elapsedMs": elapsedMs])
   exit(alive ? 0 : 1)
+}
+
+if argv.contains("--request-microphone") {
+  runRequestMicrophone()
+  exit(0)
 }
 
 if argv.contains("--probe-permissions") {

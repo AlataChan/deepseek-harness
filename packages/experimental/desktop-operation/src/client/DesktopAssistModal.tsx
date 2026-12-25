@@ -153,6 +153,7 @@ export function DesktopAssistModal({
   const [preferTextOnly, setPreferTextOnly] = useState(true)
   const [previewingWindowId, setPreviewingWindowId] = useState<number | null>(null)
   const [previewMessage, setPreviewMessage] = useState<string | null>(null)
+  const [requestingMic, setRequestingMic] = useState(false)
   const [launchNotice, setLaunchNotice] = useState<{ readonly ok: boolean; readonly text: string } | null>(null)
   const [checkingRecoveryId, setCheckingRecoveryId] = useState<string | null>(null)
   const [recoveryResults, setRecoveryResults] = useState<Readonly<Record<string, AssistClientRecoveryCheckValue>>>({})
@@ -391,7 +392,17 @@ export function DesktopAssistModal({
     }
   }
 
-  const handleOpenSettings = (pane: DesktopAssistPrivacyPane): void => {
+  const handleOpenSettings = async (pane: DesktopAssistPrivacyPane): Promise<void> => {
+    if (pane === 'microphone') {
+      setRequestingMic(true)
+      try {
+        await source.openPrivacySettings(pane)
+        await source.refreshSetup(true)
+      } finally {
+        setRequestingMic(false)
+      }
+      return
+    }
     void source.openPrivacySettings(pane)
   }
 
@@ -534,34 +545,51 @@ export function DesktopAssistModal({
     titleKey: DesktopAssistKey,
     descKey: DesktopAssistKey,
     status: 'granted' | 'missing' | 'prompt-on-use' | 'unknown',
-  ) => (
-    <div className={css.permRow} data-assist-perm-row={pane}>
-      <div className={css.permMeta}>
-        <span className={css.permNameRow}>
-          <StateDot state={status === 'granted' ? 'done' : status === 'missing' ? 'error' : 'ongoing'} />
-          <span>{t(titleKey)}</span>
-          <span className={css.note}>
-            {status === 'granted'
-              ? t('perms.granted')
-              : status === 'missing'
-                ? t('perms.missing')
-                : status === 'prompt-on-use'
-                  ? t('perms.promptOnUse')
-                  : t('perms.unknown')}
+  ) => {
+    const isMicRequestButton = pane === 'microphone' && status === 'prompt-on-use'
+    const dotState = (pane === 'microphone' && requestingMic) || (status === 'unknown' && state.loading)
+      ? 'ongoing'
+      : status === 'granted'
+        ? 'done'
+        : status === 'missing'
+          ? 'error'
+          : status === 'prompt-on-use'
+            ? 'warning'
+            : 'idle'
+    return (
+      <div className={css.permRow} data-assist-perm-row={pane}>
+        <div className={css.permMeta}>
+          <span className={css.permNameRow}>
+            <StateDot state={dotState} />
+            <span>{t(titleKey)}</span>
+            <span className={css.note}>
+              {status === 'granted'
+                ? t('perms.granted')
+                : status === 'missing'
+                  ? t('perms.missing')
+                  : status === 'prompt-on-use'
+                    ? t('perms.promptOnUse')
+                    : t('perms.unknown')}
+            </span>
           </span>
-        </span>
-        <p className={css.note}>{t(descKey)}</p>
+          <p className={css.note}>{t(descKey)}</p>
+        </div>
+        <button
+          type="button"
+          className={css.pillBtn}
+          disabled={isMicRequestButton && requestingMic}
+          onClick={() => { void handleOpenSettings(pane) }}
+        >
+          <IconSettingsOutlineRegular size={13} />
+          <span>
+            {isMicRequestButton
+              ? (requestingMic ? t('perms.requestingMicAccess') : t('perms.requestMicAccess'))
+              : t('perms.openSettings')}
+          </span>
+        </button>
       </div>
-      <button
-        type="button"
-        className={css.pillBtn}
-        onClick={() => { handleOpenSettings(pane) }}
-      >
-        <IconSettingsOutlineRegular size={13} />
-        <span>{t('perms.openSettings')}</span>
-      </button>
-    </div>
-  )
+    )
+  }
 
   return createPortal(
     <div
@@ -1218,7 +1246,7 @@ export function DesktopAssistModal({
                             type="button"
                             className={css.pillBtn}
                             data-assist-voice-mic-settings=""
-                            onClick={() => { handleOpenSettings('microphone') }}
+                            onClick={() => { void handleOpenSettings('microphone') }}
                           >
                             {t('voice.openMicSettings')}
                           </button>

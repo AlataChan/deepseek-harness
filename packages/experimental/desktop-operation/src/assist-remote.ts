@@ -80,15 +80,16 @@ export class DesktopAssistRemote extends TypertRemoteService {
   }
 
   /**
-   * Open the exact macOS System Settings Privacy & Security pane for one assistance permission.
+   * Request native macOS microphone authorization when still undetermined, or open the exact
+   * macOS System Settings Privacy & Security pane for one assistance permission.
    * @param input - Closed privacy pane identifier.
-   * @returns Whether the System Settings URL launch succeeded.
+   * @returns Whether authorization or the System Settings URL launch succeeded.
    */
   @Remote
   openPrivacySettings(input: {
     readonly pane: DesktopAssistPrivacyPane
   }): Promise<DesktopAssistSimpleActionResult> {
-    return Promise.resolve(this.service.openPrivacySettings(input.pane))
+    return this.service.openOrRequestPrivacySettings(input.pane)
   }
 
   /**

@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for 2026-12-24-octopus-desktop-assistance-p3-pointer-control.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-12-24-octopus-desktop-assistance-p3-pointer-control.md
+/octopus-desktop-assistance-stage-p3-three-tier-grounded-action-and-window-fenced-pointer-control:
+  en: 2f8d3ef2c8240716
+  zh: 104a92fd8a7a0812
+/octopus-desktop-assistance-stage-p3-three-tier-grounded-action-and-window-fenced-pointer-control/summary:
+  en: 685e11090f5992cb
+  zh: f91953eca9835b86
+/octopus-desktop-assistance-stage-p3-three-tier-grounded-action-and-window-fenced-pointer-control/three-tier-grounded-action-ladder:
+  en: 3c012359098d1caf
+  zh: 8a11dc136d285bc5
+/octopus-desktop-assistance-stage-p3-three-tier-grounded-action-and-window-fenced-pointer-control/four-pre-click-safety-fences-and-takeover-rules:
+  en: 963d57f74dfe0a9a
+  zh: 10ed165c1487777d
+/octopus-desktop-assistance-stage-p3-three-tier-grounded-action-and-window-fenced-pointer-control/sealed-policy-and-staged-qualification:
+  en: 9808763bcf386ad2
+  zh: 7388b68c151d6a4c
+/octopus-desktop-assistance-stage-p3-three-tier-grounded-action-and-window-fenced-pointer-control/release-gates-and-recovery:
+  en: fe6eea3ae288dbfe
+  zh: f4037fe26bd4b1bd

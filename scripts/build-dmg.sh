@@ -468,9 +468,16 @@ if [[ "$PHASE" == sign ]]; then
     || fail "Refusing to sign or promote an operator-readiness bundle or bundle with diagnostic residue"
   node --import tsx/esm "$REPO_ROOT/scripts/desktop-macos-preparation.ts" verify "$APP_BUNDLE" "$ARCH" "$BUILD_MODE"
 else
+  INTERNAL_SIGN_IDENTITY="-"
+  if [[ "$BUILD_MODE" == internal && "$PHASE" == complete ]]; then
+    INTERNAL_SIGN_IDENTITY="$(node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --resolve-local-identity)"
+    if [[ "$INTERNAL_SIGN_IDENTITY" != "-" ]]; then
+      info "Using persistent local codesign identity ($INTERNAL_SIGN_IDENTITY) so macOS TCC permissions survive reinstalls"
+    fi
+  fi
   # The readiness check executes bundled code before a Developer ID key is imported.
-  node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --prepare "$APP_BUNDLE"
-  /usr/bin/codesign --force --deep --sign - --timestamp=none "$APP_BUNDLE"
+  node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --prepare "$APP_BUNDLE" "$INTERNAL_SIGN_IDENTITY"
+  /usr/bin/codesign --force --deep --sign "$INTERNAL_SIGN_IDENTITY" --timestamp=none "$APP_BUNDLE"
   /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"
   node --import tsx/esm "$REPO_ROOT/scripts/desktop-macos-preparation.ts" refresh "$APP_BUNDLE"
   /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"

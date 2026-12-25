@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for 2026-12-24-octopus-desktop-assistance-voice-p2-5.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-12-24-octopus-desktop-assistance-voice-p2-5.md
+/octopus-desktop-assistance-stage-p2-5-local-voice-state-machine-upgrade:
+  en: e5b14e595b16d86d
+  zh: 6e705e7dbb65709c
+/octopus-desktop-assistance-stage-p2-5-local-voice-state-machine-upgrade/summary:
+  en: 8affb6e835cdd1a2
+  zh: 291eb6073f577695
+/octopus-desktop-assistance-stage-p2-5-local-voice-state-machine-upgrade/three-state-machine-upgrades:
+  en: 74fb41d070508271
+  zh: d032ba3258505c3c
+/octopus-desktop-assistance-stage-p2-5-local-voice-state-machine-upgrade/protocol-privacy-and-policy-rules:
+  en: d9b71fbaede32dde
+  zh: c73eedf832259d19
+/octopus-desktop-assistance-stage-p2-5-local-voice-state-machine-upgrade/staged-delivery-and-acceptance:
+  en: 19ebb182c17bad52
+  zh: 4006fd631127c106
+/octopus-desktop-assistance-stage-p2-5-local-voice-state-machine-upgrade/release-gates-and-rollback:
+  en: e3f05f2cd2d9320f
+  zh: 5f506eef2685c432
