@@ -1151,7 +1151,7 @@ export async function runSealedAssistWorkerSession(options: {
       '',
       'Rules:',
       '',
-      '1. Always call observe_app first to inspect the available windows and opaque controlRef identifiers.',
+      '1. Each user message already includes a fresh Observation snapshot of the available windows and opaque controlRef identifiers; act directly on that Observation first, and call observe_app only after a verified perform_ui_action or propose_edit grants a new observation permit (never repeat observe_app if it returns status: "waiting").',
       '2. In Guide me mode (only observe_app and point_to_control available), guide the user step by step using point_to_control with an observed controlRef and concise instruction.',
       '3. In Do it for me mode (propose_edit available), choose the most relevant editable control (prefer AXTextArea for document or note bodies and AXTextField for single-line form fields) and call propose_edit for at most one control per turn.',
       options.policy.uiActionsEnabled

@@ -639,6 +639,7 @@ static _Atomic uint64_t g_last_target_input_ns = 0;
 static _Atomic bool g_edit_in_flight = false;
 static int g_press_invocations = 0;
 static int g_selected_writes = 0;
+static int g_unid_row_children_reads = 0;
 static NSMutableDictionary *g_mock_app = nil;
 
 uint64_t assist_monotonic_ns(void) {
@@ -690,6 +691,11 @@ static AXError mock_AXUIElementCopyAttributeValue(AXUIElementRef el, CFStringRef
   if (!el || !attr || !out) return kAXErrorIllegalArgument;
   NSDictionary *d = (__bridge NSDictionary *)el;
   NSString *key = (__bridge NSString *)attr;
+  if ([key isEqualToString:@"AXChildren"]
+      && ([d[@"AXRole"] isEqualToString:@"AXRow"] || [d[@"AXRole"] isEqualToString:@"AXOutlineRow"])
+      && [(NSString *)d[@"AXIdentifier"] length] == 0) {
+    g_unid_row_children_reads++;
+  }
   id val = d[key];
   if (val == nil) return kAXErrorNoValue;
   *out = CFRetain((__bridge CFTypeRef)val);
@@ -1120,7 +1126,8 @@ int main(void) {
       allowedDocs, 1, 1, 0, true, 0, 500, 120, detail, sizeof(detail)
     );
     if (stuckOut != ASSIST_UI_VERIFY_TIMEOUT) { fprintf(stderr, "FAIL: stuck in-window-item-created did not timeout (%d)\\n", (int)stuckOut); return 19; }
-    /* New Note button clears Note Body Text View without changing row count -> MUST verify! */
+    /* New Note button clears Note Body Text View without changing row count -> MUST verify without recursing into unidentified AXRows! */
+    g_unid_row_children_reads = 0;
     AssistUiActionOutcome newNoteOut = assist_execute_ui_action_with_token(
       4242, [(NSString *)foundNewBtn[@"elementToken"] UTF8String], "new-note-inwin", "New Note", 0,
       "All iCloud – 220 notes", "file:///tmp/notes.db",
@@ -1128,6 +1135,7 @@ int main(void) {
       allowedDocs, 1, 1, 0, true, 0, 500, 300, detail, sizeof(detail)
     );
     if (newNoteOut != ASSIST_UI_VERIFIED) { fprintf(stderr, "FAIL: in-window-item-created did not verify (%d: %s)\\n", (int)newNoteOut, detail); return 20; }
+    if (g_unid_row_children_reads != 0) { fprintf(stderr, "FAIL: ax_window_editable_target_is_empty recursed into %d unidentified AXRows\\n", g_unid_row_children_reads); return 23; }
     /* Re-observe empty note (AXEnabled unsupported, AXValue=kAXErrorNoValue, AXNumberOfCharacters=0) and execute background edit -> MUST verify! */
     noteBody[@"AXParent"] = bigWin;
     char *emptyObsJson = assist_collect_app_controls_scoped_visual_p2_json(

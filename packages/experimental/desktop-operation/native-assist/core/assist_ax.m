@@ -3067,6 +3067,13 @@ static bool is_revoked(uint64_t expected_revocation_seq) {
 static bool ax_tree_contains_exact_element(AXUIElementRef root, AXUIElementRef target, int depth) {
   if (root == NULL || target == NULL || depth > 16) return false;
   if (CFEqual(root, target)) return true;
+  NSString *ident = ax_copy_string(root, kAXIdentifierAttribute) ?: @"";
+  if (ident.length == 0) {
+    NSString *role = ax_copy_string(root, kAXRoleAttribute) ?: @"";
+    if ([role isEqualToString:@"AXRow"] || [role isEqualToString:@"AXOutlineRow"]) {
+      return false;
+    }
+  }
   CFTypeRef children_ref = NULL;
   if (AXUIElementCopyAttributeValue(root, kAXChildrenAttribute, &children_ref) == kAXErrorSuccess && children_ref != NULL) {
     bool found = false;
@@ -3617,6 +3624,10 @@ static bool ax_window_contains_identifier(
       return true;
     }
   }
+  if (cid.length == 0
+      && ([role isEqualToString:@"AXRow"] || [role isEqualToString:@"AXOutlineRow"])) {
+    return false;
+  }
   CFTypeRef children_ref = NULL;
   if (AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children_ref) == kAXErrorSuccess && children_ref != NULL) {
     bool found = false;
@@ -3761,6 +3772,11 @@ static bool ax_window_editable_target_is_empty(
       return (val_err == kAXErrorSuccess
         && val != nil
         && [val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length == 0);
+    }
+  } else if (ident.length == 0) {
+    NSString *role = ax_copy_string(root, kAXRoleAttribute) ?: @"";
+    if ([role isEqualToString:@"AXRow"] || [role isEqualToString:@"AXOutlineRow"]) {
+      return false;
     }
   }
   CFTypeRef kids_ref = NULL;

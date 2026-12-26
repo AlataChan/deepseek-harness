@@ -1840,12 +1840,40 @@ func verifyDirectRecoveryAncestry(signingMode: AssistSigningMode, expectedTeamId
   ]
 }
 
+private let emitJsonLock = NSLock()
+
 func emitJSON(_ obj: Any) {
   if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
      let text = String(data: data, encoding: .utf8)
   {
+    emitJsonLock.lock()
     print(text)
     fflush(stdout)
+    emitJsonLock.unlock()
+  }
+}
+
+final class WorkerLivenessTracker: @unchecked Sendable {
+  private let lock = NSLock()
+  private var deadlineNs: UInt64
+
+  init(initialDeadlineNs: UInt64) {
+    self.deadlineNs = initialDeadlineNs
+  }
+
+  func readDeadlineNs() -> UInt64 {
+    lock.lock()
+    defer { lock.unlock() }
+    return deadlineNs
+  }
+
+  func refresh(nowNs: UInt64, budgetNs: UInt64) {
+    lock.lock()
+    let next = nowNs &+ budgetNs
+    if next > deadlineNs {
+      deadlineNs = next
+    }
+    lock.unlock()
   }
 }
 
@@ -3534,10 +3562,36 @@ func runServe(configPath: String) {
     return {
     var localTxSeq = initialTxSeq
     var localRxSeq = initialRxSeq
-    var workerDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
+    let workerLiveness = WorkerLivenessTracker(initialDeadlineNs: assist_monotonic_ns() + heartbeatBudgetNs)
     var workerReadyEmitted = false
     var readState = AssistFrameReadState()
     defer { assist_frame_read_state_reset(&readState) }
+    let relayQueue = DispatchQueue(label: "studio.octopus.dsh.assist.hb-relay", qos: .userInteractive)
+
+    func withInFlightWorkerHeartbeatRelay<T>(_ body: () -> T) -> T {
+      guard workerReadyEmitted else { return body() }
+      var baselineQueued = max(0, assist_peek_socket_queued_bytes(helperSockVal))
+      let intervalMs = max(50, Int(heartbeatMsVal) / 2)
+      let timer = DispatchSource.makeTimerSource(queue: relayQueue)
+      timer.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs), leeway: .milliseconds(10))
+      timer.setEventHandler {
+        guard controlState.isRunning else { return }
+        let now = assist_monotonic_ns()
+        guard now < controlState.readUpstreamDeadlineNs() else { return }
+        let queued = assist_peek_socket_queued_bytes(helperSockVal)
+        if queued >= baselineQueued + 18 {
+          baselineQueued = queued
+          workerLiveness.refresh(nowNs: now, budgetNs: heartbeatBudgetNs)
+          emitJSON(["event": "heartbeat"])
+        }
+      }
+      timer.resume()
+      defer {
+        timer.cancel()
+        relayQueue.sync {}
+      }
+      return body()
+    }
 
     func flushPendingControlEvents() -> Bool {
       if controlState.syncCurrentObserverState() {
@@ -3599,7 +3653,7 @@ func runServe(configPath: String) {
 
       let nowNs = assist_monotonic_ns()
       let curUpstreamNs = controlState.readUpstreamDeadlineNs()
-      let effectiveDeadlineNs = min(curUpstreamNs, workerDeadlineNs)
+      let effectiveDeadlineNs = min(curUpstreamNs, workerLiveness.readDeadlineNs())
       if nowNs >= effectiveDeadlineNs {
         controlState.requestStop(clean: false)
         _ = assist_send_frame(helperSockVal, localTxSeq, FRAME_TYPE_SHUTDOWN, nil, 0, min(150, heartbeatMsVal))
@@ -3660,7 +3714,7 @@ func runServe(configPath: String) {
           controlState.requestStop(clean: false)
           break
         }
-        workerDeadlineNs = hbNow + heartbeatBudgetNs
+        workerLiveness.refresh(nowNs: hbNow, budgetNs: heartbeatBudgetNs)
         emitJSON(["event": "heartbeat"])
         var snap = AssistObserverSnapshot()
         assist_observer_snapshot(&snap)
@@ -3696,6 +3750,14 @@ func runServe(configPath: String) {
             let op = reqObj["op"] as? String
       else {
         break
+      }
+
+      if workerReadyEmitted {
+        let rpcNow = assist_monotonic_ns()
+        if rpcNow < controlState.readUpstreamDeadlineNs() {
+          workerLiveness.refresh(nowNs: rpcNow, budgetNs: heartbeatBudgetNs)
+          emitJSON(["event": "heartbeat"])
+        }
       }
 
       var snap = AssistObserverSnapshot()
@@ -3752,7 +3814,7 @@ func runServe(configPath: String) {
           break
         }
         workerReadyEmitted = true
-        workerDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
+        workerLiveness.refresh(nowNs: assist_monotonic_ns(), budgetNs: heartbeatBudgetNs)
         onWorkerReady()
         respObj = ["ok": true]
       case "worker_setup_error":
@@ -3862,28 +3924,30 @@ func runServe(configPath: String) {
           } else {
             collectVisualAudit = false
           }
-          let obsDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
-          let cjson: UnsafeMutablePointer<CChar>? = constDocs.withUnsafeBufferPointer { docsBuf in
-            constRoles.withUnsafeBufferPointer { rolesBuf in
-              constIds.withUnsafeBufferPointer { idsBuf in
-                constUiIds.withUnsafeBufferPointer { uiIdsBuf in
-                  assist_collect_app_controls_scoped_visual_p2_json(
-                    cfgTargetPid,
-                    cfgAxTimeoutMs,
-                    cfgMaxObsNodes,
-                    allowEditReads,
-                    collectVisualAudit,
-                    cfgUiActionsEnabled,
-                    obsDeadlineNs,
-                    docsBuf.baseAddress,
-                    constDocs.count,
-                    rolesBuf.baseAddress,
-                    idsBuf.baseAddress,
-                    matchingRules.count,
-                    uiIdsBuf.baseAddress,
-                    constUiIds.count,
-                    &secureReads
-                  )
+          let obsDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerLiveness.readDeadlineNs())
+          let cjson: UnsafeMutablePointer<CChar>? = withInFlightWorkerHeartbeatRelay {
+            constDocs.withUnsafeBufferPointer { docsBuf in
+              constRoles.withUnsafeBufferPointer { rolesBuf in
+                constIds.withUnsafeBufferPointer { idsBuf in
+                  constUiIds.withUnsafeBufferPointer { uiIdsBuf in
+                    assist_collect_app_controls_scoped_visual_p2_json(
+                      cfgTargetPid,
+                      cfgAxTimeoutMs,
+                      cfgMaxObsNodes,
+                      allowEditReads,
+                      collectVisualAudit,
+                      cfgUiActionsEnabled,
+                      obsDeadlineNs,
+                      docsBuf.baseAddress,
+                      constDocs.count,
+                      rolesBuf.baseAddress,
+                      idsBuf.baseAddress,
+                      matchingRules.count,
+                      uiIdsBuf.baseAddress,
+                      constUiIds.count,
+                      &secureReads
+                    )
+                  }
                 }
               }
             }
@@ -3914,7 +3978,7 @@ func runServe(configPath: String) {
                  !visualCandidates.isEmpty
               {
                 let capNow = assist_monotonic_ns()
-                let capOuterDeadline = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
+                let capOuterDeadline = min(controlState.readUpstreamDeadlineNs(), workerLiveness.readDeadlineNs())
                 let sendReserveNs: UInt64 = 150_000_000
                 let capMaxDeadline = capOuterDeadline > sendReserveNs ? (capOuterDeadline - sendReserveNs) : capOuterDeadline
                 let capStepBudget = UInt64(max(100, cfgAxTimeoutMs)) * 1_000_000
@@ -3975,7 +4039,7 @@ func runServe(configPath: String) {
                     var finalSnap = AssistObserverSnapshot()
                     assist_observer_snapshot(&finalSnap)
                     let nowNs = assist_monotonic_ns()
-                    let deadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
+                    let deadlineNs = min(controlState.readUpstreamDeadlineNs(), workerLiveness.readDeadlineNs())
                     let hardStopped = !controlState.isRunning || finalSnap.stop_flag || finalSnap.ownership_lost_flag || nowNs >= deadlineNs
                     let grantActive = !hardStopped && !finalSnap.paused_flag && finalSnap.revocation_seq == postSnap.revocation_seq
                     return CaptureMask.FinalAuthoritySnapshot(
@@ -3998,7 +4062,7 @@ func runServe(configPath: String) {
                     var sendSnap = AssistObserverSnapshot()
                     assist_observer_snapshot(&sendSnap)
                     let sendNowNs = assist_monotonic_ns()
-                    let sendDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
+                    let sendDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerLiveness.readDeadlineNs())
                     guard controlState.isRunning,
                           !sendSnap.stop_flag,
                           !sendSnap.ownership_lost_flag,
@@ -4205,35 +4269,37 @@ func runServe(configPath: String) {
             let requireHealthy = true
             #endif
             var detailBuf = [CChar](repeating: 0, count: 256)
-            let editOwnershipDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
+            let editOwnershipDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerLiveness.readDeadlineNs())
             let editDocCStrings: [UnsafeMutablePointer<CChar>?] = cfgAllowedDocuments.map { strdup($0) }
             defer {
               for p in editDocCStrings { if let p = p { free(p) } }
             }
             let editConstDocs: [UnsafePointer<CChar>?] = editDocCStrings.map { $0.map { UnsafePointer($0) } }
-            let editRes = editConstDocs.withUnsafeBufferPointer { docsBuf in
-              assist_execute_background_edit_with_token(
-                cfgTargetPid,
-                elemToken.isEmpty ? nil : elemToken,
-                cid,
-                ctitle,
-                winIdx,
-                winTitle,
-                docId,
-                prevSha,
-                editRev.isEmpty ? nil : editRev,
-                docsBuf.baseAddress,
-                editConstDocs.count,
-                newVal,
-                expectedRev,
-                editOwnershipDeadlineNs,
-                requireHealthy,
-                cfgInputQuietMs,
-                cfgAxTimeoutMs,
-                cfgReadbackTimeoutMs,
-                &detailBuf,
-                detailBuf.count
-              )
+            let editRes = withInFlightWorkerHeartbeatRelay {
+              editConstDocs.withUnsafeBufferPointer { docsBuf in
+                assist_execute_background_edit_with_token(
+                  cfgTargetPid,
+                  elemToken.isEmpty ? nil : elemToken,
+                  cid,
+                  ctitle,
+                  winIdx,
+                  winTitle,
+                  docId,
+                  prevSha,
+                  editRev.isEmpty ? nil : editRev,
+                  docsBuf.baseAddress,
+                  editConstDocs.count,
+                  newVal,
+                  expectedRev,
+                  editOwnershipDeadlineNs,
+                  requireHealthy,
+                  cfgInputQuietMs,
+                  cfgAxTimeoutMs,
+                  cfgReadbackTimeoutMs,
+                  &detailBuf,
+                  detailBuf.count
+                )
+              }
             }
             let detailStr = String(cString: detailBuf)
             if editRes == ASSIST_EDIT_VERIFIED {
@@ -4299,7 +4365,7 @@ func runServe(configPath: String) {
             let requireHealthy = true
             #endif
             var detailBuf = [CChar](repeating: 0, count: 256)
-            let uiOwnershipDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
+            let uiOwnershipDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerLiveness.readDeadlineNs())
             let uiDocCStrings: [UnsafeMutablePointer<CChar>?] = cfgAllowedDocuments.map { strdup($0) }
             defer {
               for p in uiDocCStrings { if let p = p { free(p) } }
@@ -4307,31 +4373,33 @@ func runServe(configPath: String) {
             let uiConstDocs: [UnsafePointer<CChar>?] = uiDocCStrings.map { $0.map { UnsafePointer($0) } }
             let effectEnum = parseUiExpectedEffect(matchedRule.expectedEffect)
             let expectedTargetId = matchedRule.expectedTargetIdentifier ?? ""
-            let uiRes = uiConstDocs.withUnsafeBufferPointer { docsBuf in
-              assist_execute_ui_action_with_token(
-                cfgTargetPid,
-                elemToken.isEmpty ? nil : elemToken,
-                cid,
-                ctitle,
-                winIdx,
-                winTitle,
-                docId,
-                actionType,
-                hasDesiredChecked,
-                desiredCheckedVal,
-                effectEnum,
-                expectedTargetId.isEmpty ? nil : expectedTargetId,
-                docsBuf.baseAddress,
-                uiConstDocs.count,
-                expectedRev,
-                uiOwnershipDeadlineNs,
-                requireHealthy,
-                cfgInputQuietMs,
-                cfgAxTimeoutMs,
-                cfgUiActionVerifyTimeoutMs,
-                &detailBuf,
-                detailBuf.count
-              )
+            let uiRes = withInFlightWorkerHeartbeatRelay {
+              uiConstDocs.withUnsafeBufferPointer { docsBuf in
+                assist_execute_ui_action_with_token(
+                  cfgTargetPid,
+                  elemToken.isEmpty ? nil : elemToken,
+                  cid,
+                  ctitle,
+                  winIdx,
+                  winTitle,
+                  docId,
+                  actionType,
+                  hasDesiredChecked,
+                  desiredCheckedVal,
+                  effectEnum,
+                  expectedTargetId.isEmpty ? nil : expectedTargetId,
+                  docsBuf.baseAddress,
+                  uiConstDocs.count,
+                  expectedRev,
+                  uiOwnershipDeadlineNs,
+                  requireHealthy,
+                  cfgInputQuietMs,
+                  cfgAxTimeoutMs,
+                  cfgUiActionVerifyTimeoutMs,
+                  &detailBuf,
+                  detailBuf.count
+                )
+              }
             }
             let detailStr = String(cString: detailBuf)
             if uiRes == ASSIST_UI_VERIFIED {
@@ -4493,7 +4561,7 @@ func runServe(configPath: String) {
 
       if let d = try? JSONSerialization.data(withJSONObject: respObj) {
         let sendNowNs = assist_monotonic_ns()
-        let sendDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
+        let sendDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerLiveness.readDeadlineNs())
         if sendNowNs >= sendDeadlineNs {
           controlState.requestStop(clean: false)
           break

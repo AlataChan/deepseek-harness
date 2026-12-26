@@ -262,6 +262,8 @@ bool assist_recv_frame_wakeable(
 
 /* Wait for either sock_fd readability (1), wake_fd readability after draining (2), timeout (0), or error/HUP (-1). */
 int assist_poll_socket_or_wake(int sock_fd, int wake_fd, int32_t timeout_ms);
+/* Non-destructively inspect readable bytes queued on sock_fd (>= 0), or -1 on error/HUP. */
+int32_t assist_peek_socket_queued_bytes(int sock_fd);
 /* Clear FD_CLOEXEC on an inherited descriptor before execv in --setpgid-exec. */
 bool assist_clear_cloexec(int fd);
 

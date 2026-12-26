@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/ucred.h>
@@ -978,6 +979,20 @@ int assist_poll_socket_or_wake(int sock_fd, int wake_fd, int32_t timeout_ms) {
     return -1;
   }
   return 0;
+}
+
+int32_t assist_peek_socket_queued_bytes(int sock_fd) {
+  if (sock_fd < 0) return -1;
+  struct pollfd pfd;
+  pfd.fd = sock_fd;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  int rc = poll(&pfd, 1, 0);
+  if (rc < 0) return -1;
+  if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+  int avail = 0;
+  if (ioctl(sock_fd, FIONREAD, &avail) != 0 || avail < 0) return -1;
+  return (int32_t)avail;
 }
 
 bool assist_clear_cloexec(int fd) {
