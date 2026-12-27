@@ -2673,10 +2673,30 @@ func runSetpgidExec(args: [String]) -> Never {
   let nodeSignMode: AssistSigningMode = (signingMode == ASSIST_SIGNING_PUBLIC_DEVELOPER_ID)
     ? ASSIST_SIGNING_PUBLIC_DEVELOPER_ID
     : ASSIST_SIGNING_UPSTREAM_NODE
+  var nodeVerified = false
   var nodeCs = AssistCodeSignInfo()
-  guard assist_verify_codesign_path(expectedNode, nodeSignMode, expectedTeamId, &nodeCs) else {
-    emitJSON(["ok": false, "phase": "setpgid-exec", "error": "bundled Node code signature verification failed"])
-    exit(6)
+  if myInfo.ppid > 1 {
+    var parentInfo = AssistProcessInfo()
+    if assist_get_process_info(myInfo.ppid, &parentInfo) {
+      let parentPath = URL(fileURLWithPath: cStringFromTuple(parentInfo.path)).resolvingSymlinksInPath().standardizedFileURL.path
+      var nodeSt = stat()
+      if parentPath == expectedNode,
+         stat(expectedNode, &nodeSt) == 0,
+         (nodeSt.st_mode & S_IFMT) == S_IFREG,
+         nodeSt.st_mtimespec.tv_sec >= 0,
+         nodeSt.st_ctimespec.tv_sec >= 0,
+         UInt64(nodeSt.st_mtimespec.tv_sec) < parentInfo.start_sec,
+         UInt64(nodeSt.st_ctimespec.tv_sec) < parentInfo.start_sec,
+         assist_verify_codesign_pid(myInfo.ppid, nodeSignMode, expectedTeamId, &nodeCs) {
+        nodeVerified = true
+      }
+    }
+  }
+  if !nodeVerified {
+    guard assist_verify_codesign_path(expectedNode, nodeSignMode, expectedTeamId, &nodeCs) else {
+      emitJSON(["ok": false, "phase": "setpgid-exec", "error": "bundled Node code signature verification failed"])
+      exit(6)
+    }
   }
 
   /* Verify every requested --keep-fd exists and clear FD_CLOEXEC BEFORE execv! */

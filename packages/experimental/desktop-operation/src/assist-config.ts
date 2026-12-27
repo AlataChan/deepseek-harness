@@ -236,7 +236,7 @@ export const DEFAULT_ASSIST_POLICY_CONFIG: DesktopAssistPolicyConfig = {
   axMessagingTimeoutMs: 1_000,
   readbackTimeoutMs: 2_000,
   actionBusyTimeoutMs: 100,
-  helperHandshakeTimeoutMs: 2_000,
+  helperHandshakeTimeoutMs: 3_000,
   helperHeartbeatMs: 750,
   helperHeartbeatMissLimit: 3,
   helperShutdownGraceMs: 1_500,
