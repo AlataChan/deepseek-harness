@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for 2026-12-28-octopus-skydive-assist-and-orca-employees.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-12-28-octopus-skydive-assist-and-orca-employees.md
+/octopus-upgrade-plan-a-skydive-style-interactive-desktop-co-pilot-and-orca-inspired-multi-model-ai-employees:
+  en: 01d2046347079558
+  zh: 1a63d3975c8913c4
+/octopus-upgrade-plan-a-skydive-style-interactive-desktop-co-pilot-and-orca-inspired-multi-model-ai-employees/summary:
+  en: 99d0112d68483186
+  zh: b1ddffd5051f9565
+/octopus-upgrade-plan-a-skydive-style-interactive-desktop-co-pilot-and-orca-inspired-multi-model-ai-employees/part-i-skydive-style-smooth-interactive-desktop-co-pilot-stage-p2-6:
+  en: 8b0034adcfa55a66
+  zh: 44135d3fd1329e5b
+/octopus-upgrade-plan-a-skydive-style-interactive-desktop-co-pilot-and-orca-inspired-multi-model-ai-employees/part-ii-orca-inspired-multi-model-individual-ai-employees:
+  en: d1a501f25786ea5b
+  zh: 364361d3c004b515
+/octopus-upgrade-plan-a-skydive-style-interactive-desktop-co-pilot-and-orca-inspired-multi-model-ai-employees/part-iii-autonomous-multi-employee-discussion-rooms:
+  en: 674a3e30fd2c7315
+  zh: b07c32fbfb5b86ee
+/octopus-upgrade-plan-a-skydive-style-interactive-desktop-co-pilot-and-orca-inspired-multi-model-ai-employees/staged-delivery-verification-and-rollback:
+  en: 8bc53fb34a7dafb6
+  zh: 8bb766e44b6d4b12

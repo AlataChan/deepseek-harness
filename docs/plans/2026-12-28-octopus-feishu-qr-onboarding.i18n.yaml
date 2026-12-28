@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-12-28-octopus-feishu-qr-onboarding.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-12-28-octopus-feishu-qr-onboarding.md
+/octopus-plan-b-feishu-one-scan-qr-bot-onboarding-and-lark-cli-bridge:
+  en: 12ee318b551a305a
+  zh: f91bf72ab13ac1e2
+/octopus-plan-b-feishu-one-scan-qr-bot-onboarding-and-lark-cli-bridge/summary:
+  en: f221a37dea95e1b2
+  zh: 50b4ade119d15431
+/octopus-plan-b-feishu-one-scan-qr-bot-onboarding-and-lark-cli-bridge/one-scan-rfc-8628-registration-and-auto-bootstrap:
+  en: 44eb23fe8d1a275a
+  zh: 256a72d8a64070a1
+/octopus-plan-b-feishu-one-scan-qr-bot-onboarding-and-lark-cli-bridge/entry-points-backward-compatibility-and-lark-cli-skills:
+  en: 6201dae95fb302aa
+  zh: a22f507e49aa4343
+/octopus-plan-b-feishu-one-scan-qr-bot-onboarding-and-lark-cli-bridge/delivery-steps-and-verification:
+  en: 5addd3a25eb9dcb4
+  zh: 97ee656c3def7bd4
