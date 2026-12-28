@@ -6,7 +6,7 @@
  * @module @deepseek-ai/dsh-experimental-desktop-operation/assist-teardown
  */
 
-import { mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
+import { appendFile, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
 /** Publication phases recorded in `<OCTOPUS_APP_DATA>/assist-runs/active-teardown.json`. */
@@ -1129,4 +1129,75 @@ export async function removePendingTeardownConfirmation(
 
 function isEnoent(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
+}
+
+/* Desktop-assist run diagnostics: `<OCTOPUS_APP_DATA>/assist-runs/run-log.jsonl`. Each line records one launch
+ * milestone (refusal, handshake result, Host event, supervisor exit, terminal result) so a failed run in the
+ * installed app leaves its reason on disk. Entries carry codes, outcomes, and bounded diagnostic text only;
+ * callers never pass task text, field values, or credentials. */
+
+/** Byte size after which `run-log.jsonl` is rotated to `run-log.1.jsonl` (replacing any previous rotation). */
+const RUN_LOG_ROTATE_BYTES = 512 * 1024
+/** Maximum characters kept from any free-form `detail` value. */
+const RUN_LOG_DETAIL_CHARS = 1_200
+
+/** One diagnostic milestone of a desktop-assist launch. */
+export interface AssistRunLogEntry {
+  readonly stage:
+    | 'launch-refused'
+    | 'handshake-failed'
+    | 'handshake-ready'
+    | 'host-event'
+    | 'supervisor-exit'
+    | 'terminal'
+  readonly runId?: string
+  readonly sessionId?: string
+  readonly appDisplayName?: string
+  readonly mode?: 'guide' | 'edit'
+  readonly code?: string
+  readonly eventType?: string
+  readonly outcome?: string
+  readonly exitCode?: number
+  readonly detail?: string
+}
+
+/**
+ * Resolve the run log path inside a canonical app data directory.
+ * @param appDataDir - canonical `OCTOPUS_APP_DATA` directory.
+ * @returns absolute path of `assist-runs/run-log.jsonl`.
+ */
+export function assistRunLogPath(appDataDir: string): string {
+  return join(appDataDir, 'assist-runs', 'run-log.jsonl')
+}
+
+/**
+ * Append one entry with a wall-clock timestamp, rotating the file once it exceeds the size limit.
+ * Write failures are swallowed: diagnostics never change launch or teardown behavior.
+ * @param appDataDir - canonical `OCTOPUS_APP_DATA` directory, or `undefined` to skip logging.
+ * @param entry - milestone to record; `detail` is truncated.
+ * @param nowMs - wall-clock source in ms.
+ */
+export async function appendAssistRunLog(
+  appDataDir: string | undefined,
+  entry: AssistRunLogEntry,
+  nowMs: () => number = Date.now,
+): Promise<void> {
+  if (appDataDir === undefined) return
+  const path = assistRunLogPath(appDataDir)
+  const line = `${JSON.stringify({
+    atMs: nowMs(),
+    ...entry,
+    ...(entry.detail === undefined ? {} : { detail: entry.detail.slice(0, RUN_LOG_DETAIL_CHARS) }),
+  })}\n`
+  try {
+    await mkdir(join(appDataDir, 'assist-runs'), { recursive: true, mode: 0o700 })
+    const size = await stat(path).then(s => s.size, () => 0)
+    if (size > RUN_LOG_ROTATE_BYTES) {
+      await rename(path, join(appDataDir, 'assist-runs', 'run-log.1.jsonl'))
+    }
+    await appendFile(path, line, { mode: 0o600 })
+  } catch (error: unknown) {
+    /* error: diagnostics are best-effort; an unwritable log must not fail or delay the assistance run. */
+    void error
+  }
 }

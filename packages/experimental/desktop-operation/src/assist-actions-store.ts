@@ -537,27 +537,49 @@ export class AssistActionsWriter {
    * Already-confirmed rows remain idempotent no-ops; a zero-row compare-and-swap update throws so callers can retry.
    * When `options.requireExistingRow` is true, a missing task row also throws so owner-side pending confirmation
    * proofs are never deleted before an affirmative durable write succeeds.
+   * When `options.acceptNeverStarted` is also true, a missing task row with zero action rows for the session
+   * returns `'never-started'` instead of throwing. Callers may pass it only after physical teardown of every
+   * process that could still call `recordTaskStart` for the session, so the row can never appear later.
+   * Action rows referencing a missing task row still throw.
    * @param sessionId - reserved desktop-assist session ID.
    * @param deadlineMs - optional bounded transaction retry deadline in ms.
-   * @param options - optional strictness flags (`requireExistingRow`).
+   * @param options - optional strictness flags (`requireExistingRow`, `acceptNeverStarted`).
+   * @returns `'confirmed'` when the task row is (or already was) confirmed, `'never-started'` when no row exists.
    */
   markTaskTeardownConfirmed(
     sessionId: string,
     deadlineMs?: number,
-    options?: { readonly requireExistingRow?: boolean },
-  ): void {
+    options?: { readonly requireExistingRow?: boolean; readonly acceptNeverStarted?: boolean },
+  ): 'confirmed' | 'never-started' {
     this.assertOpen()
+    let result: 'confirmed' | 'never-started' = 'confirmed'
     this.runBounded(() => {
       this.inImmediateTx(() => {
+        result = 'confirmed'
         const row = this.db.prepare(
           `SELECT value FROM "${tasksTableName()}" WHERE key = ?`,
         ).get(sessionId) as { value: string } | undefined
         if (row === undefined) {
           if (options?.requireExistingRow === true) {
-            throw new Error(
-              `desktop-assist: task row '${sessionId}' is missing while confirming teardown`,
-            )
+            if (options.acceptNeverStarted !== true) {
+              throw new Error(
+                `desktop-assist: task row '${sessionId}' is missing while confirming teardown`,
+              )
+            }
+            const actionRows = this.db.prepare(
+              `SELECT value FROM "${actionsTableName()}"`,
+            ).all() as Array<{ value: string }>
+            const referencing = actionRows.filter((r) => {
+              const parsed = JSON.parse(r.value) as { readonly sessionId?: unknown }
+              return parsed.sessionId === sessionId
+            }).length
+            if (referencing > 0) {
+              throw new Error(
+                `desktop-assist: task row '${sessionId}' is missing but ${String(referencing)} action row(s) reference it`,
+              )
+            }
           }
+          result = 'never-started'
           return
         }
         const existing = JSON.parse(row.value) as AssistTaskRecord
@@ -582,6 +604,7 @@ export class AssistActionsWriter {
         }
       })
     }, deadlineMs)
+    return result
   }
 
   /**

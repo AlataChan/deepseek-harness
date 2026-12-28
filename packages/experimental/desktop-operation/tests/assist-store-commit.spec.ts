@@ -183,6 +183,11 @@ describe('AssistActionsWriter in-transaction commit verification and rollback gu
     expect(() => {
       writer.markTaskTeardownConfirmed('sess-missing', undefined, { requireExistingRow: true })
     }).toThrow(/is missing while confirming teardown/)
+    /* After physical teardown, a missing row with no action rows resolves as never-started. */
+    expect(writer.markTaskTeardownConfirmed('sess-missing', undefined, {
+      requireExistingRow: true,
+      acceptNeverStarted: true,
+    })).toBe('never-started')
 
     const taskInput = {
       sessionId: 'sess-task-1',
@@ -327,5 +332,15 @@ describe('AssistActionsWriter in-transaction commit verification and rollback gu
     if (snapPresentLog.status === 'ok') {
       expect(snapPresentLog.standaloneRecoveryActions).toEqual([])
     }
+
+    /* A missing task row whose session still owns action rows never resolves as never-started. */
+    writer.close()
+    execSql(dbPath, `DELETE FROM "${TASKS_TABLE}" WHERE key = 'sess-standalone-1'`)
+    const reopened = await AssistActionsWriter.open(dbPath, 100)
+    cleanups.push(async () => { reopened.close() })
+    expect(() => reopened.markTaskTeardownConfirmed('sess-standalone-1', undefined, {
+      requireExistingRow: true,
+      acceptNeverStarted: true,
+    })).toThrow(/is missing but 4 action row\(s\) reference it/)
   })
 })

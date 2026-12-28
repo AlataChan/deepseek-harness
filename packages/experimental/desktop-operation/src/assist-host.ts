@@ -57,6 +57,7 @@ import {
 } from './assist-supervisor.ts'
 import {
   activeTeardownPath,
+  appendAssistRunLog,
   createRunTokenFile,
   launchTokenPath,
   listPendingTeardownConfirmations,
@@ -1752,7 +1753,11 @@ export class DesktopAssistService {
           const busyCap = Math.min(50, this.policy.actionBusyTimeoutMs)
           const ownerWriter = await AssistActionsWriter.open(dbPath, busyCap)
           try {
-            ownerWriter.markTaskTeardownConfirmed(item.record.sessionId, busyCap, { requireExistingRow: true })
+            /* Proofs are published only after physical teardown, so no process can still insert this task row. */
+            ownerWriter.markTaskTeardownConfirmed(item.record.sessionId, busyCap, {
+              requireExistingRow: true,
+              acceptNeverStarted: true,
+            })
           } finally {
             ownerWriter.close()
           }
@@ -3922,6 +3927,14 @@ export class DesktopAssistService {
         void exited.then((code) => {
           abortAllBarTranscriptions()
           const trimmedErr = supervisorStderrTail.trim()
+          void appendAssistRunLog(canonicalAppDataDir, {
+            stage: 'supervisor-exit',
+            runId,
+            ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
+            exitCode: code,
+            ...(nativeStopSeen ? { code: 'NATIVE_STOP_SEEN' } : {}),
+            ...(trimmedErr.length === 0 ? {} : { detail: trimmedErr }),
+          })
           const baseMsg = `Supervisor exited with code ${String(code)} before helper handshake completed`
           const msg = trimmedErr.length > 0 ? `${baseMsg}: ${trimmedErr}` : baseMsg
           finishPub({ ok: false, reason: msg })
@@ -4688,6 +4701,9 @@ export class DesktopAssistService {
 
     this.lastCompletedRun = undefined
     let terminalWorkerResultSeen = false
+    const runLogDir = resolveCanonicalAssistAppDataDirectory(this.ops.env())
+    const runLogBase = { appDisplayName, mode: input.mode } as const
+    const runLogRef: { runId?: string } = {}
     const launch = await this.launchTask({
       mode: input.mode,
       taskText: trimmedTask,
@@ -4701,6 +4717,16 @@ export class DesktopAssistService {
       locale: input.locale,
       ...(input.pttShortcut === undefined ? {} : { pttShortcut: input.pttShortcut }),
       onEvent: (ev) => {
+        void appendAssistRunLog(runLogDir, {
+          ...runLogBase,
+          stage: 'host-event',
+          eventType: ev.type,
+          ...(runLogRef.runId === undefined ? {} : { runId: runLogRef.runId }),
+          ...('outcome' in ev && typeof ev.outcome === 'string' ? { outcome: ev.outcome } : {}),
+          ...('ok' in ev && typeof ev.ok === 'boolean' ? { code: ev.ok ? 'ok' : 'not-ok' } : {}),
+          ...('detail' in ev && typeof ev.detail === 'string' ? { detail: ev.detail } : {}),
+          ...('error' in ev && typeof ev.error === 'string' ? { detail: ev.error } : {}),
+        })
         if (this.activeRunView !== undefined) {
           this.activeRunView = applyAssistHostEventToRunView(this.activeRunView, ev)
         }
@@ -4720,10 +4746,20 @@ export class DesktopAssistService {
       },
     })
     if (!launch.ok) {
+      void appendAssistRunLog(runLogDir, { ...runLogBase, stage: 'launch-refused', code: launch.code, detail: launch.reason })
       return { ok: false, code: launch.code, reason: launch.reason }
     }
+    runLogRef.runId = launch.runId
     const hs = await launch.handshakeReady
     if (!hs.ok) {
+      void appendAssistRunLog(runLogDir, {
+        ...runLogBase,
+        stage: 'handshake-failed',
+        runId: launch.runId,
+        ...(hs.sessionId === undefined ? {} : { sessionId: hs.sessionId }),
+        code: hs.code ?? 'HANDSHAKE_FAILED',
+        ...(hs.error === undefined ? {} : { detail: hs.error }),
+      })
       return {
         ok: false,
         runId: launch.runId,
@@ -4731,7 +4767,21 @@ export class DesktopAssistService {
         reason: hs.error ?? 'Native confirmation was cancelled or failed',
       }
     }
+    void appendAssistRunLog(runLogDir, {
+      ...runLogBase,
+      stage: 'handshake-ready',
+      runId: launch.runId,
+      ...(hs.sessionId === undefined ? {} : { sessionId: hs.sessionId }),
+    })
     void launch.result.then((termRes) => {
+      void appendAssistRunLog(runLogDir, {
+        ...runLogBase,
+        stage: 'terminal',
+        runId: launch.runId,
+        ...(termRes?.sessionId === undefined ? {} : { sessionId: termRes.sessionId }),
+        outcome: termRes?.outcome ?? 'none',
+        ...(termRes?.error === undefined ? {} : { detail: termRes.error }),
+      })
       if (terminalWorkerResultSeen || termRes === undefined) return
       const resolvedSessionId = termRes.sessionId !== undefined && termRes.sessionId.length > 0
         ? termRes.sessionId

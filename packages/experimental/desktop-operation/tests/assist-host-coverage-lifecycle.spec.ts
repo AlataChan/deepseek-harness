@@ -371,7 +371,7 @@ describe('DesktopAssistService mountOnContext, onHistoryChanged, and pending con
     await ctx2.fiber.dispose()
   })
 
-  it('retries pending DB confirmations across missing DB / missing row errors, isolates throwing onHistoryChanged listeners, and commits once row exists', async () => {
+  it('retries pending DB confirmations while the DB is missing, isolates throwing onHistoryChanged listeners, and resolves a never-started session without a task row', async () => {
     const baseDir = await makeTempDir('assist-retry-db-')
     const fixture = await createEnvFixture(baseDir)
     const service = makeService(fixture, {}, { actionBusyTimeoutMs: 40 })
@@ -397,7 +397,7 @@ describe('DesktopAssistService mountOnContext, onHistoryChanged, and pending con
     const r2 = await service.reconcilePendingRun()
     expect(r2.confirmed).toBe(false)
 
-    // Create DB WITHOUT the task row -> reconcilePendingRun hits SQLite `requireExistingRow` catch branch deterministically
+    // Create DB WITHOUT the task row: the worker exited before recording Start, so the proof resolves as never-started
     const writer = await AssistActionsWriter.open(fixture.dbPath, 50)
     writer.close()
 
@@ -414,28 +414,10 @@ describe('DesktopAssistService mountOnContext, onHistoryChanged, and pending con
     const disposeUnsub = service.onHistoryChanged(() => { unsubscribedCalls += 1 })
     disposeUnsub()
 
-    const r3 = await service.reconcilePendingRun()
-    expect(r3.confirmed).toBe(false)
-    expect(r3.reason).toContain('is missing while confirming teardown')
-    expect(notified).toBe(0)
-    expect((await listPendingTeardownConfirmations(fixture.appDataDir)).length).toBe(1)
-
-    // Now insert the task row; the scheduled background retry commits confirmation and resolves notifiedDone
-    const writer2 = await AssistActionsWriter.open(fixture.dbPath, 50)
-    try {
-      writer2.recordTaskStart({
-        sessionId: 'sess_retry_1',
-        createdAtMs: 1_700_000_000_000,
-        appDisplayName: 'Target App',
-        mode: 'guide',
-        teardownConfirmed: false,
-      })
-    } finally {
-      writer2.close()
-    }
-
+    // The pending retry timer or this explicit reconcile drains the proof; either way the next launch is unblocked
+    await service.reconcilePendingRun()
     await notifiedDone
-    expect(notified).toBe(1)
+    expect(notified).toBeGreaterThanOrEqual(1)
     expect(unsubscribedCalls).toBe(0)
     expect((await listPendingTeardownConfirmations(fixture.appDataDir)).length).toBe(0)
   })
