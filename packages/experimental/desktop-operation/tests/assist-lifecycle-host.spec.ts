@@ -2887,20 +2887,29 @@ rl.on('line', (line) => {
     wStall.close()
     const bundleStall = await createFakeSealedBundle(dirStall, telHelperScript)
     const stallEvents: Array<Record<string, unknown>> = []
+    const shellStall = createFakeShellChannel()
     const svcStall = new DesktopAssistService({}, [], makeHostOps(bundleStall.nodePath, dirStall, appDataStall, {
-      shellLivenessChannel: createFakeShellChannel(),
+      shellLivenessChannel: shellStall,
       sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 180, helperHeartbeatMissLimit: 2, helperShutdownGraceMs: 40 }),
       teardownOps: makeSimulatedTeardownOps(dirStall, { probeFlockFree: probeRealFlockFree }).ops,
     }))
-    const outStall = await svcStall.launchTask(makeLaunchRequest(bundleStall.fixtureDocPath, {
-      mode: 'guide',
-      taskText: 'stall',
-      internalQualificationTelemetry: true,
-      onEvent: (ev) => { stallEvents.push({ ...ev }) },
-    }))
-    expect(outStall.ok).toBe(true)
+    const preHsPong = setInterval(() => { shellStall.emitPong() }, 60)
+    let outStall: Awaited<ReturnType<DesktopAssistService['launchTask']>>
+    try {
+      outStall = await svcStall.launchTask(makeLaunchRequest(bundleStall.fixtureDocPath, {
+        mode: 'guide',
+        taskText: 'stall',
+        internalQualificationTelemetry: true,
+        onEvent: (ev) => { stallEvents.push({ ...ev }) },
+      }))
+      expect(outStall.ok).toBe(true)
+      if (outStall.ok) {
+        expect((await outStall.handshakeReady).ok).toBe(true)
+      }
+    } finally {
+      clearInterval(preHsPong)
+    }
     if (outStall.ok) {
-      expect((await outStall.handshakeReady).ok).toBe(true)
       await outStall.exited
       await expect.poll(
         () => stallEvents.some(e => e.type === 'shell_liveness_telemetry' && e.kind === 'watchdog_terminated'),

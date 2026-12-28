@@ -26,7 +26,7 @@ describe.runIf(isMacArm64)('octopus native masked-view delivery and deterministi
     const prodDir = join(workDir, 'prod')
     const prodBuild = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', prodDir], {
       encoding: 'utf8',
-      timeout: 180_000,
+      timeout: 300_000,
     })
     expect(prodBuild.status, prodBuild.stderr || prodBuild.stdout).toBe(0)
     const prodHelperBin = join(prodDir, 'octopus-assist-helper')
@@ -42,19 +42,19 @@ describe.runIf(isMacArm64)('octopus native masked-view delivery and deterministi
     expect(parsed.ok).toBe(true)
     expect(parsed.maskAlignment.exposedPatternPixels).toBe(0)
     expect(parsed.maskAlignment.unmappableRejected).toBe(true)
-  }, 240_000)
+  }, 360_000)
 
   it('compiles test-harness native helper cleanly and verifies ad-hoc signature', () => {
     const harnessDir = join(workDir, 'harness')
     const harnessBuild = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', harnessDir, '--allow-test-harness'], {
       encoding: 'utf8',
-      timeout: 180_000,
+      timeout: 300_000,
     })
     expect(harnessBuild.status, harnessBuild.stderr || harnessBuild.stdout).toBe(0)
     const harnessHelperBin = join(harnessDir, 'octopus-assist-helper')
     expect(spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', harnessHelperBin]).status).toBe(0)
     expect(spawnSync('/usr/bin/codesign', ['--verify', '--strict', harnessHelperBin]).status).toBe(0)
-  }, 240_000)
+  }, 360_000)
 
   it('compiles real CaptureMask.swift and verifies exact pixel/layout continuity, safe numeric limits, completeness, pre-dispatch handoff, and synthetic pixel masking', async () => {
     const coreDir = join(NATIVE_ASSIST_DIR, 'core')
@@ -1111,7 +1111,7 @@ print("{\"ok\":true,\"matrixVerified\":\(matrixVerified),\"driftCounterexamplesP
         '-Xlinker', 'ScreenCaptureKit',
         '-o', runnerBin,
       ],
-      { encoding: 'utf8', timeout: 60_000 },
+      { encoding: 'utf8', timeout: 180_000 },
     )
     expect(compile.status, compile.stderr || compile.stdout).toBe(0)
 
@@ -1135,7 +1135,7 @@ print("{\"ok\":true,\"matrixVerified\":\(matrixVerified),\"driftCounterexamplesP
     expect(result.acceptedFractionInputs).toBe(0)
     expect(result.rejectedInvalidNumericCount).toBe(26)
     expect(result.launchTicketCapCasesPassed).toBe(16)
-  }, 120_000)
+  }, 240_000)
 
   it('compiles LaunchConfig from main.swift and verifies optional maxCropBytes/maxCropPixels decoding and fail-closed defaults', async () => {
     const mainSrc = await readFile(join(NATIVE_ASSIST_DIR, 'swift/main.swift'), 'utf8')

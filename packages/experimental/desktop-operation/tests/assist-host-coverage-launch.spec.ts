@@ -2012,5 +2012,102 @@ describe('DesktopAssistService.launchTask native uint64 event & relay protocol m
       error: 'early crash',
     })
     await launched3.stop()
+
+    // 4. Native stop before handshake_ready settles CANCELLED_BY_USER instead of generic exit code error
+    const baseDir4 = await makeTempDir('assist-pre-hs-stop-')
+    const fixture4 = await createSealedFixture(baseDir4)
+    const td4 = makeInMemoryTeardownOps(fixture4.sealedNodePath, fixture4.sealedHelperPath)
+    const svc4 = makeService(fixture4, td4.ops, {}, { shellLivenessChannel: createFakeShellChannel() })
+    mockState.spawnHandler = (_cmd, _args, _opts, c) => {
+      void c.waitForLaunchMessage().then(() => {
+        c.emitStatus({
+          type: 'helper_published',
+          helperPid: SYNTH_HELPER_PID,
+          helperPgid: SYNTH_HELPER_PID,
+          helperPath: fixture4.sealedHelperPath,
+        })
+      })
+    }
+    const launched4 = await svc4.launchTask(makeLaunchRequest(fixture4.allowedDoc))
+    expect(launched4.ok).toBe(true)
+    if (!launched4.ok) return
+    const child4 = getLastSupervisorChild(fixture4.sealedHelperPath)
+    child4.emitStatus({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
+    child4.emitStatus({ type: 'control_event', action: 'stop', monotonicNs: '110', revocationSeq: 1 })
+    await Promise.resolve()
+    child4.emitExit(143)
+    expect(await launched4.handshakeReady).toEqual({
+      ok: false,
+      code: 'CANCELLED_BY_USER',
+      error: 'Assistance stopped before handshake completed',
+    })
+    await launched4.stop()
+
+    // 5. ui_action_outcome is gated before handshake_ready and forwarded once ready
+    const baseDir5 = await makeTempDir('assist-ui-outcome-')
+    const fixture5 = await createSealedFixture(baseDir5)
+    const td5 = makeInMemoryTeardownOps(fixture5.sealedNodePath, fixture5.sealedHelperPath)
+    const svc5 = makeService(fixture5, td5.ops, {}, { shellLivenessChannel: createFakeShellChannel() })
+    let launchMsg5: Record<string, unknown> | undefined
+    mockState.spawnHandler = (_cmd, _args, _opts, c) => {
+      void c.waitForLaunchMessage().then((msg) => {
+        launchMsg5 = msg
+        c.emitStatus({
+          type: 'helper_published',
+          helperPid: SYNTH_HELPER_PID,
+          helperPgid: SYNTH_HELPER_PID,
+          helperPath: fixture5.sealedHelperPath,
+        })
+      })
+    }
+    const events5: DesktopAssistHostEvent[] = []
+    const launched5 = await svc5.launchTask({
+      ...makeLaunchRequest(fixture5.allowedDoc),
+      onEvent: (ev) => { events5.push(ev) },
+    })
+    expect(launched5.ok).toBe(true)
+    if (!launched5.ok) return
+    const ticketId5 = String((launchMsg5!.helperConfig as Record<string, unknown>).ticketId)
+    const child5 = getLastSupervisorChild(fixture5.sealedHelperPath)
+    child5.emitStatus({ type: 'ui_action_outcome', ok: true, controlIdentifier: 'ignored-pre-hs' })
+    child5.emitStatus({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
+    child5.emitStatus({
+      type: 'handshake_ready',
+      ticketId: ticketId5,
+      sessionId: `sess_${ticketId5}`,
+      workerPid: SYNTH_WORKER_PID,
+    })
+    expect((await launched5.handshakeReady).ok).toBe(true)
+    child5.emitStatus({
+      type: 'ui_action_outcome',
+      ok: true,
+      action: 'press',
+      outcome: 'verified',
+      outcomeCode: 5,
+      controlIdentifier: 'menubar:File>New Note',
+      detail: 'created note',
+    })
+    child5.emitStatus({ type: 'ui_action_outcome', ok: false })
+    await Promise.resolve()
+    const uiEvs5 = events5.filter(e => e.type === 'ui_action_outcome')
+    expect(uiEvs5).toEqual([
+      {
+        type: 'ui_action_outcome',
+        ok: true,
+        action: 'press',
+        outcome: 'verified',
+        outcomeCode: 5,
+        controlIdentifier: 'menubar:File>New Note',
+        detail: 'created note',
+      },
+      {
+        type: 'ui_action_outcome',
+        ok: false,
+        controlIdentifier: '',
+        detail: '',
+      },
+    ])
+    child5.emitExit(0)
+    await launched5.stop()
   })
 })

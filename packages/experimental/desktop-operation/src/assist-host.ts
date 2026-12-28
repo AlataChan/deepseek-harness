@@ -236,6 +236,15 @@ export type DesktopAssistHostEvent =
     readonly detail: string
   }
   | {
+    readonly type: 'ui_action_outcome'
+    readonly ok: boolean
+    readonly action?: string
+    readonly outcome?: string
+    readonly outcomeCode?: number
+    readonly controlIdentifier: string
+    readonly detail: string
+  }
+  | {
     readonly type: 'turn_completed'
     readonly sessionId: string
     readonly turnSeq: number
@@ -1327,6 +1336,7 @@ export function createDarwinAxCarrierLivenessChannel(
 interface SentinelSocketPair {
   readonly writeSocket: Socket
   isEof(): boolean
+  waitForEof(maxWaitMs: number): Promise<boolean>
   closeWrite(): void
   closeRead(): void
 }
@@ -1340,12 +1350,19 @@ async function createSentinelSocketPair(sockPath: string): Promise<SentinelSocke
     let writeSocket: Socket | undefined
     let eof = false
     let settled = false
+    const eofListeners = new Set<() => void>()
+    const markEof = (): void => {
+      if (eof) return
+      eof = true
+      for (const cb of [...eofListeners]) cb()
+      eofListeners.clear()
+    }
 
     const server = createServer((accepted) => {
       readSocket = accepted
-      readSocket.on('end', () => { eof = true })
-      readSocket.on('close', () => { eof = true })
-      readSocket.on('error', () => { eof = true })
+      readSocket.on('end', markEof)
+      readSocket.on('close', markEof)
+      readSocket.on('error', markEof)
       readSocket.resume()
       tryFinish()
     })
@@ -1370,6 +1387,24 @@ async function createSentinelSocketPair(sockPath: string): Promise<SentinelSocke
       resolvePair({
         writeSocket: wSock,
         isEof: () => eof,
+        waitForEof: (maxWaitMs: number) => {
+          if (eof) return Promise.resolve(true)
+          return new Promise<boolean>((resolveWait) => {
+            const onDone = (): void => {
+              clearTimeout(timer)
+              eofListeners.delete(onDone)
+              resolveWait(eof)
+            }
+            eofListeners.add(onDone)
+            /* v8 ignore start -- defensive bound when a leaked descendant holds writeSocket open */
+            const timer = setTimeout(() => {
+              eofListeners.delete(onDone)
+              resolveWait(eof)
+            }, Math.max(1, maxWaitMs))
+            timer.unref()
+            /* v8 ignore stop */
+          })
+        },
         closeWrite: () => { if (!wSock.destroyed) wSock.destroy() },
         closeRead: () => { if (!rSock.destroyed) rSock.destroy() },
       })
@@ -3010,15 +3045,16 @@ export class DesktopAssistService {
       }
 
       const boundSentinel = sentinel
+      const probeBoundSentinelEof = (): Promise<boolean> => boundSentinel.waitForEof(100)
       runTeardownOps = this.ops.teardownOps === DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER
         ? createDarwinTeardownPlatformOps({
-          sentinelProbe: () => Promise.resolve(boundSentinel.isEof()),
+          sentinelProbe: probeBoundSentinelEof,
           canonicalLockPath,
           sealedAppRoot: sealed.appRoot,
         })
         : {
           ...this.ops.teardownOps,
-          probeSentinelEof: () => Promise.resolve(boundSentinel.isEof()),
+          probeSentinelEof: probeBoundSentinelEof,
         }
 
       const pendingRecord: ActiveTeardownRecord = {
@@ -3193,8 +3229,28 @@ export class DesktopAssistService {
       })
       const verifiedSupPgid = supProbe.pgid
       const exited = new Promise<number>((resolveExit) => {
-        spawnedChild.once('error', () => { resolveExit(1) })
-        spawnedChild.once('exit', (code) => { resolveExit(code ?? 1) })
+        let resolved = false
+        let exitCodeVal: number | undefined
+        let closeFallbackTimer: ReturnType<typeof setTimeout> | undefined
+        const finish = (code: number): void => {
+          if (resolved) return
+          resolved = true
+          if (closeFallbackTimer !== undefined) {
+            clearTimeout(closeFallbackTimer)
+            closeFallbackTimer = undefined
+          }
+          resolveExit(code)
+        }
+        spawnedChild.once('error', () => { finish(1) })
+        spawnedChild.once('exit', (code) => {
+          exitCodeVal = code ?? 1
+          /* Wait briefly for stdio ('close') so buffered status-fd errors and stderr flush first. */
+          /* v8 ignore start -- real child_process closes stdio right after exit; fallback guards hung pipes */
+          closeFallbackTimer = setTimeout(() => { finish(exitCodeVal ?? 1) }, 50)
+          closeFallbackTimer.unref()
+          /* v8 ignore stop */
+        })
+        spawnedChild.once('close', (code) => { finish(code ?? exitCodeVal ?? 1) })
       })
 
       let resolveHandshakeReady!: (v: DesktopAssistHandshakeResult) => void
@@ -3680,6 +3736,17 @@ export class DesktopAssistService {
                 controlIdentifier: typeof ev.controlIdentifier === 'string' ? ev.controlIdentifier : '',
                 detail: typeof ev.detail === 'string' ? ev.detail : '',
               })
+            } else if (ev.type === 'ui_action_outcome') {
+              if (isStatusTerminal() || !helperPublishedSeen || !handshakeSeen || nativeStopSeen) return
+              request.onEvent?.({
+                type: 'ui_action_outcome',
+                ok: ev.ok === true,
+                ...(typeof ev.action === 'string' ? { action: ev.action } : {}),
+                ...(typeof ev.outcome === 'string' ? { outcome: ev.outcome } : {}),
+                ...(typeof ev.outcomeCode === 'number' ? { outcomeCode: ev.outcomeCode } : {}),
+                controlIdentifier: typeof ev.controlIdentifier === 'string' ? ev.controlIdentifier : '',
+                detail: typeof ev.detail === 'string' ? ev.detail : '',
+              })
             } else if (ev.type === 'turn_completed') {
               if (isStatusTerminal() || !helperPublishedSeen || !handshakeSeen || nativeStopSeen) return
               request.onEvent?.({
@@ -3858,7 +3925,15 @@ export class DesktopAssistService {
           const baseMsg = `Supervisor exited with code ${String(code)} before helper handshake completed`
           const msg = trimmedErr.length > 0 ? `${baseMsg}: ${trimmedErr}` : baseMsg
           finishPub({ ok: false, reason: msg })
-          settleHandshakeReady({ ok: false, error: msg })
+          if (nativeStopSeen) {
+            settleHandshakeReady({
+              ok: false,
+              code: 'CANCELLED_BY_USER',
+              error: 'Assistance stopped before handshake completed',
+            })
+          } else {
+            settleHandshakeReady({ ok: false, error: msg })
+          }
           if (terminalResult === undefined && !nativeStopSeen && code !== 0) {
             terminalResult = {
               ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
@@ -4612,6 +4687,7 @@ export class DesktopAssistService {
     }
 
     this.lastCompletedRun = undefined
+    let terminalWorkerResultSeen = false
     const launch = await this.launchTask({
       mode: input.mode,
       taskText: trimmedTask,
@@ -4629,6 +4705,7 @@ export class DesktopAssistService {
           this.activeRunView = applyAssistHostEventToRunView(this.activeRunView, ev)
         }
         if (ev.type === 'worker_result' || ev.type === 'turn_completed') {
+          if (ev.type === 'worker_result') terminalWorkerResultSeen = true
           this.lastCompletedRun = {
             runId: this.activeRunView?.runId ?? 'completed',
             ...(ev.sessionId.length > 0 ? { sessionId: ev.sessionId } : {}),
@@ -4655,7 +4732,7 @@ export class DesktopAssistService {
       }
     }
     void launch.result.then((termRes) => {
-      if (this.lastCompletedRun !== undefined || termRes === undefined) return
+      if (terminalWorkerResultSeen || termRes === undefined) return
       const resolvedSessionId = termRes.sessionId !== undefined && termRes.sessionId.length > 0
         ? termRes.sessionId
         : hs.sessionId

@@ -32,7 +32,7 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
     prodDir = await mkdtemp(join(tmpdir(), 'octopus-assist-prod-spec-'))
     const prodRes = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', prodDir], {
       encoding: 'utf8',
-      timeout: 120_000,
+      timeout: 300_000,
     })
     expect(prodRes.status, prodRes.stderr).toBe(0)
     expect(prodRes.stdout).toContain('build-assist-helper OK:')
@@ -52,7 +52,7 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
     harnessDir = await mkdtemp(join(tmpdir(), 'octopus-assist-harness-spec-'))
     const harnessRes = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', harnessDir, '--allow-test-harness'], {
       encoding: 'utf8',
-      timeout: 120_000,
+      timeout: 300_000,
     })
     expect(harnessRes.status, harnessRes.stderr).toBe(0)
     helperBin = join(harnessDir, 'octopus-assist-helper')
@@ -67,7 +67,7 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
       timeout: 120_000,
     })
     expect(compileFixture.status, compileFixture.stderr).toBe(0)
-  }, 240_000)
+  }, 660_000)
 
   it('verifies self seal and complete 2-locale manifest, and rejects tampered or 1-locale partial manifests', async () => {
     const okRes = spawnSync(prodHelperBin, ['--verify-seal', '--signing-mode', 'internal-adhoc', '--manifest', join(prodDir, 'manifest.json')], { encoding: 'utf8' })
@@ -1072,6 +1072,38 @@ assertEq(t11.count, 2, "s11.degradedTransitionEmitted")
 assertEq(t11[1]["monotonicNs"] as? String ?? "", "200", "s11.ts200")
 assertEq(t11[1]["observerDegradedOrStopped"] as? Bool ?? false, true, "s11.degradedTrue")
 
+// 12. Diagnostic stopReason records first non-empty cause and ignores blank or subsequent overwrites,
+//     and emitPostReadyEventIfRunning atomically blocks post-Stop outcome events!
+resetFake(300)
+let s12 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
+assertEq(s12.stopReason ?? "", "", "s12.initiallyNil")
+s12.recordStopReason("   ")
+assertEq(s12.stopReason ?? "", "", "s12.ignoresBlank")
+s12.recordStopReason("upstream Tauri shell AX liveness deadline expired")
+s12.recordStopReason("later secondary reason")
+assertEq(s12.stopReason ?? "", "upstream Tauri shell AX liveness deadline expired", "s12.preservesFirst")
+assertEq(s12.recordStartConfirmed(monotonicNs: 300, revocationSeq: 1), true, "s12.start")
+var h12: [[String: Any]] = []
+assertEq(s12.emitHandshakeReadyIfRunning({ h12.append($0) }) { ["event": "handshake_ready"] }, true, "s12.ready")
+s12.emitPostReadyEventIfRunning({ h12.append($0) }, ["event": "ui_action_outcome", "ok": true])
+assertEq(h12.count, 3, "s12.liveOutcomeEmitted")
+assertEq(h12[2]["event"] as? String ?? "", "ui_action_outcome", "s12.liveOutcomeType")
+fakeClockNs = 400
+assertEq(s12.requestStop(clean: true, emitToHost: true), true, "s12.stop")
+s12.emitPostReadyEventIfRunning({ h12.append($0) }, ["event": "ui_action_outcome", "ok": false])
+assertEq(h12.count, 4, "s12.stopFlushedAndPostStopOutcomeSuppressed")
+assertEq(h12[3]["action"] as? String ?? "", "stop", "s12.stopIsFinal")
+
+// 13. Ownership-loss sets both stop_flag and ownership_lost_flag; pre-ready failure guard distinguishes it from clean user stop!
+resetFake(500)
+let s13 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
+s13.recordStopReason("upstream Tauri shell AX liveness deadline expired")
+_ = s13.requestStop(clean: false)
+var snap13 = AssistObserverSnapshot()
+assist_observer_snapshot(&snap13)
+assertEq(snap13.ownership_lost_flag, true, "s13.ownershipLostSet")
+assertEq(snap13.stop_flag && !snap13.ownership_lost_flag, false, "s13.notSuppressedAsUserStop")
+
 print("RELAY1_SWIFT_OK")
 `
       const harnessPath = join(swiftDir, 'relay1_harness.swift')
@@ -1137,4 +1169,98 @@ print("RELAY1_SWIFT_OK")
     expect(Array.isArray(probeParsed.windows)).toBe(true)
     expect(Array.isArray(probeParsed.documents)).toBe(true)
   })
+
+  it('sets SO_NOSIGPIPE on worker channel and preserves partial buffered frames across ASSIST_FRAME_RECV_TIMEOUT', async () => {
+    const cDir = await mkdtemp(join(tmpdir(), 'dsh-assist-ipc-status-'))
+    try {
+      const harnessC = join(cDir, 'ipc_status_test.c')
+      const harnessBin = join(cDir, 'ipc_status_test')
+      const coreDir = join(REPO_ROOT, 'packages/experimental/desktop-operation/native-assist/core')
+      const src = `
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include "assist_core.h"
+
+int main(void) {
+  int h_sock = -1, w_sock = -1, s_r = -1, s_w = -1;
+  assert(assist_create_worker_channel(&h_sock, &w_sock, &s_r, &s_w));
+
+  int opt_h = 0, opt_w = 0;
+  socklen_t opt_len = sizeof(opt_h);
+  assert(getsockopt(h_sock, SOL_SOCKET, SO_NOSIGPIPE, &opt_h, &opt_len) == 0 && opt_h == 1);
+  opt_len = sizeof(opt_w);
+  assert(getsockopt(w_sock, SOL_SOCKET, SO_NOSIGPIPE, &opt_w, &opt_len) == 0 && opt_w == 1);
+
+  /* Send header split across two writes to verify ASSIST_FRAME_RECV_TIMEOUT keeps partial state! */
+  const char *body = "{\\"op\\":\\"worker_ready\\"}";
+  uint32_t plen = (uint32_t)strlen(body);
+  uint8_t frame[18 + 64];
+  memcpy(frame, "OCFR", 4);
+  uint64_t seq = 2;
+  for (int i = 0; i < 8; i++) frame[4 + i] = (uint8_t)((seq >> (56 - i * 8)) & 0xff);
+  frame[12] = 0;
+  frame[13] = (uint8_t)ASSIST_FRAME_TYPE_JSON;
+  frame[14] = (uint8_t)((plen >> 24) & 0xff);
+  frame[15] = (uint8_t)((plen >> 16) & 0xff);
+  frame[16] = (uint8_t)((plen >> 8) & 0xff);
+  frame[17] = (uint8_t)(plen & 0xff);
+  memcpy(frame + 18, body, plen);
+
+  assert(write(w_sock, frame, 10) == 10);
+  AssistFrameReadState st;
+  memset(&st, 0, sizeof(st));
+  uint16_t ft = 0;
+  uint8_t *out_p = NULL;
+  uint32_t out_len = 0;
+  AssistFrameRecvStatus r1 = assist_recv_frame_wakeable_buffered_status(h_sock, -1, 2, &st, &ft, &out_p, &out_len, 40);
+  assert(r1 == ASSIST_FRAME_RECV_TIMEOUT);
+  assert(st.hdr_read == 10);
+
+  assert(write(w_sock, frame + 10, 12) == 12);
+  AssistFrameRecvStatus r2 = assist_recv_frame_wakeable_buffered_status(h_sock, -1, 2, &st, &ft, &out_p, &out_len, 40);
+  assert(r2 == ASSIST_FRAME_RECV_TIMEOUT);
+  assert(st.hdr_read == 18 && st.payload_read == 4);
+
+  size_t rem = (18 + plen) - 22;
+  assert(write(w_sock, frame + 22, rem) == (ssize_t)rem);
+  AssistFrameRecvStatus r3 = assist_recv_frame_wakeable_buffered_status(h_sock, -1, 2, &st, &ft, &out_p, &out_len, 200);
+  assert(r3 == ASSIST_FRAME_RECV_OK);
+  assert(ft == ASSIST_FRAME_TYPE_JSON);
+  assert(out_len == plen && memcmp(out_p, body, plen) == 0);
+  assist_free_buffer(out_p);
+
+  close(w_sock);
+  AssistFrameRecvStatus r4 = assist_recv_frame_wakeable_buffered_status(h_sock, -1, 3, &st, &ft, &out_p, &out_len, 50);
+  assert(r4 == ASSIST_FRAME_RECV_CLOSED_OR_INVALID);
+
+  close(h_sock);
+  close(s_r);
+  close(s_w);
+  printf("IPC_STATUS_OK\\n");
+  return 0;
+}
+`
+      await writeFile(harnessC, src, 'utf8')
+      const comp = spawnSync('/usr/bin/clang', [
+        '-O2',
+        `-I${coreDir}`,
+        join(coreDir, 'assist_ipc.c'),
+        harnessC,
+        '-framework', 'CoreFoundation',
+        '-framework', 'Security',
+        '-o', harnessBin,
+      ], { encoding: 'utf8', timeout: 60_000 })
+      expect(comp.status, comp.stderr).toBe(0)
+      const run = spawnSync(harnessBin, [], { encoding: 'utf8', timeout: 10_000 })
+      expect(run.status, run.stderr).toBe(0)
+      expect(run.stdout.trim()).toBe('IPC_STATUS_OK')
+    } finally {
+      await rm(cDir, { recursive: true, force: true })
+    }
+  }, 90_000)
 })

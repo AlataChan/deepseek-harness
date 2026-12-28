@@ -235,7 +235,25 @@ typedef struct {
   size_t payload_read;
 } AssistFrameReadState;
 
+typedef enum {
+  ASSIST_FRAME_RECV_OK = 0,
+  ASSIST_FRAME_RECV_WOKEN = 1,
+  ASSIST_FRAME_RECV_TIMEOUT = 2,
+  ASSIST_FRAME_RECV_CLOSED_OR_INVALID = 3
+} AssistFrameRecvStatus;
+
 void assist_frame_read_state_reset(AssistFrameReadState *state);
+
+AssistFrameRecvStatus assist_recv_frame_wakeable_buffered_status(
+  int sock_fd,
+  int wake_fd,
+  uint64_t expected_seq,
+  AssistFrameReadState *state,
+  uint16_t *out_frame_type,
+  uint8_t **out_payload,
+  uint32_t *out_payload_len,
+  int32_t timeout_ms
+);
 
 bool assist_recv_frame_wakeable_buffered(
   int sock_fd,

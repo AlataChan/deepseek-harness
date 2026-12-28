@@ -398,6 +398,9 @@ bool assist_create_worker_channel(
     close(pipefd[1]);
     return false;
   }
+  int no_sigpipe = 1;
+  (void)setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+  (void)setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
   *out_helper_sock = sv[0];
   *out_worker_sock = sv[1];
   *out_secret_read_fd = pipefd[0];
@@ -433,7 +436,11 @@ bool assist_spawn_worker(
     return false;
   }
 
-  short flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP;
+  sigset_t sigdefault;
+  sigemptyset(&sigdefault);
+  sigaddset(&sigdefault, SIGPIPE);
+  posix_spawnattr_setsigdefault(&attr, &sigdefault);
+  short flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF;
   posix_spawnattr_setflags(&attr, flags);
   posix_spawnattr_setpgroup(&attr, (pid_t)(target_pgid > 0 ? target_pgid : getpgrp()));
 
@@ -788,19 +795,17 @@ void assist_frame_read_state_reset(AssistFrameReadState *state) {
   state->payload_read = 0;
 }
 
-static bool read_partial_deadline_wakeable(
+static AssistFrameRecvStatus read_partial_deadline_wakeable_status(
   int fd,
   int wake_fd,
   uint8_t *buf,
   size_t target_len,
   size_t *io_off,
-  uint64_t deadline_ns,
-  bool *out_woken
+  uint64_t deadline_ns
 ) {
-  if (out_woken) *out_woken = false;
   while (*io_off < target_len) {
     uint64_t now = assist_monotonic_ns();
-    if (now >= deadline_ns) return false;
+    if (now >= deadline_ns) return ASSIST_FRAME_RECV_TIMEOUT;
     int timeout_ms = (int)((deadline_ns - now) / 1000000ULL);
     if (timeout_ms <= 0) timeout_ms = 1;
 
@@ -816,30 +821,32 @@ static bool read_partial_deadline_wakeable(
       count = 2;
     }
     int rc = poll(pfds, count, timeout_ms);
-    if (rc <= 0) {
-      if (rc < 0 && errno == EINTR) continue;
-      return false;
+    if (rc == 0) {
+      return ASSIST_FRAME_RECV_TIMEOUT;
+    }
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      return ASSIST_FRAME_RECV_CLOSED_OR_INVALID;
     }
     if (count == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
       uint8_t drain[64];
       while (read(wake_fd, drain, sizeof(drain)) > 0) {}
-      if (out_woken) *out_woken = true;
-      return false;
+      return ASSIST_FRAME_RECV_WOKEN;
     }
     if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
-      if (!(pfds[0].revents & POLLIN)) return false;
+      if (!(pfds[0].revents & POLLIN)) return ASSIST_FRAME_RECV_CLOSED_OR_INVALID;
     }
     ssize_t n = read(fd, buf + *io_off, target_len - *io_off);
     if (n <= 0) {
-      if (n < 0 && errno == EINTR) continue;
-      return false;
+      if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+      return ASSIST_FRAME_RECV_CLOSED_OR_INVALID;
     }
     *io_off += (size_t)n;
   }
-  return true;
+  return ASSIST_FRAME_RECV_OK;
 }
 
-bool assist_recv_frame_wakeable_buffered(
+AssistFrameRecvStatus assist_recv_frame_wakeable_buffered_status(
   int sock_fd,
   int wake_fd,
   uint64_t expected_seq,
@@ -847,37 +854,41 @@ bool assist_recv_frame_wakeable_buffered(
   uint16_t *out_frame_type,
   uint8_t **out_payload,
   uint32_t *out_payload_len,
-  int32_t timeout_ms,
-  bool *out_woken
+  int32_t timeout_ms
 ) {
-  if (out_woken) *out_woken = false;
   if (sock_fd < 0 || timeout_ms <= 0 || state == NULL || out_frame_type == NULL || out_payload == NULL || out_payload_len == NULL) {
-    return false;
+    return ASSIST_FRAME_RECV_CLOSED_OR_INVALID;
   }
   uint64_t deadline_ns = assist_monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
 
   if (state->hdr_read < sizeof(state->hdr)) {
-    if (!read_partial_deadline_wakeable(sock_fd, wake_fd, state->hdr, sizeof(state->hdr), &state->hdr_read, deadline_ns, out_woken)) {
-      return false;
+    AssistFrameRecvStatus st = read_partial_deadline_wakeable_status(
+      sock_fd, wake_fd, state->hdr, sizeof(state->hdr), &state->hdr_read, deadline_ns
+    );
+    if (st != ASSIST_FRAME_RECV_OK) {
+      if (st == ASSIST_FRAME_RECV_CLOSED_OR_INVALID) {
+        assist_frame_read_state_reset(state);
+      }
+      return st;
     }
     if (memcmp(state->hdr, FRAME_MAGIC, 4) != 0) {
       assist_frame_read_state_reset(state);
-      return false;
+      return ASSIST_FRAME_RECV_CLOSED_OR_INVALID;
     }
     uint64_t seq = read_u64_be(state->hdr + 4);
     if (expected_seq > 0 && seq != expected_seq) {
       assist_frame_read_state_reset(state);
-      return false;
+      return ASSIST_FRAME_RECV_CLOSED_OR_INVALID;
     }
     uint16_t ft = (uint16_t)(((uint16_t)state->hdr[12] << 8) | (uint16_t)state->hdr[13]);
     if (!is_valid_frame_type(ft)) {
       assist_frame_read_state_reset(state);
-      return false;
+      return ASSIST_FRAME_RECV_CLOSED_OR_INVALID;
     }
     uint32_t plen = read_u32_be(state->hdr + 14);
     if (plen > 16 * 1024 * 1024) {
       assist_frame_read_state_reset(state);
-      return false;
+      return ASSIST_FRAME_RECV_CLOSED_OR_INVALID;
     }
     state->frame_type = ft;
     state->payload_len = plen;
@@ -885,13 +896,19 @@ bool assist_recv_frame_wakeable_buffered(
     state->payload = (uint8_t *)malloc(plen + 1);
     if (state->payload == NULL) {
       assist_frame_read_state_reset(state);
-      return false;
+      return ASSIST_FRAME_RECV_CLOSED_OR_INVALID;
     }
   }
 
   if (state->payload_len > 0 && state->payload_read < state->payload_len) {
-    if (!read_partial_deadline_wakeable(sock_fd, wake_fd, state->payload, state->payload_len, &state->payload_read, deadline_ns, out_woken)) {
-      return false;
+    AssistFrameRecvStatus st = read_partial_deadline_wakeable_status(
+      sock_fd, wake_fd, state->payload, state->payload_len, &state->payload_read, deadline_ns
+    );
+    if (st != ASSIST_FRAME_RECV_OK) {
+      if (st == ASSIST_FRAME_RECV_CLOSED_OR_INVALID) {
+        assist_frame_read_state_reset(state);
+      }
+      return st;
     }
   }
 
@@ -905,7 +922,25 @@ bool assist_recv_frame_wakeable_buffered(
   state->frame_type = 0;
   state->payload_len = 0;
   state->payload_read = 0;
-  return true;
+  return ASSIST_FRAME_RECV_OK;
+}
+
+bool assist_recv_frame_wakeable_buffered(
+  int sock_fd,
+  int wake_fd,
+  uint64_t expected_seq,
+  AssistFrameReadState *state,
+  uint16_t *out_frame_type,
+  uint8_t **out_payload,
+  uint32_t *out_payload_len,
+  int32_t timeout_ms,
+  bool *out_woken
+) {
+  AssistFrameRecvStatus st = assist_recv_frame_wakeable_buffered_status(
+    sock_fd, wake_fd, expected_seq, state, out_frame_type, out_payload, out_payload_len, timeout_ms
+  );
+  if (out_woken) *out_woken = (st == ASSIST_FRAME_RECV_WOKEN);
+  return st == ASSIST_FRAME_RECV_OK;
 }
 
 bool assist_recv_frame_wakeable(

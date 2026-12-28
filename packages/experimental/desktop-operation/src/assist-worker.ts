@@ -2332,7 +2332,7 @@ export async function executeAssistWorkerCli(
             }
           }
           initState.ready = true
-          await bridge.notifyWorkerReady(sid, Math.min(policy.helperHandshakeTimeoutMs, 1_500))
+          await bridge.notifyWorkerReady(sid, policy.helperHandshakeTimeoutMs)
           initState.readyAccepted = true
         },
         onBeforeStop: async (termRes) => {

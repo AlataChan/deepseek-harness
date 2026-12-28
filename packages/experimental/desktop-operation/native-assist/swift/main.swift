@@ -259,6 +259,7 @@ final class AssistControlState: @unchecked Sendable {
   private var _lastConsumedPauseSeq: UInt64 = 0
   private var _qualificationTelemetryEnabled = false
   private var _lastObserverTelemetryKey: String? = nil
+  private var _stopReason: String? = nil
   private var _pendingWorkerEvents: [RecordedControlTransition] = []
   private var _pendingRawWorkerFrames: [[String: Any]] = []
   private var _pendingHostEvents: [RecordedControlTransition] = []
@@ -303,6 +304,22 @@ final class AssistControlState: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return _cleanStopRequested
+  }
+
+  func recordStopReason(_ reason: String) {
+    let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    lock.lock()
+    if _stopReason == nil {
+      _stopReason = trimmed
+    }
+    lock.unlock()
+  }
+
+  var stopReason: String? {
+    lock.lock()
+    defer { lock.unlock() }
+    return _stopReason
   }
 
   var isLivenessMonitorActive: Bool {
@@ -1001,6 +1018,30 @@ final class AssistControlState: @unchecked Sendable {
     }
     sink(payload())
     return true
+  }
+
+  /// Atomically emit a post-readiness outcome/guidance event under `hostEmitLock` ONLY when the run
+  /// is still live and neither Swift nor C has latched Stop; otherwise flush pending Stop first.
+  func emitPostReadyEventIfRunning(_ sink: ([String: Any]) -> Void, _ payload: [String: Any]) {
+    hostEmitLock.lock()
+    defer { hostEmitLock.unlock() }
+    lock.lock()
+    var cur = AssistObserverSnapshot()
+    assist_observer_snapshot(&cur)
+    let (_, newlyStopped) = reconcileObserverLocked(cur, emitStopToHost: true)
+    let allow = _running
+      && _workerReady
+      && !_hostStopEmitted
+      && !_hostStopQueued
+      && !cur.stop_flag
+      && !cur.ownership_lost_flag
+    lock.unlock()
+    if newlyStopped { signalWake() }
+    if !allow {
+      flushHostEventsHoldingEmitLock(sink)
+      return
+    }
+    sink(payload)
   }
 }
 
@@ -1873,6 +1914,12 @@ final class WorkerLivenessTracker: @unchecked Sendable {
     if next > deadlineNs {
       deadlineNs = next
     }
+    lock.unlock()
+  }
+
+  func reset(nowNs: UInt64, budgetNs: UInt64) {
+    lock.lock()
+    deadlineNs = nowNs &+ budgetNs
     lock.unlock()
   }
 }
@@ -2920,11 +2967,13 @@ func runServe(configPath: String) {
     controlState.setLivenessMonitorActive(true)
     let earlyHeartbeatMs = cfg.heartbeatMs
     let earlyHeartbeatBudgetNs = heartbeatBudgetNs
+    let perProbeTimeoutMs = max(100, min(earlyHeartbeatMs, 300))
+    let targetCadenceNs = UInt64(max(60, min(250, earlyHeartbeatMs / 3))) * 1_000_000
     DispatchQueue.global(qos: .utility).async {
-      let intervalUs = UInt32(max(50, earlyHeartbeatMs / 2) * 1000)
       while controlState.isLivenessMonitorActive && controlState.isRunning {
         let probeStart = assist_monotonic_ns()
         if probeStart >= controlState.readUpstreamDeadlineNs() {
+          controlState.recordStopReason("upstream Tauri shell AX liveness deadline expired")
           controlState.requestStop(clean: false)
           break
         }
@@ -2933,18 +2982,28 @@ func runServe(configPath: String) {
           verifiedTauriStartSec,
           verifiedTauriStartUsec,
           verifiedTauriPath,
-          earlyHeartbeatMs
+          perProbeTimeoutMs
         )
         if alive {
           if !controlState.refreshUpstreamDeadlineNs(assist_monotonic_ns() + earlyHeartbeatBudgetNs) {
+            controlState.recordStopReason("upstream Tauri shell AX liveness deadline expired")
             controlState.requestStop(clean: false)
             break
           }
         } else if assist_monotonic_ns() >= controlState.readUpstreamDeadlineNs() {
+          controlState.recordStopReason("upstream Tauri shell AX liveness deadline expired")
           controlState.requestStop(clean: false)
           break
         }
-        usleep(intervalUs)
+        let finishedNs = assist_monotonic_ns()
+        if finishedNs > probeStart {
+          let elapsedNs = finishedNs - probeStart
+          if elapsedNs < targetCadenceNs {
+            usleep(UInt32((targetCadenceNs - elapsedNs) / 1_000))
+          }
+        } else {
+          usleep(50_000)
+        }
       }
     }
   }
@@ -2957,6 +3016,7 @@ func runServe(configPath: String) {
     DispatchQueue.global(qos: .utility).async {
       while controlState.isRunning {
         guard let lineData = readLineFromFd(STDIN_FILENO) else {
+          controlState.recordStopReason("supervisor control pipe closed")
           controlState.requestStop(clean: false)
           break
         }
@@ -2969,6 +3029,7 @@ func runServe(configPath: String) {
         if msgType == "shell_pong" {
           if earlyTauriPid <= 1 {
             if !controlState.refreshUpstreamDeadlineNs(assist_monotonic_ns() + earlyHeartbeatBudgetNs) {
+              controlState.recordStopReason("upstream shell_pong deadline expired")
               controlState.requestStop(clean: false)
               break
             }
@@ -3582,11 +3643,30 @@ func runServe(configPath: String) {
     return {
     var localTxSeq = initialTxSeq
     var localRxSeq = initialRxSeq
-    let workerLiveness = WorkerLivenessTracker(initialDeadlineNs: assist_monotonic_ns() + heartbeatBudgetNs)
+    let startupWorkerBudgetNs = max(
+      heartbeatBudgetNs,
+      UInt64(max(Int64(cfg.handshakeTimeoutMs), 3_000)) * 3 * 1_000_000
+    )
+    let workerLiveness = WorkerLivenessTracker(initialDeadlineNs: assist_monotonic_ns() + startupWorkerBudgetNs)
     var workerReadyEmitted = false
     var readState = AssistFrameReadState()
     defer { assist_frame_read_state_reset(&readState) }
     let relayQueue = DispatchQueue(label: "studio.octopus.dsh.assist.hb-relay", qos: .userInteractive)
+
+    func emitPreReadyFailureIfNeeded(defaultCode: String, defaultError: String) {
+      guard !workerReadyEmitted, !controlState.isCleanStopRequested else { return }
+      var curSnap = AssistObserverSnapshot()
+      assist_observer_snapshot(&curSnap)
+      if curSnap.stop_flag && !curSnap.ownership_lost_flag { return }
+      workerReadyEmitted = true
+      let detail = controlState.stopReason ?? defaultError
+      emitJSON([
+        "event": "worker_init_failed",
+        "workerPid": workerPidVal,
+        "code": defaultCode,
+        "error": detail,
+      ])
+    }
 
     func withInFlightWorkerHeartbeatRelay<T>(_ body: () -> T) -> T {
       guard workerReadyEmitted else { return body() }
@@ -3668,13 +3748,38 @@ func runServe(configPath: String) {
       return controlState.isRunning
     }
 
+    if !controlState.isRunning {
+      emitPreReadyFailureIfNeeded(
+        defaultCode: "UPSTREAM_LIVENESS_EXPIRED",
+        defaultError: "helper stopped before worker IPC loop started"
+      )
+    }
+
     while controlState.isRunning {
-      if !flushPendingControlEvents() { break }
+      if !flushPendingControlEvents() {
+        emitPreReadyFailureIfNeeded(
+          defaultCode: "WORKER_INIT_STOPPED",
+          defaultError: "helper stopped while flushing pending control events before worker_ready"
+        )
+        break
+      }
 
       let nowNs = assist_monotonic_ns()
       let curUpstreamNs = controlState.readUpstreamDeadlineNs()
-      let effectiveDeadlineNs = min(curUpstreamNs, workerLiveness.readDeadlineNs())
+      let curWorkerNs = workerLiveness.readDeadlineNs()
+      let effectiveDeadlineNs = min(curUpstreamNs, curWorkerNs)
       if nowNs >= effectiveDeadlineNs {
+        if nowNs >= curUpstreamNs {
+          emitPreReadyFailureIfNeeded(
+            defaultCode: "UPSTREAM_LIVENESS_EXPIRED",
+            defaultError: "upstream Tauri shell liveness deadline expired before worker_ready"
+          )
+        } else {
+          emitPreReadyFailureIfNeeded(
+            defaultCode: "WORKER_STARTUP_TIMEOUT",
+            defaultError: "worker did not complete initialization within startup budget"
+          )
+        }
         controlState.requestStop(clean: false)
         _ = assist_send_frame(helperSockVal, localTxSeq, FRAME_TYPE_SHUTDOWN, nil, 0, min(150, heartbeatMsVal))
         break
@@ -3684,10 +3789,24 @@ func runServe(configPath: String) {
       let pollRc = assist_poll_socket_or_wake(helperSockVal, controlState.wakeReadFd, remainingMs)
       if pollRc == 2 {
         /* Woken immediately by native Stop / Next / Take over / Resume or supervisor loss! */
-        if !flushPendingControlEvents() { break }
+        if !flushPendingControlEvents() {
+          emitPreReadyFailureIfNeeded(
+            defaultCode: "WORKER_INIT_STOPPED",
+            defaultError: "helper stopped before worker_ready"
+          )
+          break
+        }
         continue
       }
-      if pollRc <= 0 {
+      if pollRc == 0 {
+        /* Poll slice timed out; re-check fresh upstream and worker deadlines at loop top. */
+        continue
+      }
+      if pollRc < 0 {
+        emitPreReadyFailureIfNeeded(
+          defaultCode: "WORKER_CHANNEL_CLOSED",
+          defaultError: "worker socket closed or errored before completing initialization"
+        )
         controlState.requestStop(clean: false)
         _ = assist_send_frame(helperSockVal, localTxSeq, FRAME_TYPE_SHUTDOWN, nil, 0, min(150, heartbeatMsVal))
         break
@@ -3696,8 +3815,7 @@ func runServe(configPath: String) {
       var frameType: UInt16 = 0
       var payloadPtr: UnsafeMutablePointer<UInt8>? = nil
       var payloadLen: UInt32 = 0
-      var wokenDuringRead = false
-      let got = assist_recv_frame_wakeable_buffered(
+      let recvStatus = assist_recv_frame_wakeable_buffered_status(
         helperSockVal,
         controlState.wakeReadFd,
         localRxSeq,
@@ -3705,17 +3823,27 @@ func runServe(configPath: String) {
         &frameType,
         &payloadPtr,
         &payloadLen,
-        min(remainingMs, heartbeatMsVal),
-        &wokenDuringRead
+        min(remainingMs, heartbeatMsVal)
       )
-      if wokenDuringRead {
-        if !flushPendingControlEvents() { break }
+      if recvStatus == ASSIST_FRAME_RECV_WOKEN {
+        if !flushPendingControlEvents() {
+          emitPreReadyFailureIfNeeded(
+            defaultCode: "WORKER_INIT_STOPPED",
+            defaultError: "helper stopped while reading worker frame before worker_ready"
+          )
+          break
+        }
         continue
       }
-      if !got {
-        if !workerReadyEmitted {
-          emitJSON(["event": "worker_init_failed", "workerPid": workerPidVal, "error": "worker exited before completing initialization"])
-        }
+      if recvStatus == ASSIST_FRAME_RECV_TIMEOUT {
+        /* Partial frame still arriving; re-check fresh deadlines at loop top without discarding state. */
+        continue
+      }
+      if recvStatus != ASSIST_FRAME_RECV_OK {
+        emitPreReadyFailureIfNeeded(
+          defaultCode: "WORKER_CHANNEL_CLOSED",
+          defaultError: "worker exited before completing initialization"
+        )
         controlState.requestStop(clean: false)
         break
       }
@@ -3731,10 +3859,16 @@ func runServe(configPath: String) {
         let hbNow = assist_monotonic_ns()
         let hbUpstreamNs = controlState.readUpstreamDeadlineNs()
         if hbNow >= hbUpstreamNs {
+          emitPreReadyFailureIfNeeded(
+            defaultCode: "UPSTREAM_LIVENESS_EXPIRED",
+            defaultError: "upstream Tauri shell liveness deadline expired during worker heartbeat"
+          )
           controlState.requestStop(clean: false)
           break
         }
-        workerLiveness.refresh(nowNs: hbNow, budgetNs: heartbeatBudgetNs)
+        if workerReadyEmitted {
+          workerLiveness.refresh(nowNs: hbNow, budgetNs: heartbeatBudgetNs)
+        }
         emitJSON(["event": "heartbeat"])
         var snap = AssistObserverSnapshot()
         assist_observer_snapshot(&snap)
@@ -3749,6 +3883,10 @@ func runServe(configPath: String) {
           let hbSendNow = assist_monotonic_ns()
           let hbSendUp = controlState.readUpstreamDeadlineNs()
           if hbSendNow >= hbSendUp {
+            emitPreReadyFailureIfNeeded(
+              defaultCode: "UPSTREAM_LIVENESS_EXPIRED",
+              defaultError: "upstream Tauri shell liveness deadline expired before heartbeat_ack"
+            )
             controlState.requestStop(clean: false)
             break
           }
@@ -3761,6 +3899,10 @@ func runServe(configPath: String) {
         continue
       }
       if frameType != FRAME_TYPE_JSON {
+        emitPreReadyFailureIfNeeded(
+          defaultCode: "WORKER_PROTOCOL_ERROR",
+          defaultError: "worker sent unexpected frame type before worker_ready"
+        )
         controlState.requestStop(clean: false)
         break
       }
@@ -3769,6 +3911,11 @@ func runServe(configPath: String) {
             let reqObj = try? JSONSerialization.jsonObject(with: Data(bytes: rawPtr, count: Int(payloadLen))) as? [String: Any],
             let op = reqObj["op"] as? String
       else {
+        emitPreReadyFailureIfNeeded(
+          defaultCode: "WORKER_PROTOCOL_ERROR",
+          defaultError: "worker sent malformed JSON frame before worker_ready"
+        )
+        controlState.requestStop(clean: false)
         break
       }
 
@@ -3834,7 +3981,7 @@ func runServe(configPath: String) {
           break
         }
         workerReadyEmitted = true
-        workerLiveness.refresh(nowNs: assist_monotonic_ns(), budgetNs: heartbeatBudgetNs)
+        workerLiveness.reset(nowNs: assist_monotonic_ns(), budgetNs: heartbeatBudgetNs)
         onWorkerReady()
         respObj = ["ok": true]
       case "worker_setup_error":
@@ -4156,21 +4303,23 @@ func runServe(configPath: String) {
             }
             let constDocs: [UnsafePointer<CChar>?] = docCStrings.map { $0.map { UnsafePointer($0) } }
             var resolved = AssistControlHighlightTarget()
-            let resolvedOk = constDocs.withUnsafeBufferPointer { docsBuf in
-              assist_resolve_control_highlight(
-                cfgTargetPid,
-                elemToken.isEmpty ? nil : elemToken,
-                cid.isEmpty ? nil : cid,
-                ctitle.isEmpty ? nil : ctitle,
-                crole.isEmpty ? nil : crole,
-                winIdx,
-                expWinTitle.isEmpty ? nil : expWinTitle,
-                expDoc.isEmpty ? nil : expDoc,
-                docsBuf.baseAddress,
-                constDocs.count,
-                cfgAxTimeoutMs,
-                &resolved
-              )
+            let resolvedOk = withInFlightWorkerHeartbeatRelay {
+              constDocs.withUnsafeBufferPointer { docsBuf in
+                assist_resolve_control_highlight(
+                  cfgTargetPid,
+                  elemToken.isEmpty ? nil : elemToken,
+                  cid.isEmpty ? nil : cid,
+                  ctitle.isEmpty ? nil : ctitle,
+                  crole.isEmpty ? nil : crole,
+                  winIdx,
+                  expWinTitle.isEmpty ? nil : expWinTitle,
+                  expDoc.isEmpty ? nil : expDoc,
+                  docsBuf.baseAddress,
+                  constDocs.count,
+                  cfgAxTimeoutMs,
+                  &resolved
+                )
+              }
             }
             resolvedAmbiguous = resolved.ambiguous
             if resolvedOk && !resolved.occluded && !resolved.ambiguous {
@@ -4231,7 +4380,7 @@ func runServe(configPath: String) {
             onHighlightUpdate(nil)
           }
 
-          emitJSON([
+          controlState.emitPostReadyEventIfRunning(emitJSON, [
             "event": "step_guidance",
             "label": String(label.prefix(80)),
             "instruction": String(instruction.prefix(200)),
@@ -4275,7 +4424,7 @@ func runServe(configPath: String) {
             role: crole,
             identifier: cid
           ) {
-            emitJSON([
+            controlState.emitPostReadyEventIfRunning(emitJSON, [
               "event": "edit_outcome",
               "outcome": "refused-allowlist",
               "controlIdentifier": cid,
@@ -4330,7 +4479,7 @@ func runServe(configPath: String) {
               assist_observer_trigger_takeover()
               _ = flushPendingControlEvents()
             }
-            emitJSON([
+            controlState.emitPostReadyEventIfRunning(emitJSON, [
               "event": "edit_outcome",
               "outcomeCode": editRes.rawValue,
               "ok": editRes == ASSIST_EDIT_VERIFIED,
@@ -4436,7 +4585,7 @@ func runServe(configPath: String) {
               assist_observer_trigger_takeover()
               _ = flushPendingControlEvents()
             }
-            emitJSON([
+            controlState.emitPostReadyEventIfRunning(emitJSON, [
               "event": "ui_action_outcome",
               "outcomeCode": uiRes.rawValue,
               "ok": uiRes == ASSIST_UI_VERIFIED,
@@ -4450,7 +4599,7 @@ func runServe(configPath: String) {
               "detail": detailStr,
             ]
           } else {
-            emitJSON([
+            controlState.emitPostReadyEventIfRunning(emitJSON, [
               "event": "ui_action_outcome",
               "outcome": "requires-user-click",
               "action": actionStr,
@@ -4492,7 +4641,7 @@ func runServe(configPath: String) {
         let verifiedActionsVal = (reqObj["verifiedActions"] as? Int) ?? 0
         let summaryStr = (reqObj["summary"] as? String) ?? ""
         let speakText = (reqObj["speakText"] as? String) ?? ""
-        emitJSON([
+        controlState.emitPostReadyEventIfRunning(emitJSON, [
           "event": "turn_completed",
           "sessionId": expectedSessionIdVal,
           "turnSeq": completedSeq,
@@ -4583,6 +4732,10 @@ func runServe(configPath: String) {
         let sendNowNs = assist_monotonic_ns()
         let sendDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerLiveness.readDeadlineNs())
         if sendNowNs >= sendDeadlineNs {
+          emitPreReadyFailureIfNeeded(
+            defaultCode: "UPSTREAM_LIVENESS_EXPIRED",
+            defaultError: "liveness deadline expired before sending worker reply"
+          )
           controlState.requestStop(clean: false)
           break
         }
@@ -4591,7 +4744,13 @@ func runServe(configPath: String) {
           assist_send_frame(helperSockVal, localTxSeq, FRAME_TYPE_JSON, p.bindMemory(to: UInt8.self).baseAddress, UInt32(d.count), sendBudgetMs)
         }
         localTxSeq += 1
-        if !sent { break }
+        if !sent {
+          emitPreReadyFailureIfNeeded(
+            defaultCode: "WORKER_CHANNEL_CLOSED",
+            defaultError: "failed to send reply to worker before worker_ready"
+          )
+          break
+        }
       }
     }
     }
@@ -5185,8 +5344,8 @@ func runServe(configPath: String) {
   assist_observer_stop()
   var capturedWorkerExit: Int32? = nil
   if controlState.isCleanStopRequested {
-    /* Allow worker to consume Stop ACK, confirm teardown, and exit cleanly within a brief grace window. */
-    let exitWaitDeadline = assist_monotonic_ns() + UInt64(min(Int64(cfg.shutdownGraceMs), 250)) * 1_000_000
+    /* Allow worker to consume Stop ACK, confirm teardown, and exit cleanly within shutdownGraceMs. */
+    let exitWaitDeadline = assist_monotonic_ns() + UInt64(min(Int64(cfg.shutdownGraceMs), 1_000)) * 1_000_000
     var st: Int32 = 0
     while assist_monotonic_ns() < exitWaitDeadline {
       let w = waitpid(workerPid, &st, WNOHANG)
@@ -5220,6 +5379,7 @@ func runServe(configPath: String) {
 }
 
 /* Entry point */
+signal(SIGPIPE, SIG_IGN)
 let argv = Array(CommandLine.arguments.dropFirst())
 if argv.contains("--setpgid-exec") {
   runSetpgidExec(args: argv)

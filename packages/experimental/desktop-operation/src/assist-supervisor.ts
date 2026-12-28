@@ -1164,6 +1164,18 @@ export async function executeAssistSupervisorCli(
         closeInheritedTransientFds()
 
         const currentLaunch = launched
+        /* v8 ignore next -- helper stderr error listener prevents unhandled pipe error */
+        currentLaunch.child.stderr?.on('error', () => { /* ignore */ })
+        currentLaunch.child.stderr?.on('data', (chunk: Buffer | string) => {
+          const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+          const filtered = text
+            .split(/\r?\n/)
+            .filter(line => !line.startsWith('[macos-compat]'))
+            .join('\n')
+          if (filtered.trim().length > 0) {
+            stderr.write(filtered.endsWith('\n') ? filtered : `${filtered}\n`)
+          }
+        })
         if (currentLaunch.initialConfigWriteError !== undefined) {
           throw currentLaunch.initialConfigWriteError
         }
@@ -1296,6 +1308,21 @@ export async function executeAssistSupervisorCli(
                 return
               }
               startConfirmedEmitted = true
+              /* Ensure late native Start clicks still receive a full worker-startup window (2x handshakeTimeoutMs). */
+              const postConfirmFloorMs = currentLaunch.nowMs() + policy.helperHandshakeTimeoutMs * 2
+              if (postConfirmFloorMs > consentDeadlineMs) {
+                consentDeadlineMs = postConfirmFloorMs
+                clearConsentTimer()
+                const remainingPostConfirmMs = Math.max(1, consentDeadlineMs - currentLaunch.nowMs())
+                consentTimer = setTimeout(() => {
+                  consentTimer = undefined
+                  initiateTerminalStop(currentLaunch, {
+                    type: 'error',
+                    reason: 'worker did not complete handshake_ready after native Start confirmation',
+                  })
+                }, remainingPostConfirmMs)
+                consentTimer.unref()
+              }
               lastNativeMonotonicNs = coords.monotonicBig
               lastNativeRevocationSeq = coords.revocationSeq
               lastNativeEventKey = coords.compositeKey
@@ -1461,7 +1488,7 @@ export async function executeAssistSupervisorCli(
                 ...(typeof ev.code === 'string' ? { code: ev.code } : {}),
                 reason: typeof ev.error === 'string' ? ev.error : 'worker initialization failed',
               })
-            } else if (ev.event === 'step_guidance' || ev.event === 'edit_outcome' || ev.event === 'turn_completed' || ev.event === 'worker_result') {
+            } else if (ev.event === 'step_guidance' || ev.event === 'edit_outcome' || ev.event === 'ui_action_outcome' || ev.event === 'turn_completed' || ev.event === 'worker_result') {
               if (nativeStopEmitted) {
                 initiateTerminalStop(currentLaunch, {
                   type: 'error',
@@ -1487,6 +1514,16 @@ export async function executeAssistSupervisorCli(
                 emitStatus({
                   type: 'edit_outcome',
                   ok: ev.ok === true,
+                  ...(typeof ev.outcome === 'string' ? { outcome: ev.outcome } : {}),
+                  ...(typeof ev.outcomeCode === 'number' ? { outcomeCode: ev.outcomeCode } : {}),
+                  controlIdentifier: typeof ev.controlIdentifier === 'string' ? ev.controlIdentifier : '',
+                  detail: typeof ev.detail === 'string' ? ev.detail : '',
+                })
+              } else if (ev.event === 'ui_action_outcome') {
+                emitStatus({
+                  type: 'ui_action_outcome',
+                  ok: ev.ok === true,
+                  ...(typeof ev.action === 'string' ? { action: ev.action } : {}),
                   ...(typeof ev.outcome === 'string' ? { outcome: ev.outcome } : {}),
                   ...(typeof ev.outcomeCode === 'number' ? { outcomeCode: ev.outcomeCode } : {}),
                   controlIdentifier: typeof ev.controlIdentifier === 'string' ? ev.controlIdentifier : '',
@@ -1692,6 +1729,11 @@ export async function executeAssistSupervisorCli(
     }
     if (statusStream !== undefined && !statusStream.destroyed) {
       statusStream.end()
+      /* v8 ignore start -- let real kernel status-fd pipe write flush before process.exit */
+      if (io.openStatusStream === undefined) {
+        await new Promise<void>((resolveFlush) => { setImmediate(resolveFlush) })
+      }
+      /* v8 ignore stop */
     }
   }
 }

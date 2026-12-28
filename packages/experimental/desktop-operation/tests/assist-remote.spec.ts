@@ -1197,5 +1197,83 @@ describe('DesktopAssistService setup & DesktopAssistRemote', () => {
       verifiedEdits: 1,
       summary: 'done',
     })
+
+    /* A crash settling launch.result after turn_completed (without worker_result) MUST still update lastCompletedRun. */
+    let crashOnEvent: ((ev: import('../src/assist-host.ts').DesktopAssistHostEvent) => void) | undefined
+    let resolveCrashResult!: (res: import('../src/assist-host.ts').DesktopAssistTerminalResult | undefined) => void
+    const crashResultPromise = new Promise<import('../src/assist-host.ts').DesktopAssistTerminalResult | undefined>((r) => {
+      resolveCrashResult = r
+    })
+    vi.spyOn(svc, 'launchTask').mockImplementationOnce(async (req) => {
+      crashOnEvent = req.onEvent
+      return {
+        ok: true,
+        runId: 'run-post-turn-crash',
+        route: {
+          providerId: 'deepseek-official',
+          modelId: 'deepseek-flash',
+          canonicalEndpointUrl: 'https://api.deepseek.com/anthropic/v1/messages',
+          adapterId: 'llm-deepseek',
+          credentialRef: 'DEEPSEEK_API_KEY',
+          isLoopbackHttp: false,
+          routeDigest: 'abc',
+        },
+        supervisorPid: 1007,
+        helperPid: 1008,
+        helperPgid: 1007,
+        handshakeReady: Promise.resolve({ ok: true, sessionId: 'sess-crash-1' }),
+        result: crashResultPromise,
+        stop: async () => ({
+          confirmed: true,
+          removedRecord: true,
+          unpublishedQuiescent: true,
+          ambiguousHoldersDetected: false,
+          signalsSent: [],
+          reason: 'stopped',
+        }),
+        exited: Promise.resolve(1),
+      }
+    })
+    const crashStart = await svc.startInteractiveTask({
+      mode: 'edit',
+      taskText: 'Multi turn then crash',
+      targetPid: 58265,
+      targetBundleId: 'com.apple.Notes',
+      targetSigningTeam: 'apple',
+      targetVersion: '4.13',
+      appDisplayName: 'Notes',
+      allowedDocuments: ['octopus-app://58265'],
+      preferTextOnly: true,
+      locale: 'zh',
+    })
+    expect(crashStart.ok).toBe(true)
+    crashOnEvent?.({
+      type: 'turn_completed',
+      sessionId: 'sess-crash-1',
+      turnSeq: 1,
+      outcome: 'completed',
+      verifiedEdits: 1,
+      verifiedActions: 0,
+      summary: 'turn 1 ok',
+    })
+    resolveCrashResult({
+      sessionId: 'sess-crash-1',
+      outcome: 'error',
+      verifiedEdits: 1,
+      summary: '',
+      error: 'worker died on turn 2',
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(svc.inspectSetup({ includeProbe: false }).lastCompletedRun).toEqual({
+      runId: 'run-post-turn-crash',
+      sessionId: 'sess-crash-1',
+      appDisplayName: 'Notes',
+      mode: 'edit',
+      outcome: 'error',
+      verifiedEdits: 1,
+      summary: '',
+      error: 'worker died on turn 2',
+    })
   })
 })

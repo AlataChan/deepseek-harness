@@ -100,6 +100,7 @@ interface FakeHelperChild {
   readonly child: ChildProcess
   readonly stdin: PassThrough | null
   readonly stdout: PassThrough | null
+  readonly stderr: PassThrough | null
   readonly stdinChunks: string[]
   readonly emitLine: (payload: string | Record<string, unknown>) => void
   readonly emitExit: (code: number | null) => void
@@ -124,13 +125,16 @@ function createFakeHelperChild(options: {
     })
   }
   const stdout = options.hasStdout === false ? null : new PassThrough()
+  const stderr = new PassThrough()
   child.stdin = stdin
   child.stdout = stdout
+  child.stderr = stderr
 
   return {
     child,
     stdin,
     stdout,
+    stderr,
     stdinChunks,
     emitLine(payload) {
       if (stdout === null || stdout.writableEnded) return
@@ -139,6 +143,7 @@ function createFakeHelperChild(options: {
     },
     emitExit(code) {
       if (stdout !== null && !stdout.writableEnded) stdout.end()
+      if (!stderr.writableEnded) stderr.end()
       child.emit('exit', code, null)
     },
     emitError(error) {
@@ -2438,5 +2443,108 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
     const liveness = out.filter(s => s.type === 'shell_liveness_telemetry')
     expect(liveness.map(e => e.kind)).toEqual(['downstream_heartbeat', 'shell_stall_detected', 'watchdog_revoked'])
     expect(liveness[1]?.pipeRemainedOpen).toBe(true)
+  })
+
+  it('drains and forwards helper stderr chunks and relays ui_action_outcome events after readiness', async () => {
+    vi.useFakeTimers()
+    const h = createCliHarness({ childPid: 64300 })
+    const p = executeAssistSupervisorCli(['--supervised-control-fd', '3', '--status-fd', '4'], h.io)
+    h.sendControl({
+      type: 'launch',
+      helperPath: '/virtual/helper',
+      helperArgs: ['--serve', '-'],
+      helperConfig: { mode: 'edit' },
+      signingMode: 'internal-adhoc',
+      canonicalAppDataDir: '/virtual/app-data',
+      legacyLockPaths: [],
+      policy: makeGuidePolicy({ helperHandshakeTimeoutMs: 500, confirmationTimeoutMs: 1_000 }),
+    })
+    await vi.advanceTimersByTimeAsync(10)
+    h.child!.stderr!.write(Buffer.from('[macos-compat] macOS 26.5\nnative stderr line 1\n'))
+    h.child!.stderr!.write('[macos-compat] startup banner only\n')
+    h.child!.stderr!.write('native stderr line 2')
+    h.child!.emitLine({ event: 'helper_started', pgid: 64300, startSec: 1, startUsec: 2, path: '/virtual/helper' })
+    h.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 1 })
+    h.child!.emitLine({ event: 'handshake_ready', workerPid: 64301, ticketId: 't-ui', sessionId: 'sess_t-ui' })
+    h.child!.emitLine({
+      event: 'ui_action_outcome',
+      ok: true,
+      action: 'press',
+      outcome: 'verified',
+      outcomeCode: 5,
+      controlIdentifier: 'menubar:File>New Note',
+      detail: 'created empty note',
+    })
+    h.child!.emitLine({
+      event: 'ui_action_outcome',
+      ok: false,
+    })
+    h.child!.emitLine({ event: 'worker_result', sessionId: 'sess_t-ui', outcome: 'completed', verifiedEdits: 1, summary: 'done' })
+    h.setGroupAlive(false)
+    h.child!.emitExit(0)
+    await vi.advanceTimersByTimeAsync(20)
+    expect(await p).toBe(0)
+    const stderrText = h.stderrChunks.join('')
+    expect(stderrText).not.toContain('[macos-compat]')
+    expect(stderrText).toContain('native stderr line 1\n')
+    expect(stderrText).toContain('native stderr line 2\n')
+    const uiOutcomes = h.parsedStatus().filter(s => s.type === 'ui_action_outcome')
+    expect(uiOutcomes).toEqual([
+      {
+        type: 'ui_action_outcome',
+        ok: true,
+        action: 'press',
+        outcome: 'verified',
+        outcomeCode: 5,
+        controlIdentifier: 'menubar:File>New Note',
+        detail: 'created empty note',
+      },
+      {
+        type: 'ui_action_outcome',
+        ok: false,
+        controlIdentifier: '',
+        detail: '',
+      },
+    ])
+
+    /* Late native_start_confirmed extends the post-confirm worker startup window and expires cleanly if handshake_ready never arrives. */
+    const hLate = createCliHarness({ childPid: 64302, autoExitOnSig: 'none' })
+    const pLate = executeAssistSupervisorCli(['--supervised-control-fd', '3', '--status-fd', '4'], hLate.io)
+    hLate.sendControl({
+      type: 'launch',
+      helperPath: '/virtual/helper',
+      helperArgs: ['--serve', '-'],
+      helperConfig: { mode: 'edit' },
+      signingMode: 'internal-adhoc',
+      canonicalAppDataDir: '/virtual/app-data',
+      legacyLockPaths: [],
+      policy: makeGuidePolicy({
+        helperHandshakeTimeoutMs: 200,
+        confirmationTimeoutMs: 300,
+        helperHeartbeatMs: 500,
+        helperHeartbeatMissLimit: 3,
+      }),
+    })
+    await vi.advanceTimersByTimeAsync(10)
+    hLate.child!.emitLine({ event: 'helper_started', pgid: 64302, startSec: 1, startUsec: 2, path: '/virtual/helper' })
+    hLate.advanceNow(400)
+    hLate.sendControl({ type: 'shell_pong' })
+    await vi.advanceTimersByTimeAsync(5)
+    hLate.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: '200', revocationSeq: 1 })
+    /* Advance past original 500ms consent deadline (to 550ms) — extended 400ms post-confirm window must keep run alive! */
+    hLate.advanceNow(150)
+    await vi.advanceTimersByTimeAsync(150)
+    expect(hLate.parsedStatus().some(s => s.type === 'error')).toBe(false)
+    /* Advance past extended 400ms post-confirm window -> fires post-confirm startup timeout error! */
+    hLate.advanceNow(300)
+    await vi.advanceTimersByTimeAsync(300)
+    expect(hLate.parsedStatus()).toContainEqual({
+      type: 'error',
+      reason: 'worker did not complete handshake_ready after native Start confirmation',
+    })
+    hLate.setGroupAlive(false)
+    hLate.child!.emitExit(0)
+    await vi.advanceTimersByTimeAsync(20)
+    await pLate
   })
 })

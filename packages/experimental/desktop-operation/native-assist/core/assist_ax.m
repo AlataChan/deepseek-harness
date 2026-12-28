@@ -283,7 +283,22 @@ static CGEventRef event_tap_callback(
   (void)proxy;
   (void)refcon;
 
-  if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+  if (type == kCGEventTapDisabledByTimeout) {
+    bool reenabled = false;
+    if (g_event_tap != NULL) {
+      CGEventTapEnable(g_event_tap, true);
+      reenabled = CGEventTapIsEnabled(g_event_tap);
+    }
+    atomic_store(&g_tap_healthy, reenabled);
+    if (reenabled) {
+      /* Treat the brief disabled gap as recent input so background edits re-observe cfgInputQuietMs. */
+      atomic_store(&g_last_target_input_ns, assist_monotonic_ns());
+    } else {
+      atomic_fetch_add(&g_revocation_seq, 1);
+    }
+    return event;
+  }
+  if (type == kCGEventTapDisabledByUserInput) {
     atomic_store(&g_tap_healthy, false);
     atomic_fetch_add(&g_revocation_seq, 1);
     return event;
@@ -292,6 +307,10 @@ static CGEventRef event_tap_callback(
   uint64_t event_start_ns = assist_monotonic_ns();
   int64_t f41 = CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
   int64_t f87 = CGEventGetIntegerValueField(event, (CGEventField)87);
+  /* Benign hardware pointer movement never interferes; avoid per-move proc_pidpath/NSWorkspace IPC. */
+  if (type == kCGEventMouseMoved && f41 == 0 && f87 != 0) {
+    return event;
+  }
   int64_t f42 = CGEventGetIntegerValueField(event, kCGEventSourceUserData);
   int64_t f45 = CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID);
 
