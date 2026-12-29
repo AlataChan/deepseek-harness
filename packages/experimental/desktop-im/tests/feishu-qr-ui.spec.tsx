@@ -407,4 +407,50 @@ describe('ImSettings Feishu one-scan QR onboarding UI', () => {
       })
     })
   })
+
+  it('allows zero-config immediate QR scan without pre-filling workspace/model and supports 1-click post-connect apply', async () => {
+    const emptyFeishu: ImSnapshot = {
+      channel: 'feishu', config: null, enabled: false, secretConfigured: false, phase: 'off', error: null,
+    }
+    const { actions, feishuQr } = makeFixture(emptyFeishu)
+    render(<ImSettings actions={actions} t={locale(zh)} />)
+    const card = (await screen.findByRole('heading', { name: zh.feishu })).closest('article')!
+
+    // Primary scan button is immediately enabled on first open without typing cwd/provider/model.
+    const startBtn = within(card).getByRole<HTMLButtonElement>('button', { name: zh.feishuQrStart })
+    expect(startBtn.disabled).toBe(false)
+    expect(within(card).getByText(zh.feishuQrZeroConfigHint)).toBeTruthy()
+    fireEvent.click(startBtn)
+    await waitFor(() => {
+      expect(feishuQr.begin).toHaveBeenCalledWith({})
+    })
+
+    // Connected bot exposes direct 1-click applyExecutionSettings that saves and auto-reconnects when enabled.
+    cleanup()
+    const connected: ImSnapshot = {
+      channel: 'feishu',
+      config: {
+        appId: 'cli_live', tenantId: 't_1', chatId: 'oc_1', senderId: 'ou_1',
+        cwd: '/ws/standalone', provider: 'deepseek-official', model: 'deepseek-chat',
+      },
+      enabled: true,
+      secretConfigured: true,
+      phase: 'connected',
+      inboundVerified: true,
+      error: null,
+    }
+    const fLive = makeFixture(connected)
+    render(<ImSettings actions={fLive.actions} t={locale(zh)} />)
+    const liveCard = (await screen.findByRole('heading', { name: zh.feishu })).closest('article')!
+    const applyBtn = within(liveCard).getByRole<HTMLButtonElement>('button', { name: zh.applyExecutionSettings })
+    expect(applyBtn.disabled).toBe(true)
+
+    fireEvent.change(within(liveCard).getByLabelText(zh.cwd), { target: { value: '/ws/project-a' } })
+    expect(applyBtn.disabled).toBe(false)
+    fireEvent.click(applyBtn)
+    await waitFor(() => {
+      expect(fLive.actions.save).toHaveBeenCalledWith('feishu', expect.objectContaining({ cwd: '/ws/project-a' }), '')
+      expect(fLive.actions.setEnabled).toHaveBeenCalledWith('feishu', true)
+    })
+  })
 })

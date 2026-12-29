@@ -670,12 +670,12 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns Channel snapshot containing the ready QR verification URL while polling continues asynchronously.
    */
   @Remote
-  async beginFeishuQr(input: BeginFeishuQrInput): Promise<ImSnapshot> {
+  async beginFeishuQr(input: BeginFeishuQrInput = {}): Promise<ImSnapshot> {
     await this.ensureReady()
     const parsed = beginFeishuQrInputSchema.parse(input)
-    const canonicalCwd = await this.preflightQrWorkspace(parsed.cwd, parsed.fixWorkspacePermissions === true)
+    const resolved = await this.resolveQrExecutionDefaults(parsed)
     const feishu = this.controller('feishu')
-    const prepared = await feishu.prepareFeishuQrAttempt({ ...parsed, cwd: canonicalCwd })
+    const prepared = await feishu.prepareFeishuQrAttempt({ ...parsed, ...resolved })
     let resolveQrReady!: () => void
     let rejectQrReady!: (error: unknown) => void
     let qrReadySettled = false
@@ -1749,6 +1749,47 @@ export default class DesktopIm extends TypertRemoteService {
     void op.finally(() => { this.activeQrBackgroundPolls.delete(op) })
   }
 
+  private async resolveQrExecutionDefaults(
+    parsed: BeginFeishuQrInput,
+  ): Promise<{ readonly cwd: string; readonly provider: string; readonly model: string }> {
+    let cwd: string
+    if (parsed.cwd !== undefined) {
+      cwd = await this.preflightQrWorkspace(parsed.cwd, parsed.fixWorkspacePermissions === true)
+    } else {
+      const standaloneDir = join(this.directory, 'workspaces', 'feishu')
+      await mkdir(standaloneDir, { recursive: true, mode: 0o700 })
+      if (process.platform !== 'win32') await chmod(standaloneDir, 0o700)
+      cwd = await this.preflightQrWorkspace(standaloneDir, false)
+    }
+
+    const providers = this.ctx.llm.listProviders()
+    const firstProvider = providers[0]
+    if (firstProvider === undefined) {
+      throw new Error('Configure a model provider in Settings → Models first')
+    }
+    const defaultModelSvc: unknown = this.ctx.get('agentDefaultModel')
+    const defaultSelection = isAgentDefaultModelReader(defaultModelSvc)
+      ? defaultModelSvc.currentSelection()
+      : undefined
+    const provider = parsed.provider
+      ?? (defaultSelection !== undefined && providers.some(p => p.id === defaultSelection.provider)
+        ? defaultSelection.provider
+        : providers.find(p => p.id === 'deepseek-official')?.id ?? firstProvider.id)
+
+    let model = parsed.model
+    if (model === undefined) {
+      if (defaultSelection !== undefined && defaultSelection.provider === provider && defaultSelection.model.trim() !== '') {
+        model = defaultSelection.model.trim()
+      } else if (typeof this.ctx.llm.listModels === 'function') {
+        const catalog = await this.ctx.llm.listModels(provider).catch(() => [])
+        model = catalog.find(m => m.id === 'deepseek-chat')?.id ?? catalog[0]?.id ?? 'deepseek-chat'
+      } else {
+        model = 'deepseek-chat'
+      }
+    }
+    return { cwd, provider, model }
+  }
+
   private async preflightQrWorkspace(rawCwd: string, fixPermissions: boolean): Promise<string> {
     if (!isAbsolute(rawCwd)) throw new Error('Select an absolute workspace directory')
     const cwd = await realpath(rawCwd)
@@ -1778,6 +1819,15 @@ export default class DesktopIm extends TypertRemoteService {
     if (!controller) throw new Error('Unsupported IM channel')
     return controller
   }
+}
+
+function isAgentDefaultModelReader(
+  value: unknown,
+): value is { currentSelection(): { readonly provider: string; readonly model: string } } {
+  return value !== null
+    && typeof value === 'object'
+    && 'currentSelection' in value
+    && typeof (value as { currentSelection?: unknown }).currentSelection === 'function'
 }
 
 function classifyQrError(

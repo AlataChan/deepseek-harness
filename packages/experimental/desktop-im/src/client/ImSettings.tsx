@@ -325,7 +325,11 @@ function ChannelCard({ row, actions, t, onChange }: {
     ? (row.inboundVerified === true ? 'connectedVerifiedInbound' : 'connectedSocketOnly')
     : row.phase
   const canStartQr = qrActions !== undefined && !busy && !qrActive && !pairingBlocksRuntime
-    && draft.cwd.trim() !== '' && draft.provider.trim() !== '' && draft.model.trim() !== ''
+  const qrDraftOverrides = {
+    ...(draft.cwd.trim() !== '' ? { cwd: draft.cwd.trim() } : {}),
+    ...(draft.provider.trim() !== '' ? { provider: draft.provider.trim() } : {}),
+    ...(draft.model.trim() !== '' ? { model: draft.model.trim() } : {}),
+  }
   const sameSavedApp = row.secretConfigured && row.config !== null && draft.appId.trim() === row.config.appId
   const changedSavedApp = row.secretConfigured && row.config !== null && draft.appId.trim() !== row.config.appId
   const canReuseSavedSecretForManual = row.secretConfigured && (row.config === null || draft.appId.trim() === row.config.appId)
@@ -419,11 +423,7 @@ function ChannelCard({ row, actions, t, onChange }: {
               disabled={!canStartQr}
               onClick={() => {
                 void run(
-                  () => qrActions.begin({
-                    cwd: draft.cwd,
-                    provider: draft.provider,
-                    model: draft.model,
-                  }),
+                  () => qrActions.begin(qrDraftOverrides),
                   'other',
                   'begin',
                 )
@@ -442,6 +442,9 @@ function ChannelCard({ row, actions, t, onChange }: {
             </button>
           )}
         </div>
+        {row.config === null && !qrActive && !qrHasPending && (
+          <small className={css.hint}>{t('feishuQrZeroConfigHint')}</small>
+        )}
 
         {workspacePermFix !== null && (
           <div className={css.warningBox} role="alert">
@@ -456,9 +459,7 @@ function ChannelCard({ row, actions, t, onChange }: {
                   if (pendingAction === 'retry') {
                     void run(
                       () => qrActions.retryPending({
-                        cwd: draft.cwd || undefined,
-                        provider: draft.provider || undefined,
-                        model: draft.model || undefined,
+                        ...qrDraftOverrides,
                         fixWorkspacePermissions: true,
                       }),
                       'other',
@@ -467,9 +468,7 @@ function ChannelCard({ row, actions, t, onChange }: {
                   } else {
                     void run(
                       () => qrActions.begin({
-                        cwd: draft.cwd,
-                        provider: draft.provider,
-                        model: draft.model,
+                        ...qrDraftOverrides,
                         fixWorkspacePermissions: true,
                         ...(pendingAction === 'repair' ? { repairPendingApp: true } : {}),
                       }),
@@ -551,9 +550,7 @@ function ChannelCard({ row, actions, t, onChange }: {
                   onClick={() => {
                     void run(
                       () => qrActions.begin({
-                        cwd: draft.cwd,
-                        provider: draft.provider,
-                        model: draft.model,
+                        ...qrDraftOverrides,
                         repairPendingApp: true,
                       }),
                       'other',
@@ -748,7 +745,8 @@ function ChannelCard({ row, actions, t, onChange }: {
               <input
                 id={`${id}-cwd`}
                 aria-describedby={`${id}-cwd-help`}
-                required
+                placeholder={isFeishu && qrActions !== undefined ? t('cwdPlaceholderStandalone') : undefined}
+                required={manualOpen || !isFeishu || qrActions === undefined}
                 value={draft.cwd}
                 onChange={(event) => { setDraft({ ...draft, cwd: event.target.value }) }}
               />
@@ -759,7 +757,7 @@ function ChannelCard({ row, actions, t, onChange }: {
               <select
                 id={`${id}-provider`}
                 aria-describedby={`${id}-provider-help`}
-                required
+                required={manualOpen || !isFeishu || qrActions === undefined}
                 value={draft.provider}
                 onChange={(event) => { setDraft({ ...draft, provider: event.target.value, model: '' }) }}
               >
@@ -774,7 +772,7 @@ function ChannelCard({ row, actions, t, onChange }: {
                 id={`${id}-model`}
                 aria-describedby={`${id}-model-help`}
                 list={`${id}-models`}
-                required
+                required={manualOpen || !isFeishu || qrActions === undefined}
                 value={draft.model}
                 onChange={(event) => { setDraft({ ...draft, model: event.target.value }) }}
               />
@@ -783,6 +781,24 @@ function ChannelCard({ row, actions, t, onChange }: {
             </div>
             <div className={css.actions}>
               <button type="button" onClick={() => { void chooseWorkspace() }}>{t('browse')}</button>
+              {row.config !== null && !manualOpen && (
+                <button
+                  type="button"
+                  disabled={
+                    !dirty || busy || pairingBlocksRuntime
+                    || draft.cwd.trim() === '' || draft.provider.trim() === '' || draft.model.trim() === ''
+                  }
+                  onClick={() => {
+                    const wasEnabled = row.enabled
+                    void run(async () => {
+                      const saved = await actions.save(row.channel, draft, '')
+                      return wasEnabled ? actions.setEnabled(row.channel, true) : saved
+                    }, 'saved')
+                  }}
+                >
+                  {t('applyExecutionSettings')}
+                </button>
+              )}
             </div>
           </div>
         </div>

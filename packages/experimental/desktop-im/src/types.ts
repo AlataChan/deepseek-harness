@@ -82,9 +82,12 @@ export interface FeishuQrState {
 
 /** Untrusted input accepted to begin Feishu/Lark QR onboarding or repair missing scopes on a pending app. */
 export interface BeginFeishuQrInput {
-  readonly cwd: string
-  readonly provider: string
-  readonly model: string
+  /** Optional local workspace path; omitted uses an isolated 0700 workspace under the desktop IM profile. */
+  readonly cwd?: string | undefined
+  /** Optional model provider; omitted resolves the user's configured default provider. */
+  readonly provider?: string | undefined
+  /** Optional model id; omitted resolves the user's configured default model. */
+  readonly model?: string | undefined
   readonly appName?: string | undefined
   /** When true, updates a shared workspace directory mode to 0700 after explicit user confirmation. */
   readonly fixWorkspacePermissions?: boolean | undefined

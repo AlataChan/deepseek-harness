@@ -752,6 +752,23 @@ describe('DesktopIm Host 0700 workspace preflight and lock-free QR RPCs', () => 
       })).rejects.toMatchObject({ code: 'desktopIm/workspace-permissions-insecure' })
       expect(registerFeishuApp).not.toHaveBeenCalled()
 
+      // Zero-config call ({}) auto-provisions a private 0700 standalone workspace and resolves default provider/model!
+      const zeroSnap = await service.beginFeishuQr({})
+      expect(registerFeishuApp).toHaveBeenCalledTimes(1)
+      expect(zeroSnap.feishuQr?.status).toBe('polling')
+      const standaloneDir = join(settingsDir, 'workspaces', 'feishu')
+      const standaloneInfo = await (await import('node:fs/promises')).stat(standaloneDir)
+      expect(standaloneInfo.mode & 0o077).toBe(0)
+      await service.cancelFeishuQr(zeroSnap.feishuQr!.attemptId)
+
+      // Zero-config respects agentDefaultModel when present and falls back to llm.listModels() when absent.
+      ctx.provide('agentDefaultModel' as never, {
+        currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-reasoner' }),
+      } as never)
+      const defSnap = await service.beginFeishuQr({})
+      expect(defSnap.feishuQr?.status).toBe('polling')
+      await service.cancelFeishuQr(defSnap.feishuQr!.attemptId)
+
       // Explicit confirmation repairs to 0700 and starts lock-free polling!
       const snap = await service.beginFeishuQr({
         cwd: wsDir,
@@ -759,7 +776,7 @@ describe('DesktopIm Host 0700 workspace preflight and lock-free QR RPCs', () => 
         model: 'deepseek-chat',
         fixWorkspacePermissions: true,
       })
-      expect(registerFeishuApp).toHaveBeenCalledTimes(1)
+      expect(registerFeishuApp).toHaveBeenCalledTimes(3)
       expect(snap.feishuQr?.status).toBe('polling')
       expect(snap.feishuQr?.qrUrl).toBe('https://open.feishu.cn/page/launcher?user_code=HOST')
 

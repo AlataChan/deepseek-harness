@@ -7,7 +7,7 @@ import {
   type CardGeneration,
   type IncomingImMessage,
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
-import { readFile, unlink } from 'node:fs/promises'
+import { chmod, mkdir, readFile, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
@@ -671,7 +671,7 @@ export class ImConnectionController {
    * @param input - Validated local execution settings and optional repair flag.
    * @returns Attempt metadata and abort signal for the lock-free poll.
    */
-  prepareFeishuQrAttempt(input: BeginFeishuQrInput): Promise<PreparedFeishuQrAttempt> {
+  prepareFeishuQrAttempt(input: BeginFeishuQrInput = {}): Promise<PreparedFeishuQrAttempt> {
     return this.mutate(async () => {
       if (this.channel !== 'feishu') throw new Error('QR onboarding is only supported for Feishu')
       const parsed = beginFeishuQrInputSchema.parse(input)
@@ -691,14 +691,20 @@ export class ImConnectionController {
         throw new Error('A pending Feishu app is waiting for activation; retry or discard it before creating another app')
       }
       await this.teardownAwaitingDmListener()
+      let targetCwd = parsed.cwd ?? this.pendingFeishu?.cwd
+      if (targetCwd === undefined) {
+        targetCwd = join(this.directory, 'workspaces', 'feishu')
+        await mkdir(targetCwd, { recursive: true, mode: 0o700 })
+        if (process.platform !== 'win32') await chmod(targetCwd, 0o700)
+      }
       const validated = await this.owner.validate(connectionConfigSchema.parse({
         appId: this.pendingFeishu?.appId ?? 'qr-preflight-placeholder',
         tenantId: 'qr-preflight-placeholder',
         chatId: 'qr-preflight-placeholder',
         senderId: 'qr-preflight-placeholder',
-        cwd: parsed.cwd,
-        provider: parsed.provider,
-        model: parsed.model,
+        cwd: targetCwd,
+        provider: parsed.provider ?? this.pendingFeishu?.provider ?? 'deepseek-official',
+        model: parsed.model ?? this.pendingFeishu?.model ?? 'deepseek-chat',
       }))
       const attemptId = randomUUID()
       const abortController = new AbortController()

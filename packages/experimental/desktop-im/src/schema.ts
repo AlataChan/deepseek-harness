@@ -109,9 +109,9 @@ export const feishuQrStateSchema = z.object({
 }).strict()
 /** Strict input schema for starting Feishu/Lark QR onboarding or repairing pending scopes. */
 export const beginFeishuQrInputSchema = z.object({
-  cwd: z.string().min(1).max(4096),
-  provider: z.string().trim().min(1).max(256),
-  model: z.string().trim().min(1).max(256),
+  cwd: z.string().trim().min(1).max(4096).optional(),
+  provider: z.string().trim().min(1).max(256).optional(),
+  model: z.string().trim().min(1).max(256).optional(),
   appName: z.string().trim().min(1).max(128).optional(),
   fixWorkspacePermissions: z.boolean().optional(),
   repairPendingApp: z.boolean().optional(),
