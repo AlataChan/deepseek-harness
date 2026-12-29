@@ -103,6 +103,25 @@ export async function verifyInstalledImSettings(target) {
       }),
       'Blank stored secret must not be reused for a different App ID',
     )
+    // Keyless Feishu QR RPC checks: Gateway argument signatures accept the Client's call forms and
+    // validation runs inside the Remote methods (never `gateway/signature-invalid`, never a platform call).
+    const notSignatureInvalid = (error, pattern) => error?.code !== 'gateway/signature-invalid'
+      && typeof error?.message === 'string' && pattern.test(error.message)
+    await assert.rejects(
+      call('beginFeishuQr', { input: { cwd: 'relative/path' } }),
+      error => notSignatureInvalid(error, /absolute workspace/iu),
+      'beginFeishuQr must reject a relative workspace inside its own validation',
+    )
+    const cancelledQr = await call('cancelFeishuQr', {})
+    assert.equal(cancelledQr.channel, 'feishu', 'cancelFeishuQr with no attempt must return the Feishu snapshot')
+    await assert.rejects(
+      call('retryFeishuPendingActivation', {}),
+      error => notSignatureInvalid(error, /No pending Feishu app/iu),
+      'retryFeishuPendingActivation without a staged app must reject cleanly',
+    )
+    const discardedQr = await call('discardFeishuPending', {})
+    assert.equal(discardedQr.channel, 'feishu', 'discardFeishuPending with no staged app must return the Feishu snapshot')
+    assert.equal(discardedQr.feishuQr, undefined, 'Discarding with no staged app must leave no QR state')
     assert(!existsSync(join(profile, 'im', 'feishu')), 'Saving must not create a channel runtime')
     // Exercise v2 cloud onboarding state, offline draft persistence, and workspace file picker safety (no platform calls).
     const initialOrg = await call('getCloudOrgConnectionStatus')
@@ -161,7 +180,7 @@ export async function verifyInstalledImSettings(target) {
     assert.equal(restartedOrg.draft?.sourceId, 'emp-installed-smoke', 'Saved cloud publish draft must survive cold restart')
     const clearedDraft = await call('clearCloudPublishDraft')
     assert.equal(clearedDraft.draft, null, 'Clearing cloud publish draft must remove persisted draft')
-    console.log('READY: installed IM settings discovery, cloud v2 file picker/draft persistence, redaction, saved OFF state, invalid-channel refusal, blocked-ownership recovery and cold restart passed')
+    console.log('READY: installed IM settings discovery, cloud v2 file picker/draft persistence, redaction, saved OFF state, invalid-channel refusal, keyless Feishu QR RPC signatures, blocked-ownership recovery and cold restart passed')
   } finally {
     await runner?.stop()
     rmSync(root, { recursive: true, force: true })

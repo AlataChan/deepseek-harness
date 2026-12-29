@@ -2,9 +2,12 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  FeishuQrActionError,
   ImSettings,
   WorkspacePermissionsError,
+  feishuQrFailureKeys,
   type FeishuQrActions,
+  type FeishuQrFailure,
   type ImSettingsActions,
 } from '../src/client/ImSettings.tsx'
 import { en, zh, type ImLocaleKey } from '../src/client/locales.ts'
@@ -453,4 +456,79 @@ describe('ImSettings Feishu one-scan QR onboarding UI', () => {
       expect(fLive.actions.setEnabled).toHaveBeenCalledWith('feishu', true)
     })
   })
+
+  it('adopts the scan-promoted config without dirty state and applies edits preserving identity and domain', async () => {
+    const emptyFeishu: ImSnapshot = {
+      channel: 'feishu', config: null, enabled: false, secretConfigured: false, phase: 'off', error: null,
+    }
+    const { actions, feishuQr } = makeFixture(emptyFeishu)
+    render(<ImSettings actions={actions} t={locale(zh)} />)
+    const card = (await screen.findByRole('heading', { name: zh.feishu })).closest('article')!
+
+    fireEvent.click(within(card).getByRole('button', { name: zh.feishuQrStart }))
+    const qrImg = await within(card).findByAltText<HTMLImageElement>(zh.feishuQrAlt)
+    expect(qrImg.src.startsWith('data:image/svg+xml;utf8,')).toBe(true)
+    expect(feishuQr.begin).toHaveBeenCalledWith({})
+    expect(within(card).queryByRole('button', { name: zh.applyExecutionSettings })).toBeNull()
+
+    // The Host promotes the scanned app: the next list poll carries a populated config.
+    const promoted: ConnectionConfig = {
+      appId: 'cli_scanned', tenantId: 't_scan', chatId: 'oc_scan', senderId: 'ou_scan',
+      cwd: '/ws/standalone', provider: 'deepseek-official', model: 'deepseek-chat', domain: 'lark',
+    }
+    const completed: ImSnapshot = {
+      channel: 'feishu', config: promoted, enabled: true, secretConfigured: true, phase: 'connected', error: null,
+    }
+    vi.mocked(actions.list).mockResolvedValue([completed, {
+      channel: 'dingtalk', config: null, enabled: false, secretConfigured: false, phase: 'off', error: null,
+    }])
+
+    const applyBtn = await within(card).findByRole<HTMLButtonElement>(
+      'button', { name: zh.applyExecutionSettings }, { timeout: 4000 },
+    )
+    const cwdInput = within(card).getByLabelText<HTMLInputElement>(zh.cwd)
+    const modelInput = within(card).getByLabelText<HTMLInputElement>(zh.model)
+    await waitFor(() => { expect(cwdInput.value).toBe('/ws/standalone') })
+    expect(modelInput.value).toBe('deepseek-chat')
+    expect(applyBtn.disabled).toBe(true)
+
+    fireEvent.change(cwdInput, { target: { value: '/ws/project-b' } })
+    fireEvent.change(modelInput, { target: { value: 'deepseek-reasoner' } })
+    expect(applyBtn.disabled).toBe(false)
+    fireEvent.click(applyBtn)
+    await waitFor(() => {
+      expect(actions.save).toHaveBeenCalledWith('feishu', {
+        appId: 'cli_scanned',
+        tenantId: 't_scan',
+        chatId: 'oc_scan',
+        senderId: 'ou_scan',
+        cwd: '/ws/project-b',
+        provider: 'deepseek-official',
+        model: 'deepseek-reasoner',
+        domain: 'lark',
+      }, '')
+      expect(actions.setEnabled).toHaveBeenCalledWith('feishu', true)
+    })
+  }, 15_000)
+
+  for (const dict of [en, zh]) {
+    it(`renders structured QR refusal copy for every FeishuQrActionError reason in ${dict.nav}`, async () => {
+      const reasons: readonly FeishuQrFailure[] = ['provider-unconfigured', 'pending-exists', 'pairing-active', 'network']
+      for (const reason of reasons) {
+        cleanup()
+        const emptyFeishu: ImSnapshot = {
+          channel: 'feishu', config: null, enabled: false, secretConfigured: false, phase: 'off', error: null,
+        }
+        const { actions } = makeFixture(emptyFeishu, {
+          begin: vi.fn(async () => { throw new FeishuQrActionError(reason) }),
+        })
+        render(<ImSettings actions={actions} t={locale(dict)} />)
+        const card = (await screen.findByRole('heading', { name: dict.feishu })).closest('article')!
+        fireEvent.click(within(card).getByRole('button', { name: dict.feishuQrStart }))
+        const alert = await within(card).findByText(dict[feishuQrFailureKeys[reason]])
+        expect(alert.getAttribute('role')).toBe('alert')
+        expect(within(card).queryByText(dict.failed)).toBeNull()
+      }
+    })
+  }
 })

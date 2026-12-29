@@ -2,6 +2,10 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { TypertGatewayService } from '@deepseek-ai/dsh-api-gateway'
+import { Remote, TypertRemoteService, remoteMethods } from '@deepseek-ai/dsh-typert-protocol'
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import type { IncomingImMessage } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import { ImConnectionController, type ImControllerOwner } from '../src/controller.ts'
 import {
@@ -21,6 +25,7 @@ import {
   normalizePersistedConnectionConfig,
   type ConnectionConfig,
   type FeishuDomain,
+  type ImSnapshot,
 } from '../src/schema.ts'
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -1225,5 +1230,267 @@ describe('DesktopIm Host 0700 workspace preflight and lock-free QR RPCs', () => 
     } finally {
       await f.dispose()
     }
+  })
+})
+
+class SignatureProbeWithDefault extends TypertRemoteService {
+  constructor(ctx: Context) {
+    super(ctx, 'signatureProbeWithDefault')
+  }
+
+  @Remote
+  async withDefault(input: { readonly value?: string } = {}): Promise<string> {
+    return input.value ?? ''
+  }
+}
+
+type QrRegisterStub = (opts: {
+  readonly onQRCodeReady: (info: { readonly url: string; readonly expireIn: number }) => void
+  readonly signal?: AbortSignal
+}) => Promise<{ client_id: string; client_secret: string }>
+
+const waitForAbort: QrRegisterStub = async (opts) => {
+  opts.onQRCodeReady({ url: 'https://open.feishu.cn/page/launcher?user_code=GATEWAY', expireIn: 600 })
+  await new Promise<void>((_, reject) => {
+    opts.signal?.addEventListener('abort', () => {
+      reject(Object.assign(new Error('cancelled'), { code: 'abort' }))
+    }, { once: true })
+  })
+  return { client_id: 'cli_unused', client_secret: 'sec_unused' }
+}
+
+async function gatewayQrHost(options: { readonly providers?: readonly { readonly id: string }[] } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-im-qr-gateway-'))
+  const ctx = new Context()
+  const logs: string[] = []
+  ctx.logger.exporter({ export: (message) => { logs.push(message.args.map(String).join(' ')) } })
+  const secrets = new Map<string, { kind: 'api-key'; key: string }>()
+  ctx.provide('credentials', {
+    resolve: async () => undefined,
+    describe: async () => ({ configured: false }),
+    set: async () => {},
+    unset: async () => {},
+    readRecord: async (k: string) => secrets.get(k),
+    modifyRecord: async (k: string, fn: () => Promise<{ kind: 'api-key'; key: string }>) => {
+      secrets.set(k, await fn())
+    },
+    deleteRecord: async (k: string) => { secrets.delete(k) },
+  } as never)
+  ctx.provide('agents', {} as never)
+  ctx.provide('sessions', { get: () => undefined } as never)
+  ctx.provide('sessionPersistence', { stat: async () => undefined } as never)
+  ctx.provide('storage', { backend: { register: () => () => {} } } as never)
+  ctx.provide('llm', {
+    listProviders: () => options.providers ?? [{ id: 'deepseek-official' }],
+    listModels: async () => [{ id: 'deepseek-chat' }],
+  } as never)
+  await ctx.plugin(TypertRegistry)
+  await ctx.plugin(TypertGatewayService, {})
+  const registerFeishuApp = vi.fn<QrRegisterStub>(waitForAbort)
+  const { default: DesktopIm } = await import('../src/index.ts')
+  const service = new DesktopIm(ctx, {
+    settingsDirectory: join(root, 'im'),
+    dispatchIntervalMs: 1000,
+    shutdownTimeoutMs: 5000,
+    pairingTimeoutMs: 60_000,
+    maxReconciliationEvents: 100,
+    ingress: {
+      maxStoredDeliveries: 100,
+      maxPendingAdmissions: 10,
+      maxPromptBytes: 4096,
+      maxReplyBytes: 4096,
+      maxEventAgeMs: 300_000,
+      maxFutureSkewMs: 30_000,
+      maxOutboxAttempts: 1,
+    },
+    participantRoom: {
+      endpointUrl: '', caCertPath: '', serverCertSha256: '', clientCertPath: '', clientKeyPath: '', timeoutMs: 5000,
+    },
+  }, {
+    registerFeishuApp,
+    // Missing core scopes keep a staged app in `scope_missing` without opening any platform socket.
+    probeFeishuQr: async () => ({
+      botName: 'Gateway Bot',
+      missingScopes: ['im:message:send_as_bot'],
+      ungrantedRequestedScopes: ['im:message:send_as_bot'],
+      chatId: null,
+      tenantId: null,
+    }),
+  })
+  const rpc = async (method: string, args: Record<string, unknown> = {}): Promise<ImSnapshot> =>
+    await ctx.typertGateway.invoke({ namespace: 'desktopIm', method, args }) as ImSnapshot
+  return {
+    ctx,
+    root,
+    logs,
+    service,
+    registerFeishuApp,
+    rpc,
+    dispose: async () => {
+      await ctx.fiber.dispose()
+      await rm(root, { recursive: true, force: true })
+    },
+  }
+}
+
+describe('DesktopIm QR RPCs through the real TypertGatewayService', () => {
+  it('registers every @Remote method with a Typert-valid SRC signature', async () => {
+    const h = await gatewayQrHost()
+    try {
+      const markers = remoteMethods(h.service)
+      expect(markers.length).toBeGreaterThan(80)
+      const endpoints = markers.map(marker => marker.exportName ?? marker.method)
+      for (const required of ['beginFeishuQr', 'cancelFeishuQr', 'retryFeishuPendingActivation', 'discardFeishuPending']) {
+        expect(endpoints).toContain(required)
+      }
+      for (const endpoint of endpoints) {
+        // An unknown wire field is rejected only after the SRC descriptor (parameter names) parsed successfully.
+        const failure: unknown = await h.ctx.typertGateway.invoke({
+          namespace: 'desktopIm', method: endpoint, args: { __signatureProbe: true },
+        }).then(() => undefined, (error: unknown) => error)
+        expect(failure, endpoint).toMatchObject({ code: 'gateway/arguments-invalid' })
+      }
+
+      // Negative control: a defaulted parameter is refused by the same Gateway check.
+      void new SignatureProbeWithDefault(h.ctx)
+      await expect(h.ctx.typertGateway.invoke({
+        namespace: 'signatureProbeWithDefault', method: 'withDefault', args: { __signatureProbe: true },
+      })).rejects.toMatchObject({ code: 'gateway/signature-invalid' })
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  it('begins with {} and { input: {} }, cancels, retries, and discards through Gateway arguments', async () => {
+    const h = await gatewayQrHost()
+    try {
+      const zero = await h.rpc('beginFeishuQr', {})
+      expect(zero.feishuQr?.status).toBe('polling')
+      expect(zero.feishuQr?.qrUrl).toBe('https://open.feishu.cn/page/launcher?user_code=GATEWAY')
+      const cancelledAny = await h.rpc('cancelFeishuQr', {})
+      expect(cancelledAny.feishuQr?.status).toBe('cancelled')
+
+      const wrapped = await h.rpc('beginFeishuQr', { input: {} })
+      expect(wrapped.feishuQr?.status).toBe('polling')
+      // A second scan while polling is a structured, user-actionable refusal.
+      await expect(h.rpc('beginFeishuQr', { input: {} })).rejects.toMatchObject({ code: 'desktopIm/feishu-qr-pairing-active' })
+      const cancelled = await h.rpc('cancelFeishuQr', { attemptId: wrapped.feishuQr!.attemptId })
+      expect(cancelled.feishuQr?.status).toBe('cancelled')
+      expect(h.registerFeishuApp).toHaveBeenCalledTimes(2)
+
+      // Validation runs inside beginFeishuQr, not at the Gateway signature check.
+      await expect(h.rpc('beginFeishuQr', { input: { cwd: 'relative/path' } })).rejects.toThrow(/absolute workspace/i)
+      await expect(h.rpc('beginFeishuQr', { input: { unexpected: true } })).rejects.not.toMatchObject({
+        code: 'gateway/signature-invalid',
+      })
+
+      for (const args of [{}, { input: {} }]) {
+        const failure: unknown = await h.rpc('retryFeishuPendingActivation', args).then(() => undefined, (error: unknown) => error)
+        expect(failure).toBeInstanceOf(Error)
+        expect(String(failure)).toMatch(/No pending Feishu app/i)
+        expect(failure).not.toMatchObject({ code: 'gateway/signature-invalid' })
+      }
+
+      const discarded = await h.rpc('discardFeishuPending', {})
+      expect(discarded.feishuQr).toBeUndefined()
+      expect(discarded.config).toBeNull()
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  it('maps network and provider failures to structured codes and logs redacted diagnostics', async () => {
+    const h = await gatewayQrHost()
+    try {
+      h.registerFeishuApp.mockImplementationOnce(async () => {
+        throw new Error('connect ECONNREFUSED client_secret=leaky-client-value appSecret: "leaky-app-value"')
+      })
+      await expect(h.rpc('beginFeishuQr', {})).rejects.toMatchObject({ code: 'desktopIm/feishu-qr-network' })
+      const row = (await h.ctx.typertGateway.invoke({ namespace: 'desktopIm', method: 'list', args: {} }) as ImSnapshot[])
+        .find(item => item.channel === 'feishu')
+      expect(row?.feishuQr?.status).toBe('failed')
+      expect(row?.feishuQr?.error).toBe('network')
+      const joined = h.logs.join('\n')
+      expect(joined).toMatch(/ECONNREFUSED/)
+      expect(joined).toMatch(/desktopIm\/feishu-qr-network/)
+      expect(joined).not.toMatch(/leaky-client-value|leaky-app-value/)
+    } finally {
+      await h.dispose()
+    }
+
+    const noProvider = await gatewayQrHost({ providers: [] })
+    try {
+      await expect(noProvider.rpc('beginFeishuQr', {})).rejects.toMatchObject({ code: 'desktopIm/provider-unconfigured' })
+      expect(noProvider.registerFeishuApp).not.toHaveBeenCalled()
+    } finally {
+      await noProvider.dispose()
+    }
+  })
+
+  it('reports a staged pending app as desktopIm/feishu-qr-pending-exists', async () => {
+    const h = await gatewayQrHost()
+    try {
+      h.registerFeishuApp.mockImplementationOnce(async (opts) => {
+        opts.onQRCodeReady({ url: 'https://open.feishu.cn/page/launcher?user_code=PENDING', expireIn: 600 })
+        return {
+          client_id: 'cli_pending_gateway',
+          client_secret: 'sec_pending_gateway',
+          user_info: { open_id: 'ou_gateway_owner' },
+        }
+      })
+      await h.rpc('beginFeishuQr', {})
+      await vi.waitFor(async () => {
+        const rows = await h.ctx.typertGateway.invoke({ namespace: 'desktopIm', method: 'list', args: {} }) as ImSnapshot[]
+        expect(rows.find(item => item.channel === 'feishu')?.feishuQr?.status).toBe('scope_missing')
+      })
+      await expect(h.rpc('beginFeishuQr', {})).rejects.toMatchObject({ code: 'desktopIm/feishu-qr-pending-exists' })
+      const discarded = await h.rpc('discardFeishuPending', {})
+      expect(discarded.feishuQr).toBeUndefined()
+      expect(JSON.stringify(h.logs)).not.toMatch(/sec_pending_gateway/)
+    } finally {
+      await h.dispose()
+    }
+  })
+})
+
+describe('Feishu SDK interop and diagnostic redaction', () => {
+  it('resolves registerApp from a CommonJS default export and fails clearly when the SDK lacks it', async () => {
+    const sdkRegister = vi.fn(async (opts: {
+      readonly onQRCodeReady: (info: { readonly url: string; readonly expireIn: number }) => void
+    }) => {
+      opts.onQRCodeReady({ url: 'https://open.feishu.cn/page/launcher?user_code=CJS', expireIn: 300 })
+      return { client_id: 'cli_cjs', client_secret: 'sec_cjs' }
+    })
+    vi.resetModules()
+    vi.doMock('@larksuiteoapi/node-sdk', () => ({ registerApp: undefined, default: { registerApp: sdkRegister } }))
+    try {
+      const { invokeDefaultFeishuRegisterApp } = await import('../src/feishu-qr.ts')
+      const result = await invokeDefaultFeishuRegisterApp({ onQRCodeReady: vi.fn() })
+      expect(result.client_id).toBe('cli_cjs')
+      expect(sdkRegister).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.doUnmock('@larksuiteoapi/node-sdk')
+    }
+
+    vi.resetModules()
+    vi.doMock('@larksuiteoapi/node-sdk', () => ({ registerApp: undefined, default: {} }))
+    try {
+      const { invokeDefaultFeishuRegisterApp } = await import('../src/feishu-qr.ts')
+      await expect(invokeDefaultFeishuRegisterApp({ onQRCodeReady: vi.fn() })).rejects.toThrow(/does not export registerApp/)
+    } finally {
+      vi.doUnmock('@larksuiteoapi/node-sdk')
+      vi.resetModules()
+    }
+  })
+
+  it('masks client_secret and appSecret values in QR diagnostics', async () => {
+    const { redactFeishuQrDiagnostic } = await import('../src/feishu-qr.ts')
+    expect(redactFeishuQrDiagnostic(Object.assign(new Error('bad {"client_secret":"s3cr3t", "appSecret": "x9"}\nnext'), { code: 'E_X' })))
+      .toBe('Error [E_X]: bad {"client_secret":"[redacted]", "appSecret": "[redacted]"} next')
+    expect(redactFeishuQrDiagnostic({ code: 'expired_token', description: 'app_secret=abc expired' }))
+      .toBe('Error [expired_token]: app_secret=[redacted] expired')
+    expect(redactFeishuQrDiagnostic({})).toBe('Error: non-Error rejection')
+    expect(redactFeishuQrDiagnostic('plain')).toBe('Error: plain')
+    expect(redactFeishuQrDiagnostic(new Error('x'.repeat(900))).length).toBeLessThan(520)
   })
 })

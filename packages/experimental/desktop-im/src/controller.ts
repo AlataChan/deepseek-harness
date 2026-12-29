@@ -32,6 +32,7 @@ import {
   type RetryFeishuPendingInput,
 } from './schema.ts'
 import {
+  FeishuQrConflictError,
   readFeishuPending,
   removeFeishuPending,
   storedSecretRefSchema,
@@ -677,10 +678,10 @@ export class ImConnectionController {
       const parsed = beginFeishuQrInputSchema.parse(input)
       this.enforcePairingExpiry()
       if (this.pairing?.status === 'listening' || this.pairing?.transport !== undefined) {
-        throw new Error('Cancel active IM pairing before starting Feishu QR onboarding')
+        throw new FeishuQrConflictError('pairing-active', 'Cancel active IM pairing before starting Feishu QR onboarding')
       }
       if (this.activeQr?.status === 'polling') {
-        throw new Error('A Feishu QR onboarding scan is already in progress')
+        throw new FeishuQrConflictError('pairing-active', 'A Feishu QR onboarding scan is already in progress')
       }
       const repair = parsed.repairPendingApp === true
       if (repair) {
@@ -688,7 +689,10 @@ export class ImConnectionController {
           throw new Error('No pending Feishu app is waiting for permission repair')
         }
       } else if (this.pendingFeishu !== null) {
-        throw new Error('A pending Feishu app is waiting for activation; retry or discard it before creating another app')
+        throw new FeishuQrConflictError(
+          'pending-exists',
+          'A pending Feishu app is waiting for activation; retry or discard it before creating another app',
+        )
       }
       await this.teardownAwaitingDmListener()
       let targetCwd = parsed.cwd ?? this.pendingFeishu?.cwd
@@ -903,7 +907,7 @@ export class ImConnectionController {
       if (this.pendingFeishu === null) throw new Error('No pending Feishu app is waiting for activation')
       const parsed = retryFeishuPendingInputSchema.parse(overrides)
       if (this.activeQr?.status === 'polling') {
-        throw new Error('Cancel the active Feishu QR scan before retrying pending activation')
+        throw new FeishuQrConflictError('pairing-active', 'Cancel the active Feishu QR scan before retrying pending activation')
       }
       const nextCwd = parsed.cwd ?? this.pendingFeishu.cwd
       const nextProvider = parsed.provider ?? this.pendingFeishu.provider

@@ -109,6 +109,50 @@ export type FeishuQrProbeFn = (input: {
 
 const FEISHU_PENDING_FILE = 'feishu-pending.json'
 
+/** Closed reasons a Feishu/Lark QR onboarding request conflicts with existing local onboarding state. */
+export type FeishuQrConflictReason = 'pending-exists' | 'pairing-active'
+
+/**
+ * Typed refusal raised when a staged pending app, a guided pairing listener, or another QR scan
+ * blocks starting or retrying Feishu/Lark QR onboarding. The Host maps `reason` to a structured Remote error code.
+ */
+export class FeishuQrConflictError extends Error {
+  /**
+   * @param reason - `pending-exists` for a staged app awaiting activation; `pairing-active` for an active pairing listener or QR scan.
+   * @param message - English operator diagnostic.
+   */
+  constructor(readonly reason: FeishuQrConflictReason, message: string) {
+    super(message)
+    this.name = 'FeishuQrConflictError'
+  }
+}
+
+const SECRET_FIELD_PATTERN = /((?:client|app)_?secret)(["']?\s*[:=]\s*["']?)[^\s"',}&]+/giu
+const MAX_DIAGNOSTIC_LENGTH = 500
+
+/**
+ * Format a QR onboarding failure for Host logs with `client_secret` / `appSecret` values masked.
+ * @param error - Rejection raised by `registerApp`, preflight, or the controller.
+ * @returns Single-line diagnostic containing the error name, optional string `code`, and redacted message.
+ */
+export function redactFeishuQrDiagnostic(error: unknown): string {
+  let name = 'Error'
+  let message: string
+  if (error instanceof Error) {
+    name = error.name
+    message = error.message
+  } else if (typeof error === 'object' && error !== null) {
+    message = 'description' in error && typeof error.description === 'string' ? error.description : 'non-Error rejection'
+  } else {
+    message = String(error)
+  }
+  const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+    ? ` [${error.code}]`
+    : ''
+  const redacted = message.replace(/\s+/gu, ' ').replace(SECRET_FIELD_PATTERN, '$1$2[redacted]')
+  return `${name}${code}: ${redacted.slice(0, MAX_DIAGNOSTIC_LENGTH)}`
+}
+
 /**
  * Build the exact Orca-aligned `addons` payload passed to `lark.registerApp`.
  * Keeps `preset: false` so only the declared 12 IM scopes, message event, and card callback are requested.
@@ -190,7 +234,13 @@ export async function removeFeishuPending(directory: string): Promise<void> {
  */
 export async function invokeDefaultFeishuRegisterApp(options: FeishuRegisterAppOptions): Promise<FeishuRegisterAppResult> {
   const sdk = await import('@larksuiteoapi/node-sdk')
-  return sdk.registerApp({
+  // CommonJS interop may expose named exports only under `default` in bundled Hosts.
+  const registerApp: typeof sdk.registerApp | undefined = resolveSdkExport(sdk.registerApp)
+    ?? (sdk as { default?: { registerApp?: typeof sdk.registerApp } }).default?.registerApp
+  if (typeof registerApp !== 'function') {
+    throw new TypeError('@larksuiteoapi/node-sdk does not export registerApp; update the Feishu SDK to a version with QR app registration')
+  }
+  return registerApp({
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
     onQRCodeReady: options.onQRCodeReady,
     ...(options.onStatusChange !== undefined ? {
@@ -201,6 +251,10 @@ export async function invokeDefaultFeishuRegisterApp(options: FeishuRegisterAppO
     ...(options.createOnly !== undefined ? { createOnly: options.createOnly } : {}),
     ...(options.appId !== undefined ? { appId: options.appId } : {}),
   })
+}
+
+function resolveSdkExport<T>(value: T | undefined): T | undefined {
+  return typeof value === 'function' ? value : undefined
 }
 
 /**

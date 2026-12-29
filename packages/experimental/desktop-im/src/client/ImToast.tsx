@@ -3,6 +3,9 @@ import { useSyncExternalStore } from 'react'
 import { Toast } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ImLocaleKey } from './locales.ts'
+import { feishuQrFailureKeys } from './ImSettings.tsx'
+
+const failureNoticeKeys: ReadonlySet<ImLocaleKey> = new Set<ImLocaleKey>(['failed', ...Object.values(feishuQrFailureKeys)])
 
 /** One plugin-lifetime notification source shared by settings actions and the shell overlay. */
 export class ImNotices {
@@ -41,5 +44,5 @@ export class ImNotices {
  */
 export function ImToast({ notices, t }: { notices: ImNotices } & PropsLocale<'desktop-im'>) {
   const notice = useSyncExternalStore(notices.subscribe, notices.snapshot)
-  return notice ? <Toast key={notice.sequence} text={t(notice.key)} {...(notice.key === 'failed' ? {} : { tone: 'success' as const })} onDone={() =>{  notices.clear(notice.sequence) }} /> : null
+  return notice ? <Toast key={notice.sequence} text={t(notice.key)} {...(failureNoticeKeys.has(notice.key) ? {} : { tone: 'success' as const })} onDone={() =>{  notices.clear(notice.sequence) }} /> : null
 }

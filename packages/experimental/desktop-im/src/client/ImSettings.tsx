@@ -66,6 +66,28 @@ export class DesktopImActionError extends Error {
   }
 }
 
+/** User-actionable Feishu/Lark QR onboarding refusals reported by structured Host error codes. */
+export type FeishuQrFailure = 'provider-unconfigured' | 'pending-exists' | 'pairing-active' | 'network'
+
+/** Localized toast and inline alert copy for each {@link FeishuQrFailure}. */
+export const feishuQrFailureKeys: Readonly<Record<FeishuQrFailure, ImLocaleKey>> = {
+  'provider-unconfigured': 'feishuQrErrorProviderUnconfigured',
+  'pending-exists': 'feishuQrErrorPendingExists',
+  'pairing-active': 'feishuQrErrorPairingActive',
+  network: 'feishuQrErrorNetwork',
+}
+
+/** Typed Client error for a structured, user-actionable Feishu/Lark QR onboarding refusal. */
+export class FeishuQrActionError extends Error {
+  /**
+   * @param reason - Closed refusal category mapped to localized copy.
+   */
+  constructor(readonly reason: FeishuQrFailure) {
+    super('Feishu QR onboarding was refused')
+    this.name = 'FeishuQrActionError'
+  }
+}
+
 /** Section injection, separate from locale/runtime props. */
 export interface ImSettingsInjected { actions: ImSettingsActions }
 type Translation = (key: ImLocaleKey) => string
@@ -77,6 +99,24 @@ const loadFailureKeys: Record<ImLoadFailure, ImLocaleKey> = {
   failed: 'failed',
 }
 const blank: ConnectionConfig = { appId: '', tenantId: '', chatId: '', senderId: '', cwd: '', provider: '', model: '' }
+
+function sameConfig(left: ConnectionConfig | null, right: ConnectionConfig | null): boolean {
+  return JSON.stringify(left ?? blank) === JSON.stringify(right ?? blank)
+}
+
+/** Merge edited execution settings onto the saved binding so identity and region always come from `saved`. */
+function withExecutionSettings(saved: ConnectionConfig, draft: ConnectionConfig): ConnectionConfig {
+  return {
+    appId: saved.appId,
+    tenantId: saved.tenantId,
+    chatId: saved.chatId,
+    senderId: saved.senderId,
+    cwd: draft.cwd.trim(),
+    provider: draft.provider.trim(),
+    model: draft.model.trim(),
+    ...(saved.domain === 'lark' ? { domain: 'lark' as const } : {}),
+  }
+}
 
 /**
  * Render the platform setup, default guided pairing flow, manual fallback, and connection controls.
@@ -194,7 +234,7 @@ function ChannelCard({ row, actions, t, onChange }: {
   const [providers, setProviders] = useState<string[]>([])
   const [models, setModels] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState(false)
+  const [errorKey, setErrorKey] = useState<ImLocaleKey | null>(null)
   const [copied, setCopied] = useState(false)
   const [repairing, setRepairing] = useState(false)
   const [manualOpen, setManualOpen] = useState(false)
@@ -246,12 +286,29 @@ function ChannelCard({ row, actions, t, onChange }: {
   }, [])
 
   const dirty = secret !== '' || JSON.stringify(draft) !== JSON.stringify(row.config ?? blank)
+  const executionDirty = row.config !== null && (
+    draft.cwd.trim() !== row.config.cwd
+    || draft.provider.trim() !== row.config.provider
+    || draft.model.trim() !== row.config.model
+  )
+
+  // Adopt Host-side config changes (QR promotion, another window, re-pair) unless the operator has unsaved edits.
+  const syncedConfigRef = useRef<ConnectionConfig | null>(row.config)
+  useEffect(() => {
+    const previous = syncedConfigRef.current
+    if (sameConfig(previous, row.config)) return
+    syncedConfigRef.current = row.config
+    const next = row.config
+    setDraft(current => (previous === null && next !== null) || sameConfig(current, previous)
+      ? (next === null ? { ...blank } : { ...next })
+      : current)
+  }, [row.config])
 
   useEffect(() => {
     const lifetime = new AbortController()
     void actions.providers(lifetime.signal)
       .then((value) => { if (!lifetime.signal.aborted) setProviders(value) })
-      .catch(() => { if (!lifetime.signal.aborted) setError(true) })
+      .catch(() => { if (!lifetime.signal.aborted) setErrorKey('failed') })
     return () => { lifetime.abort() }
   }, [actions])
 
@@ -271,7 +328,7 @@ function ChannelCard({ row, actions, t, onChange }: {
     mode: 'saved' | 'confirmed' | 'other',
     permAction?: 'begin' | 'repair' | 'retry',
   ) => {
-    setBusy(true); setError(false); setWorkspacePermFix(null)
+    setBusy(true); setErrorKey(null); setWorkspacePermFix(null)
     try {
       const updated = await operation()
       onChange(updated)
@@ -280,13 +337,14 @@ function ChannelCard({ row, actions, t, onChange }: {
         setExpectedChatId('')
         setCopied(false)
         setRepairing(false)
+        syncedConfigRef.current = updated.config
         setDraft(updated.config ?? { ...blank })
       }
     } catch (caught) {
       if (caught instanceof WorkspacePermissionsError && permAction !== undefined) {
         setWorkspacePermFix({ modeOctal: caught.modeOctal, action: permAction })
       } else {
-        setError(true)
+        setErrorKey(caught instanceof FeishuQrActionError ? feishuQrFailureKeys[caught.reason] : 'failed')
       }
       try {
         const refreshed = await actions.list()
@@ -301,11 +359,11 @@ function ChannelCard({ row, actions, t, onChange }: {
   }
 
   const chooseWorkspace = async () => {
-    setBusy(true); setError(false)
+    setBusy(true); setErrorKey(null)
     try {
       const path = await actions.pickDirectory()
       if (path !== null) setDraft(previous => ({ ...previous, cwd: path }))
-    } catch (_error) { setError(true) }
+    } catch (_error) { setErrorKey('failed') }
     finally { setBusy(false) }
   }
 
@@ -785,14 +843,17 @@ function ChannelCard({ row, actions, t, onChange }: {
                 <button
                   type="button"
                   disabled={
-                    !dirty || busy || pairingBlocksRuntime
+                    !executionDirty || busy || pairingBlocksRuntime
                     || draft.cwd.trim() === '' || draft.provider.trim() === '' || draft.model.trim() === ''
                   }
                   onClick={() => {
+                    const saved = row.config
+                    if (saved === null) return
                     const wasEnabled = row.enabled
+                    const applied = withExecutionSettings(saved, draft)
                     void run(async () => {
-                      const saved = await actions.save(row.channel, draft, '')
-                      return wasEnabled ? actions.setEnabled(row.channel, true) : saved
+                      const result = await actions.save(row.channel, applied, '')
+                      return wasEnabled ? actions.setEnabled(row.channel, true) : result
                     }, 'saved')
                   }}
                 >
@@ -865,6 +926,10 @@ function ChannelCard({ row, actions, t, onChange }: {
       </fieldset>
     </form>
     <p>{t('approval')}</p>
-    {(error || row.error) && <p role="alert">{t(row.error ? failureKeys[row.error] : 'failed')}</p>}
+    {(errorKey !== null || row.error) && (
+      <p role="alert">
+        {t(errorKey !== null && errorKey !== 'failed' ? errorKey : row.error ? failureKeys[row.error] : 'failed')}
+      </p>
+    )}
   </article>
 }

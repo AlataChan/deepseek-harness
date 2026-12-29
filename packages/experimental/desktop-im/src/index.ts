@@ -111,8 +111,10 @@ import { ImConnectionController } from './controller.ts'
 import {
   buildFeishuQrAddons,
   createDefaultFeishuQrProbe,
+  FeishuQrConflictError,
   invokeDefaultFeishuRegisterApp,
   readFeishuPending,
+  redactFeishuQrDiagnostic,
   type FeishuQrProbeFn,
   type FeishuRegisterAppFn,
 } from './feishu-qr.ts'
@@ -274,6 +276,14 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'desktopIm/bootstrap-failed': Record<string, never>
     /** Selected workspace directory is readable or writable by non-owner local users (not POSIX 0700). */
     'desktopIm/workspace-permissions-insecure': { readonly cwd: string; readonly modeOctal: string }
+    /** No model provider is configured, so Feishu/Lark QR onboarding cannot select an execution model. */
+    'desktopIm/provider-unconfigured': Record<string, never>
+    /** A staged Feishu/Lark app awaits activation; retry or discard it before creating another app. */
+    'desktopIm/feishu-qr-pending-exists': Record<string, never>
+    /** A guided pairing listener or another Feishu/Lark QR scan is already active. */
+    'desktopIm/feishu-qr-pairing-active': Record<string, never>
+    /** Feishu/Lark app registration failed before a QR code could be shown. */
+    'desktopIm/feishu-qr-network': Record<string, never>
     /** Desktop IM service has already begun disposal. */
     'desktopIm/closed': Record<string, never>
     /** Resident Linux admin endpoint is not yet configured. */
@@ -670,9 +680,42 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns Channel snapshot containing the ready QR verification URL while polling continues asynchronously.
    */
   @Remote
-  async beginFeishuQr(input: BeginFeishuQrInput = {}): Promise<ImSnapshot> {
+  async beginFeishuQr(input?: BeginFeishuQrInput): Promise<ImSnapshot> {
     await this.ensureReady()
-    const parsed = beginFeishuQrInputSchema.parse(input)
+    try {
+      return await this.startFeishuQr(beginFeishuQrInputSchema.parse(input ?? {}))
+    } catch (error) {
+      throw this.feishuQrFailure('beginFeishuQr', error)
+    }
+  }
+
+  /**
+   * Cancel an active Feishu/Lark QR scan or fallback first-DM listener without disturbing any active bot.
+   * @param attemptId - Optional expected attempt ID.
+   * @returns Redacted Feishu channel snapshot.
+   */
+  @Remote
+  async cancelFeishuQr(attemptId?: string): Promise<ImSnapshot> {
+    await this.ensureReady()
+    return this.controller('feishu').cancelFeishuQr(attemptId)
+  }
+
+  /**
+   * Retry activating a staged `feishu-pending.json` app without creating another Feishu app.
+   * @param input - Optional updated workspace/provider/model or `0700` permission repair confirmation.
+   * @returns Redacted Feishu channel snapshot.
+   */
+  @Remote
+  async retryFeishuPendingActivation(input?: RetryFeishuPendingInput): Promise<ImSnapshot> {
+    await this.ensureReady()
+    try {
+      return await this.retryPendingFeishu(retryFeishuPendingInputSchema.parse(input ?? {}))
+    } catch (error) {
+      throw this.feishuQrFailure('retryFeishuPendingActivation', error)
+    }
+  }
+
+  private async startFeishuQr(parsed: BeginFeishuQrInput): Promise<ImSnapshot> {
     const resolved = await this.resolveQrExecutionDefaults(parsed)
     const feishu = this.controller('feishu')
     const prepared = await feishu.prepareFeishuQrAttempt({ ...parsed, ...resolved })
@@ -726,11 +769,24 @@ export default class DesktopIm extends TypertRemoteService {
         )
       } catch (error) {
         if (!isQrReadySettled()) {
-          await feishu.settleFeishuQrFailure(prepared.attemptId, classifyQrError(error, prepared.signal.aborted))
-          rejectQrReady(error)
+          const outcome = classifyQrError(error, prepared.signal.aborted)
+          await feishu.settleFeishuQrFailure(prepared.attemptId, outcome).catch(() => undefined)
+          if (outcome === 'network') {
+            this.ctx.logger.error(`Desktop IM Feishu QR registration failed before QR display: ${redactFeishuQrDiagnostic(error)}`)
+            rejectQrReady(new RemoteError(
+              'desktopIm/feishu-qr-network',
+              'Feishu/Lark app registration could not be reached to generate a QR code',
+              {},
+            ))
+          } else {
+            rejectQrReady(error)
+          }
           return
         }
         if (!this.closed) {
+          if (!prepared.signal.aborted) {
+            this.ctx.logger.error(`Desktop IM Feishu QR background registration failed: ${redactFeishuQrDiagnostic(error)}`)
+          }
           await feishu.settleFeishuQrFailure(prepared.attemptId, classifyQrError(error, prepared.signal.aborted))
             .catch(() => undefined)
         }
@@ -742,26 +798,22 @@ export default class DesktopIm extends TypertRemoteService {
     return feishu.snapshot()
   }
 
-  /**
-   * Cancel an active Feishu/Lark QR scan or fallback first-DM listener without disturbing any active bot.
-   * @param attemptId - Optional expected attempt ID.
-   * @returns Redacted Feishu channel snapshot.
-   */
-  @Remote
-  async cancelFeishuQr(attemptId?: string): Promise<ImSnapshot> {
-    await this.ensureReady()
-    return this.controller('feishu').cancelFeishuQr(attemptId)
+  /** Map QR onboarding failures to structured Remote errors and log a secret-free diagnostic. */
+  private feishuQrFailure(operation: 'beginFeishuQr' | 'retryFeishuPendingActivation', error: unknown): unknown {
+    let mapped: unknown = error
+    if (error instanceof FeishuQrConflictError) {
+      mapped = new RemoteError(
+        error.reason === 'pending-exists' ? 'desktopIm/feishu-qr-pending-exists' : 'desktopIm/feishu-qr-pairing-active',
+        error.message,
+        {},
+      )
+    }
+    const code = mapped instanceof RemoteError && typeof mapped.code === 'string' ? mapped.code : 'unstructured'
+    this.ctx.logger.error(`Desktop IM ${operation} failed (${code}): ${redactFeishuQrDiagnostic(error)}`)
+    return mapped
   }
 
-  /**
-   * Retry activating a staged `feishu-pending.json` app without creating another Feishu app.
-   * @param input - Optional updated workspace/provider/model or `0700` permission repair confirmation.
-   * @returns Redacted Feishu channel snapshot.
-   */
-  @Remote
-  async retryFeishuPendingActivation(input: RetryFeishuPendingInput = {}): Promise<ImSnapshot> {
-    await this.ensureReady()
-    const parsed = retryFeishuPendingInputSchema.parse(input)
+  private async retryPendingFeishu(parsed: RetryFeishuPendingInput): Promise<ImSnapshot> {
     let nextCwd = parsed.cwd
     if (nextCwd !== undefined) {
       nextCwd = await this.preflightQrWorkspace(nextCwd, parsed.fixWorkspacePermissions === true)
@@ -1765,7 +1817,11 @@ export default class DesktopIm extends TypertRemoteService {
     const providers = this.ctx.llm.listProviders()
     const firstProvider = providers[0]
     if (firstProvider === undefined) {
-      throw new Error('Configure a model provider in Settings → Models first')
+      throw new RemoteError(
+        'desktopIm/provider-unconfigured',
+        'Configure a model provider in Settings → Models first',
+        {},
+      )
     }
     const defaultModelSvc: unknown = this.ctx.get('agentDefaultModel')
     const defaultSelection = isAgentDefaultModelReader(defaultModelSvc)

@@ -53,9 +53,12 @@ import {
 } from '../cloud-publish-schema.ts'
 import {
   DesktopImActionError,
+  FeishuQrActionError,
   ImSettings,
   WorkspacePermissionsError,
+  type FeishuQrFailure,
   type ImSettingsActions,
+  feishuQrFailureKeys,
 } from './ImSettings.tsx'
 import { ImDirectoryPicker, ImShellOverlay } from './ImDirectoryPicker.tsx'
 import { CloudReviewedFilesMismatchError } from './CloudReleaseReviewForm.tsx'
@@ -92,6 +95,14 @@ class CloudRpcActionError extends Error {
 }
 
 const CLOUD_ENROLLMENT_CHANGED_EVENT = 'dsh:cloud-enrollment-changed'
+
+/** Structured Host refusal codes for Feishu/Lark QR onboarding mapped to closed Client categories. */
+const FEISHU_QR_FAILURE_CODES: ReadonlyMap<string, FeishuQrFailure> = new Map([
+  ['desktopIm/provider-unconfigured', 'provider-unconfigured'],
+  ['desktopIm/feishu-qr-pending-exists', 'pending-exists'],
+  ['desktopIm/feishu-qr-pairing-active', 'pairing-active'],
+  ['desktopIm/feishu-qr-network', 'network'],
+])
 
 function notifyCloudEnrollmentChanged(): void {
   if (
@@ -133,6 +144,8 @@ export function apply(ctx: Context): void {
       ) {
         throw new WorkspacePermissionsError(result.error.details.cwd, result.error.details.modeOctal)
       }
+      const qrFailure = FEISHU_QR_FAILURE_CODES.get(code)
+      if (qrFailure !== undefined) throw new FeishuQrActionError(qrFailure)
       if (code === 'desktopIm/cloud-reviewed-files-mismatch') {
         throw new CloudReviewedFilesMismatchError(result.error.message || t('cloudReviewFilesChangedRescan'))
       }
@@ -160,7 +173,13 @@ export function apply(ctx: Context): void {
   const notices = new ImNotices()
   const operate = async (method: string, args: object, success: ImLocaleKey) => {
     try { const row = snapshotSchema.parse(await call(`desktopIm/${method}`, args)); notices.show(success); return row }
-    catch (error) { notices.show('failed'); throw error }
+    catch (error) {
+      // ChannelCard renders the inline 0700 repair card; a generic failure toast would contradict it.
+      if (!(error instanceof WorkspacePermissionsError)) {
+        notices.show(error instanceof FeishuQrActionError ? feishuQrFailureKeys[error.reason] : 'failed')
+      }
+      throw error
+    }
   }
   const getOrgStatus = async (signal?: AbortSignal) => cloudOrgConnectionSummarySchema.parse(
     await call('desktopIm/getCloudOrgConnectionStatus', {}, signal),
