@@ -48,11 +48,20 @@ describe('web e2e (WebKit): desktop-im guided pairing default path and manual fa
     await dialog.getByRole('heading', { name: '飞书' }).waitFor({ timeout: 15_000 })
     await dialog.getByRole('heading', { name: '钉钉' }).waitFor({ timeout: 15_000 })
 
-    // Default first-time path: both forms show Guided pairing, App Secret, Optional Expected Chat ID, and Generate pairing code.
+    // Default first-time path: Feishu shows one-scan QR onboarding with legacy 120-bit pairing collapsed in <details>;
+    // DingTalk shows Guided pairing directly.
+    const feishuCard = dialog.locator('article').filter({ has: page.getByRole('heading', { name: '飞书' }) })
     expect(await dialog.locator('input[type=password]').count()).toBe(2)
     expect(await dialog.getByRole('button', { name: '选择工作目录' }).count()).toBe(2)
+    expect(await feishuCard.getByRole('button', { name: '飞书扫码一键创建并连接' }).count()).toBe(1)
+    expect(await dialog.getByRole('button', { name: '生成配对码' }).count()).toBe(1)
+    const legacyDisclosure = feishuCard.locator('details')
+    expect(await legacyDisclosure.count()).toBe(1)
+    expect(await legacyDisclosure.getAttribute('open')).toBeNull()
+    await legacyDisclosure.locator('summary').click()
     expect(await dialog.getByRole('button', { name: '生成配对码' }).count()).toBe(2)
     expect(await dialog.getByLabel('可选：预期私聊 ID').count()).toBe(2)
+    await legacyDisclosure.locator('summary').click()
 
     // Resident service boundary guidance is visible; Feishu 企业编号 helper stays inside Manual setup.
     const defaultText = await dialog.textContent()
@@ -96,7 +105,6 @@ describe('web e2e (WebKit): desktop-im guided pairing default path and manual fa
     expect(describedSummary.emptyTargets).toBe(0)
 
     // Verify credential gating: Generate pairing code stays disabled until App ID + App Secret are filled (zero sockets opened).
-    const feishuCard = dialog.locator('article').filter({ has: page.getByRole('heading', { name: '飞书' }) })
     const generateBtn = feishuCard.getByRole('button', { name: '生成配对码' })
     expect(await generateBtn.isDisabled()).toBe(true)
     await feishuCard.getByLabel('App ID', { exact: true }).fill('cli_webkit_test')

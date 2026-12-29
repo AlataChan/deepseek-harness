@@ -30,7 +30,7 @@ kind: "package-library"
 
 在飞书 IM 入口处理器或审批适配器中，将接收到的平台 WebSocket 消息转换为 Harness 的 user 提示词来源，或处理待决审批准入时，导入此辅助函数库。根入口是函数库。独立的 `./runtime` 和 `./ingress` 导出提供隔离进程插件；它们要求显式部署配置，禁止在同一租户进程中同时挂载。
 
-桌面用户通过已内置的 [IM 设置扩展](../desktop-im/README.zh.md)进入“设置 → IM 接入”。`./desktop` 适配器在当前桌面用户的进程内复用投递服务，并通过 SQLite 管理写入所有权；它不提供跨 UID 的租户隔离。
+桌面用户通过已内置的 [IM 设置扩展](../desktop-im/README.zh.md)进入“设置 → IM 接入”。`./desktop` 适配器在当前桌面用户的进程内复用投递服务并通过 SQLite 管理写入所有权，通过 `toFeishuApiOrigin` 将 `feishu`/`lark` 映射为官方 HTTPS 源站，在入站前仅放行本机飞书 `p2p` 私聊事件，并暴露 `hasVerifiedInbound()` 报告当前运行时是否已验证首条入站私聊；它不提供跨 UID 的租户隔离。
 
 ### 入口点
 
@@ -66,7 +66,7 @@ import * as runtimePlugin from '@deepseek-ai/dsh-experimental-im-feishu/runtime'
 | [`src/ingress.ts`](src/ingress.ts) | 持久准入后 ACK；单独驱动任务分发及回复投递 |
 | [`src/feishu-transport.ts`](src/feishu-transport.ts) | 具有有界启动、可配置轮询与优雅排空的 WebSocket 传输通道 |
 | [`src/feishu-normalizer.ts`](src/feishu-normalizer.ts) | 双向帧规范化、Bearer 令牌脱敏与卡片 2.0 解析 |
-| [`src/feishu-outbound.ts`](src/feishu-outbound.ts) | 出站来源校验、超时、脱敏、返回消息 ID 与发送结果不确定分类 |
+| [`src/feishu-outbound.ts`](src/feishu-outbound.ts) | 出站来源校验、超时、脱敏、返回消息/会话/租户 ID、`open_id` 欢迎发送、`bot/v3/info` 与 `application/v6/scopes` 查询，以及发送结果不确定分类 |
 | [`src/runtime-service.ts`](src/runtime-service.ts) | 租户持有的会话映射、重复抑制与有界取消 |
 | [`src/dispatch-target.ts`](src/dispatch-target.ts) | 类型化 `DispatchTarget` 联合类型（`agent`、`standing_team`、`flow`）、常设团队名册目录与可选 `groupToDm` 配置模式 |
 | [`src/dm-binding-authority.ts`](src/dm-binding-authority.ts) | 独立于路由开关的 `im_private_dm_bindings` 私聊绑定权威持有者，负责带冲突预检的旧表迁移、单调修订与路由切换连续性 |

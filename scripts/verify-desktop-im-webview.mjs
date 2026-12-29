@@ -24,12 +24,25 @@ export async function verifyDesktopImSection(page, remote, workspace) {
     const dialog = page.getByRole('dialog').filter({ has: page.getByRole('button', { name: /^(IM 接入|IM integrations)$/ }) })
     await dialog.waitFor()
     await dialog.getByRole('button', { name: /^(IM 接入|IM integrations)$/ }).click()
-    for (const name of [/^(飞书|Feishu)$/, /^(钉钉|DingTalk)$/]) {
+    for (const [isFeishu, name] of [[true, /^(飞书|Feishu)$/], [false, /^(钉钉|DingTalk)$/]]) {
       const card = dialog.getByRole('article').filter({ has: page.getByRole('heading', { name }) })
       await card.waitFor()
       assert.equal(await card.locator('input[type=password]').count(), 1)
       assert.equal(await card.getByRole('button', { name: /^(选择工作目录|Choose workspace folder)$/ }).count(), 1)
-      assert.equal(await card.getByRole('button', { name: /^(生成配对码|Generate pairing code)$/ }).count(), 1)
+      if (isFeishu) {
+        assert.equal(
+          await card.getByRole('button', { name: /^(飞书扫码一键创建并连接|Create & connect via Feishu QR)$/ }).count(),
+          1,
+        )
+        const legacyDisclosure = card.locator('details')
+        assert.equal(await legacyDisclosure.count(), 1)
+        assert.equal(await legacyDisclosure.getAttribute('open'), null)
+        await legacyDisclosure.locator('summary').click()
+        assert.equal(await card.getByRole('button', { name: /^(生成配对码|Generate pairing code)$/ }).count(), 1)
+        await legacyDisclosure.locator('summary').click()
+      } else {
+        assert.equal(await card.getByRole('button', { name: /^(生成配对码|Generate pairing code)$/ }).count(), 1)
+      }
       assert.equal(await card.getByRole('button', { name: /^(手动配置 \/ 高级设置|Manual setup \/ Advanced settings)$/ }).count(), 1)
     }
 

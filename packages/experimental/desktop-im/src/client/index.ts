@@ -51,7 +51,12 @@ import {
   residentAdminStatusSchema,
   workspaceReleaseFileListResultSchema,
 } from '../cloud-publish-schema.ts'
-import { DesktopImActionError, ImSettings, type ImSettingsActions } from './ImSettings.tsx'
+import {
+  DesktopImActionError,
+  ImSettings,
+  WorkspacePermissionsError,
+  type ImSettingsActions,
+} from './ImSettings.tsx'
 import { ImDirectoryPicker, ImShellOverlay } from './ImDirectoryPicker.tsx'
 import { CloudReviewedFilesMismatchError } from './CloudReleaseReviewForm.tsx'
 import type { ResidentCloudActions } from './ResidentPublishPanel.tsx'
@@ -119,6 +124,15 @@ export function apply(ctx: Context): void {
       const code = result.error.code
       if (code === 'desktopIm/ownership-busy') throw new DesktopImActionError('ownership-busy')
       if (code === 'desktopIm/bootstrap-failed') throw new DesktopImActionError('bootstrap-failed')
+      if (
+        code === 'desktopIm/workspace-permissions-insecure'
+        && 'cwd' in result.error.details
+        && 'modeOctal' in result.error.details
+        && typeof result.error.details.cwd === 'string'
+        && typeof result.error.details.modeOctal === 'string'
+      ) {
+        throw new WorkspacePermissionsError(result.error.details.cwd, result.error.details.modeOctal)
+      }
       if (code === 'desktopIm/cloud-reviewed-files-mismatch') {
         throw new CloudReviewedFilesMismatchError(result.error.message || t('cloudReviewFilesChangedRescan'))
       }
@@ -485,6 +499,20 @@ export function apply(ctx: Context): void {
       'pairingDoneCancelled',
     ),
     confirmPairing: async (channel, input) => operate('confirmPairing', { channel, input }, 'pairingConfirmed'),
+    feishuQr: {
+      begin: async input => operate('beginFeishuQr', { input }, 'feishuQrStartedToast'),
+      cancel: async attemptId => operate(
+        'cancelFeishuQr',
+        attemptId === undefined ? {} : { attemptId },
+        'feishuQrCancelledToast',
+      ),
+      retryPending: async input => operate(
+        'retryFeishuPendingActivation',
+        input === undefined ? {} : { input },
+        'feishuQrRetriedToast',
+      ),
+      discardPending: async () => operate('discardFeishuPending', {}, 'feishuQrDiscardedToast'),
+    },
     participantRoomStatus: async signal => z.object({ configured: z.boolean() })
       .parse(await call('desktopIm/getParticipantRoomStatus', {}, signal)),
     cloud: cloudActions,

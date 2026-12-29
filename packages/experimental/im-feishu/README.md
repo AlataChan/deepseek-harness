@@ -30,7 +30,7 @@ Incoming message identity fields unavailable to the application may be `null`. T
 
 Import this helper library inside Feishu IM ingress handlers or approval adapters when converting incoming platform WebSocket messages into Harness user prompt sources or handling admission for pending approvals. The root entry is a library. The separate `./runtime` and `./ingress` exports provide the isolated process plugins; they require explicit deployment configuration and must never be mounted together in one tenant process.
 
-Desktop users configure the pinned [IM settings overlay](../desktop-im/README.md) in Settings → IM integrations. Its `./desktop` adapter reuses these delivery services in one desktop-user process with SQLite ownership; it does not provide cross-UID tenant isolation.
+Desktop users configure the pinned [IM settings overlay](../desktop-im/README.md) in Settings → IM integrations. Its `./desktop` adapter reuses these delivery services in one desktop-user process with SQLite ownership, maps `feishu`/`lark` domains to official HTTPS origins (`toFeishuApiOrigin`), restricts desktop Feishu events to owner `p2p` private chats before ingress, and exposes `hasVerifiedInbound()` to report whether the active runtime has admitted at least one verified inbound DM; it does not provide cross-UID tenant isolation.
 
 ### Entry point
 
@@ -66,7 +66,7 @@ The supplied Feishu ingress profile sets `pingTimeoutSeconds` to 15. When config
 | [`src/ingress.ts`](src/ingress.ts) | ACK after durable admission; separately driven dispatch and reply delivery |
 | [`src/feishu-transport.ts`](src/feishu-transport.ts) | WebSocket transport with bounded startup, configurable polling, and graceful drain |
 | [`src/feishu-normalizer.ts`](src/feishu-normalizer.ts) | Bidirectional frame normalization, Bearer token redaction, and Card 2.0 parsing |
-| [`src/feishu-outbound.ts`](src/feishu-outbound.ts) | Origin checks, timeouts, sanitization, returned message IDs and uncertain-send classification |
+| [`src/feishu-outbound.ts`](src/feishu-outbound.ts) | Origin checks, timeouts, sanitization, returned message/chat/tenant IDs, `open_id` welcome sends, `bot/v3/info` and `application/v6/scopes` queries, and uncertain-send classification |
 | [`src/runtime-service.ts`](src/runtime-service.ts) | Tenant-owned session mapping, duplicate suppression and bounded cancellation |
 | [`src/dispatch-target.ts`](src/dispatch-target.ts) | Typed `DispatchTarget` union (`agent`, `standing_team`, `flow`), standing-team roster catalog, and opt-in `groupToDm` config schema |
 | [`src/dm-binding-authority.ts`](src/dm-binding-authority.ts) | Route-independent `im_private_dm_bindings` private DM binding authority with conflict-preflighted legacy migration, monotonic revisions, and route-toggle continuity |

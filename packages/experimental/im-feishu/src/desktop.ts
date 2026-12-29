@@ -306,11 +306,36 @@ export type {
 export type { VerifiedPerson } from './person-identity.ts'
 export type { NormalizedFeishuCardAction } from './feishu-normalizer.ts'
 export type { FeishuEventDispatcherLike } from './feishu-transport.ts'
+export {
+  FeishuOutboundClient,
+  FeishuOutboundError,
+  FeishuAmbiguousTimeoutError,
+  type FeishuOutboundConfig,
+  type FeishuSendOpenIdTextRequest,
+  type FeishuSendOpenIdTextResult,
+  type FeishuBotInfoResult,
+  type HttpFetchFn,
+} from './feishu-outbound.ts'
 import { FeishuTransport, type FeishuTransportDependencies } from './feishu-transport.ts'
 import { FeishuReplySender, DingTalkReplySender } from './reply-senders.ts'
 import { parseOperatorId, parseTargetTenantId } from './types.ts'
 export type { IncomingImMessage } from './types.ts'
 import type { IncomingImMessage } from './types.ts'
+
+/** Regional brand selector for Feishu (China) or Lark (international). */
+export type FeishuBrandDomain = 'feishu' | 'lark'
+
+/** Official HTTPS OpenAPI origin accepted by FeishuTransport and FeishuOutboundClient. */
+export type FeishuApiOrigin = 'https://open.feishu.cn' | 'https://open.larksuite.com'
+
+/**
+ * Map a Feishu or Lark regional brand to its official HTTPS OpenAPI origin.
+ * @param domain - Regional brand selector; defaults to `'feishu'`.
+ * @returns Official HTTPS origin (`https://open.feishu.cn` or `https://open.larksuite.com`).
+ */
+export function toFeishuApiOrigin(domain?: FeishuBrandDomain): FeishuApiOrigin {
+  return domain === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn'
+}
 
 /** Unambiguous 32-character alphabet used for local desktop guided pairing challenge codes. */
 export const DESKTOP_IM_PAIRING_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -330,6 +355,8 @@ export function isDesktopImPairingCodeMessage(text: string): boolean {
 /** Fixed desktop operator identity; remote messages cannot select execution settings. */
 export interface DesktopImRuntimeConfig {
   provider: 'feishu' | 'dingtalk'
+  /** Optional Feishu/Lark regional brand; defaults to `'feishu'`. */
+  feishuDomain?: FeishuBrandDomain | undefined
   appId: string
   appSecret: string
   tenantId: string
@@ -353,6 +380,8 @@ export interface DesktopImRuntime {
   start(): Promise<void>
   /** Read live transport connectivity, including SDK reconnection. */
   isConnected(): boolean
+  /** Report whether at least one authorized inbound owner message has been admitted. */
+  hasVerifiedInbound?(): boolean
   /** Report retained failed or uncertain work requiring local operator attention. */
   hasDeliveryFailure(): boolean
   /** Close admission, cancel owned Agents and release storage after quiescence. */
@@ -441,16 +470,19 @@ export async function createDesktopImRuntime(ctx: Context, config: DesktopImRunt
     await inbox.putBinding({ bindingKey: JSON.stringify(identity), operatorId, targetTenantId: tenantId,
       provider: config.provider, appId: config.appId, tenantId: config.tenantId, chatId: config.chatId,
       senderId: config.senderId, authorizedAt: new Date().toISOString(), revokedAt: null })
-    const acceptor = { handleIncomingMessage: (event: IncomingImMessage) => {
-      if (lifetime.signal.aborted || !ingress) return Promise.reject(new Error('Desktop IM is closed'))
+    let verifiedInbound = false
+    const acceptor = { handleIncomingMessage: async (event: IncomingImMessage) => {
+      if (lifetime.signal.aborted || !ingress) throw new Error('Desktop IM is closed')
       if (isDesktopImPairingCodeMessage(event.text)) {
-        return Promise.resolve({
+        return {
           deliveryKey: 'pairing-retired',
           requestId: 'pairing-retired',
           duplicate: true,
-        })
+        }
       }
-      return ingress.handleIncomingMessage(event)
+      const admitted = await ingress.handleIncomingMessage(event)
+      verifiedInbound = true
+      return admitted
     } }
     if (config.provider === 'feishu') {
       const cardAcceptor = cardOwner === undefined ? undefined : {
@@ -459,7 +491,12 @@ export async function createDesktopImRuntime(ctx: Context, config: DesktopImRunt
           return cards.handleCardAction(action)
         },
       }
-      const channel = new FeishuTransport({ appId: config.appId, appSecret: config.appSecret }, acceptor, cardAcceptor, dependencies.feishu)
+      const channel = new FeishuTransport(
+        { appId: config.appId, appSecret: config.appSecret, domain: toFeishuApiOrigin(config.feishuDomain) },
+        acceptor,
+        cardAcceptor,
+        dependencies.feishu,
+      )
       if (cardOwner !== undefined) cards = new OwnedCardChannel({ appId: config.appId, tenantId: config.tenantId,
         chatId: config.chatId, operatorId: config.senderId, workspace: config.cwd, generation: cardOwner.generation },
       cardOwner.consumers, card => channel.sendInteractiveCard(config.chatId, card), config.ingress.maxReplyBytes)
@@ -476,6 +513,7 @@ export async function createDesktopImRuntime(ctx: Context, config: DesktopImRunt
     const ownedTransport = transport
     const ownedIngress = ingress
     return { close, ...(cards === undefined ? {} : { cards }), isConnected: () => !lifetime.signal.aborted && ownedTransport.isConnected(),
+      hasVerifiedInbound: () => !lifetime.signal.aborted && verifiedInbound,
       hasDeliveryFailure: () => inbox.listDeliveries().some(record =>
         record.status === 'failed' || record.status === 'unknown' || record.outboxStatus === 'failed' || record.outboxStatus === 'unknown'),
       async start() {
@@ -506,6 +544,7 @@ export async function createDesktopImRuntime(ctx: Context, config: DesktopImRunt
  * @param appSecret - Credential resolved by the Host.
  * @param tenantId - Organization used by DingTalk's event filter.
  * @param dependencies - Optional test transport dependencies; omitted in production.
+ * @param feishuDomain - Optional Feishu/Lark regional brand; defaults to `'feishu'`.
  * @returns Probe resources that must be closed after start, including on failure.
  */
 export function createDesktopImProbe(
@@ -514,10 +553,16 @@ export function createDesktopImProbe(
   appSecret: string,
   tenantId: string,
   dependencies: DesktopImTransportDependencies = {},
+  feishuDomain?: FeishuBrandDomain,
 ): DesktopImRuntime {
   const reject = { handleIncomingMessage: () => Promise.reject(new Error('Connection test does not admit messages')) }
   const transport = provider === 'feishu'
-    ? new FeishuTransport({ appId, appSecret, autoReconnect: false }, reject, undefined, dependencies.feishu)
+    ? new FeishuTransport(
+      { appId, appSecret, domain: toFeishuApiOrigin(feishuDomain), autoReconnect: false },
+      reject,
+      undefined,
+      dependencies.feishu,
+    )
     : new DingTalkTransport(
       { clientId: appId, clientSecret: appSecret, expectedCorpId: tenantId, autoReconnect: false },
       reject,
@@ -536,6 +581,7 @@ export function createDesktopImProbe(
  * @param appSecret - Credential verified for this pairing attempt.
  * @param onMessage - Receives normalized inbound human private-chat events for in-memory challenge matching.
  * @param dependencies - Optional test transport dependencies; omitted in production.
+ * @param feishuDomain - Optional Feishu/Lark regional brand; defaults to `'feishu'`.
  * @returns Transient transport owner that must be closed on match, expiry, cancel, or failure.
  */
 export function createDesktopImPairingTransport(
@@ -544,6 +590,7 @@ export function createDesktopImPairingTransport(
   appSecret: string,
   onMessage: (event: IncomingImMessage) => void,
   dependencies: DesktopImTransportDependencies = {},
+  feishuDomain?: FeishuBrandDomain,
 ): DesktopImRuntime {
   const pairingAcceptor = {
     handleIncomingMessage(event: IncomingImMessage) {
@@ -557,7 +604,7 @@ export function createDesktopImPairingTransport(
   }
   const transport = provider === 'feishu'
     ? new FeishuTransport(
-      { appId, appSecret, autoReconnect: false },
+      { appId, appSecret, domain: toFeishuApiOrigin(feishuDomain), autoReconnect: false },
       pairingAcceptor,
       undefined,
       dependencies.feishu,

@@ -3,6 +3,9 @@
 /** Platform selected by the local operator. */
 export type ImChannel = 'feishu' | 'dingtalk'
 
+/** Regional brand selector for Feishu (China) or Lark (international). */
+export type FeishuDomain = 'feishu' | 'lark'
+
 /** Persisted non-secret routing and execution settings. */
 export interface ConnectionConfig {
   appId: string
@@ -12,6 +15,8 @@ export interface ConnectionConfig {
   cwd: string
   provider: string
   model: string
+  /** Regional brand for Feishu/Lark connections; omitted on disk for default `'feishu'`. */
+  domain?: FeishuDomain | undefined
 }
 
 /** Platform-derived non-secret authorization identity captured during local guided pairing. */
@@ -43,6 +48,8 @@ export interface BeginPairingInput {
   readonly secret: string
   /** Optional private chat ID copied from the platform client to restrict pairing to that exact DM. */
   readonly expectedChatId?: string | undefined
+  /** Optional regional brand for Feishu/Lark guided pairing; defaults to `'feishu'`. */
+  readonly domain?: FeishuDomain | undefined
 }
 
 /** Untrusted input accepted to confirm a matched pairing attempt using server-derived identity. */
@@ -51,6 +58,46 @@ export interface ConfirmPairingInput {
   readonly cwd: string
   readonly provider: string
   readonly model: string
+}
+
+/** Redacted status of an active or staged Feishu/Lark one-scan QR onboarding attempt. */
+export interface FeishuQrState {
+  readonly attemptId: string
+  readonly status: 'polling' | 'activating' | 'awaiting_first_dm' | 'scope_missing' | 'failed' | 'expired' | 'cancelled'
+  readonly qrUrl: string | null
+  readonly expiresAt: string | null
+  readonly domain: FeishuDomain
+  readonly appId: string | null
+  readonly botName: string | null
+  /** Present only when the platform omitted owner open_id and fallback DM pairing needs a one-time code. */
+  readonly pairingCode: string | null
+  /** Core B1 private-chat scopes still missing and blocking activation. */
+  readonly missingScopes: readonly string[]
+  /** Additional requested Orca-aligned IM scopes not yet granted (non-blocking for B1 1:1 private chat). */
+  readonly ungrantedRequestedScopes: readonly string[]
+  /** True when cancellation or network failure happened after a QR URL was shown and mobile Confirm may have created an app. */
+  readonly cancelledMayHaveCreatedApp: boolean
+  readonly error: 'workspace_permissions' | 'scope_missing' | 'startup' | 'network' | 'rejected' | 'storage' | null
+}
+
+/** Untrusted input accepted to begin Feishu/Lark QR onboarding or repair missing scopes on a pending app. */
+export interface BeginFeishuQrInput {
+  readonly cwd: string
+  readonly provider: string
+  readonly model: string
+  readonly appName?: string | undefined
+  /** When true, updates a shared workspace directory mode to 0700 after explicit user confirmation. */
+  readonly fixWorkspacePermissions?: boolean | undefined
+  /** When true, re-authorizes scopes on the staged pending app rather than creating a new app. */
+  readonly repairPendingApp?: boolean | undefined
+}
+
+/** Optional overrides when retrying activation of a staged pending Feishu/Lark app. */
+export interface RetryFeishuPendingInput {
+  readonly cwd?: string | undefined
+  readonly provider?: string | undefined
+  readonly model?: string | undefined
+  readonly fixWorkspacePermissions?: boolean | undefined
 }
 
 /** Trusted HTTPS addressing for an invitation delivered to a member. */
@@ -124,4 +171,8 @@ export interface ImSnapshot {
   error: 'startup' | 'delivery' | 'storage' | 'shutdown' | null
   /** Present only when an in-memory local guided pairing attempt is active or settled. */
   pairing?: ImPairingState | undefined
+  /** True once the active runtime has admitted at least one authorized owner private message. */
+  inboundVerified?: boolean | undefined
+  /** Present on the Feishu channel while a QR onboarding flow or staged pending app exists. */
+  feishuQr?: FeishuQrState | undefined
 }

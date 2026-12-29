@@ -22,7 +22,7 @@ kind: "package-bundle"
 <a id="use-this-package"></a>
 ## 使用此包
 
-打开“设置 → IM 接入”，在这台电脑接收私聊并运行任务（连接期间需保持 Octopus 打开）。首次本机配置默认为飞书（`App ID` / `App Secret`）与钉钉（`Client ID（AppKey）` / `Client Secret（AppSecret）`）展示两步引导配对：填写应用凭证及可选预期私聊 ID，点击「生成配对码」，在机器人一对一私聊发送该 120 位一次性配对码，核对识别出的精确平台 ID（`appId`、`tenantId`、`chatId`、`senderId`），选择本机工作目录、模型服务商和模型后点击「确认并保存绑定」（保存后默认关闭，需手动点击「启用」）。已有授权绑定会展示精确身份 ID 与显式「重新配对」按钮（运行中需先手动「停用」，留空复用已保存密钥仅限同一 App ID）。「手动配置 / 高级设置」保留完整的 `aria-describedby` 字段提示（飞书取 `header.tenant_key` 或扁平 SDK 事件的 `tenant_key` 并区分管理后台「企业编号」、`message.chat_id`、`sender.sender_id.open_id`；钉钉取 `senderCorpId`、`conversationId`、`senderId`，不要填 `chatbotCorpId` 或 `senderStaffId`）。已由机构常驻服务监听的机器人应走常驻成员房间配对；飞书会将同一 App ID 的每条长连接事件随机发给其中一个在线客户端。 本机安全检查期间可以填写硬件 OpenSSH 签名密钥的本地文件路径，检查通过后才能执行 SSH 操作。
+打开“设置 → IM 接入”，在这台电脑接收私聊并运行任务（连接期间需保持 Octopus 打开）。首次本机飞书接入默认展示扫码一键建机器人流程（「扫码一键接入飞书」，支持飞书国内版与 Lark 国际版，通过 `registerApp` 以 `preset: false` 申请 12 项对齐租户权限，在创建应用前先检查工作目录 `0700` 权限，完成后探测 `bot/v3/info`、`application/v6/scopes` 与 `open_id` 欢迎消息，未激活应用落盘至 `feishu-pending.json` 供原地重试且避免重复建应用，切换期间保留旧机器人直至新连接成功）；原有 120 位引导配对码收纳在折叠区域中，钉钉默认保持两步引导配对（`Client ID（AppKey）` / `Client Secret（AppSecret）`）。填写应用凭证及可选预期私聊 ID，点击「生成配对码」，在机器人一对一私聊发送该 120 位一次性配对码，核对识别出的精确平台 ID（`appId`、`tenantId`、`chatId`、`senderId`），选择本机工作目录、模型服务商和模型后点击「确认并保存绑定」（保存后默认关闭，需手动点击「启用」）。已有授权绑定会展示精确身份 ID、区分「已连接（待首条私聊验证）」与「已连接（已收到首条私聊）」，并提供显式「重新配对」按钮（运行中需先手动「停用」，留空复用已保存密钥仅限同一 App ID）。「手动配置 / 高级设置」保留飞书/Lark 域名选择与完整的 `aria-describedby` 字段提示（飞书取 `header.tenant_key` 或扁平 SDK 事件的 `tenant_key` 并区分管理后台「企业编号」、`message.chat_id`、`sender.sender_id.open_id`；钉钉取 `senderCorpId`、`conversationId`、`senderId`，不要填 `chatbotCorpId` 或 `senderStaffId`）。已由机构常驻服务监听的机器人应走常驻成员房间配对；飞书会将同一 App ID 的每条长连接事件随机发给其中一个在线客户端。 本机安全检查期间可以填写硬件 OpenSSH 签名密钥的本地文件路径，检查通过后才能执行 SSH 操作。
 
 保存或确认设置、可选点击「测试平台连接」，再手动启用渠道。保存手动修改会停用该渠道，需手动重新启用。首次配置必须填写密钥；已保存后留空可在手动保存及同 App 重新配对时保留原值。「测试平台连接」只验证应用凭证与平台认证连接，不接收消息也不调用模型；启用后仍需在授权私聊里给机器人发消息完成往返验证。
 
@@ -41,7 +41,7 @@ kind: "package-bundle"
 
 补丁插入 `desktop-im` Host 服务，Client 侧贡献本地化设置页和由应用外层持有的通知。`src/controller.ts` 串行执行配置操作、临时引导配对和连接生命周期，确保单渠道不会并发打开多个本机监听连接。引导配对通过 `createDesktopImPairingTransport` 建立经过真实归一化器的临时 `FeishuTransport` / `DingTalkTransport`，不挂载入站数据库、Agent 循环、卡片通道或外发回复；确认阶段校验 `attemptId` 并严格从服务端匹配态推导绑定身份。`im-feishu/desktop` 提供单用户直接组合，复用 SQLite 收发记录、回执、精确操作者绑定及现有 Session 对账，不开放租户 TCP 服务，也不声明跨 UID 隔离。
 
-配置文件位于 `$DSH_HOME/profiles/desktop/im/`，设置目录由一个桌面 Host 独占，各平台分别持有消息数据库；修改授权身份或工作目录会选择独立的消息状态。可在 Host 配置行中设置部署限额、派发间隔、配对超时（`pairingTimeoutMs`）及停机期限。损坏配置会保留并在对应渠道报告。扩展打包其 IM 适配器和存储库，稳定应用默认依赖不引入实验包。
+配置文件位于 `$DSH_HOME/profiles/desktop/im/`，设置目录由一个桌面 Host 独占，各平台分别持有消息数据库。`src/feishu-qr.ts` 负责 `feishu-pending.json` 持久化暂存、崩溃安全切换回滚及 `0700` 权限预检；飞书默认在 `feishu.json` 中省略 `domain` 字段以保持旧版可读，仅在 Lark 时写入 `domain: 'lark'`。修改授权身份或工作目录会选择独立的消息状态。可在 Host 配置行中设置部署限额、派发间隔、配对超时（`pairingTimeoutMs`）及停机期限。损坏配置会保留并在对应渠道报告。扩展打包其 IM 适配器和存储库，稳定应用默认依赖不引入实验包。
 
 ### 远程数据
 
@@ -50,12 +50,16 @@ kind: "package-bundle"
 | 类型 | 含义 |
 |---|---|
 | `ImChannel` | 飞书或钉钉渠道选择 |
+| `FeishuDomain` | 飞书（`feishu`）或 Lark（`lark`）平台域名选择 |
 | `ConnectionConfig` | 不含密钥的应用、操作者、工作目录和模型配置 |
 | `ImPairingIdentity` | 引导配对期间由服务端推导的应用、组织、私聊与发送者 ID |
 | `ImPairingState` | 内存中的配对状态、监听中的一次性配对码、过期时间及已识别身份 |
+| `FeishuQrState` | 飞书/Lark 扫码一键注册状态、二维码地址、权限诊断与待激活应用元数据 |
+| `BeginFeishuQrInput` | 发起飞书扫码注册所需的工作目录、服务商、模型、可选域名及 `0700` 确认标记 |
+| `RetryFeishuPendingInput` | 重试或完成已暂存飞书应用所需的可选工作目录、服务商、模型及 `0700` 确认标记 |
 | `BeginPairingInput` | 发起本机引导配对监听的应用凭证与可选预期私聊 ID |
 | `ConfirmPairingInput` | 用于提交服务端已识别绑定的匹配 `attemptId` 与本机工作目录、服务商及模型 |
-| `ImSnapshot` | 已保存配置、启用状态、密钥是否存在、连接阶段、脱敏错误类别及可选配对状态 |
+| `ImSnapshot` | 已保存配置、启用状态、密钥是否存在、连接阶段、入站验证状态、脱敏错误类别及可选配对/扫码状态 |
 | `ParticipantRoomEndpointInput` | TLS 端点，以及可选的证书、指纹和超时 |
 | `ParticipantRoomStatus` | 端点配置、已绑定连接和所选任务 |
 | `DesktopParticipantRoomRead` | 已授权的任务视图、绑定提示或访问状态 |

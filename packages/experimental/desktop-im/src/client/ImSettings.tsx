@@ -1,17 +1,29 @@
 /** Desktop settings section with independently managed channel forms and local guided pairing. */
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { renderSVG } from 'uqr'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
+  BeginFeishuQrInput,
   BeginPairingInput,
   ConfirmPairingInput,
   ConnectionConfig,
+  FeishuDomain,
   ImChannel,
   ImPairingIdentity,
   ImSnapshot,
+  RetryFeishuPendingInput,
 } from '../schema.ts'
 import type { ImLocaleKey } from './locales.ts'
 import { ResidentPublishPanel, type ResidentCloudActions } from './ResidentPublishPanel.tsx'
 import css from './ImSettings.module.css'
+
+/** One-scan Feishu/Lark QR onboarding RPC operations injected by the Client plugin. */
+export interface FeishuQrActions {
+  begin(this: void, input: BeginFeishuQrInput): Promise<ImSnapshot>
+  cancel(this: void, attemptId?: string): Promise<ImSnapshot>
+  retryPending(this: void, input?: RetryFeishuPendingInput): Promise<ImSnapshot>
+  discardPending(this: void): Promise<ImSnapshot>
+}
 
 /** Browser-safe configuration operations injected by the Client plugin. */
 export interface ImSettingsActions {
@@ -25,11 +37,24 @@ export interface ImSettingsActions {
   beginPairing(this: void, channel: ImChannel, input: BeginPairingInput): Promise<ImSnapshot>
   cancelPairing(this: void, channel: ImChannel, attemptId?: string): Promise<ImSnapshot>
   confirmPairing(this: void, channel: ImChannel, input: ConfirmPairingInput): Promise<ImSnapshot>
+  feishuQr?: FeishuQrActions | undefined
   participantRoomStatus?(this: void, signal?: AbortSignal): Promise<{ readonly configured: boolean }>
   cloud?: ResidentCloudActions | undefined
 }
 /** Browser-safe failure categories surfaced when loading IM settings fails. */
 export type ImLoadFailure = 'ownership-busy' | 'bootstrap-failed' | 'timeout' | 'failed'
+
+/** Typed error surfaced when a workspace directory fails the 0700 privacy preflight before QR creation. */
+export class WorkspacePermissionsError extends Error {
+  /**
+   * @param cwd - Canonical workspace directory path.
+   * @param modeOctal - Observed POSIX permission bits in octal string form.
+   */
+  constructor(readonly cwd: string, readonly modeOctal: string) {
+    super('Workspace folder permissions must be owner-only (0700)')
+    this.name = 'WorkspacePermissionsError'
+  }
+}
 
 /** Safe typed error carrying a closed failure category from the Client RPC layer. */
 export class DesktopImActionError extends Error {
@@ -63,7 +88,12 @@ export function ImSettings({ actions, t }: ImSettingsInjected & PropsLocale<'des
   const [loadFailure, setLoadFailure] = useState<ImLoadFailure | null>(null)
   const [retry, setRetry] = useState(0)
   const [residentConfigured, setResidentConfigured] = useState(false)
-  const listening = rows?.some(row => row.pairing?.status === 'listening') === true
+  const listening = rows?.some(row => (
+    row.pairing?.status === 'listening'
+    || row.feishuQr?.status === 'polling'
+    || row.feishuQr?.status === 'activating'
+    || row.feishuQr?.status === 'awaiting_first_dm'
+  )) === true
   const listeningRef = useRef(false)
   listeningRef.current = listening
 
@@ -168,6 +198,25 @@ function ChannelCard({ row, actions, t, onChange }: {
   const [copied, setCopied] = useState(false)
   const [repairing, setRepairing] = useState(false)
   const [manualOpen, setManualOpen] = useState(false)
+  const [workspacePermFix, setWorkspacePermFix] = useState<{
+    readonly modeOctal: string
+    readonly action: 'begin' | 'repair' | 'retry'
+  } | null>(null)
+
+  const isFeishu = row.channel === 'feishu'
+  const qrActions = isFeishu ? actions.feishuQr : undefined
+  const qr = isFeishu ? row.feishuQr : undefined
+  const qrActive = qr?.status === 'polling' || qr?.status === 'activating' || qr?.status === 'awaiting_first_dm'
+  const qrHasPending = qr !== undefined && (
+    qr.status === 'scope_missing'
+    || qr.status === 'awaiting_first_dm'
+    || (qr.status === 'failed' && qr.appId !== null)
+  )
+  const qrSvgDataUrl = useMemo(() => {
+    if (!qr?.qrUrl) return null
+    const svg = renderSVG(qr.qrUrl, { ecc: 'M', border: 2 })
+    return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`
+  }, [qr?.qrUrl])
 
   const pairing = row.pairing
   const pairingListening = pairing?.status === 'listening'
@@ -176,7 +225,10 @@ function ChannelCard({ row, actions, t, onChange }: {
   const pairingMatched = matchedIdentity !== null
   const pairingShutdownFailed = pairing?.error === 'shutdown'
   const pairingBlocksRuntime = pairingListening || pairingShutdownFailed
-  const guidedVisible = row.config === null || repairing || pairing !== undefined
+  const guidedVisible = qrActions !== undefined
+    ? (repairing || pairing !== undefined || manualOpen)
+    : (row.config === null || repairing || pairing !== undefined)
+  const guidedCollapsedInDetails = qrActions !== undefined && !guidedVisible && row.config === null
 
   const activeAttemptRef = useRef<string | undefined>(undefined)
   activeAttemptRef.current = pairing !== undefined && (pairingListening || pairingMatched) ? pairing.attemptId : undefined
@@ -214,8 +266,12 @@ function ChannelCard({ row, actions, t, onChange }: {
     return () => { lifetime.abort() }
   }, [actions, draft.provider])
 
-  const run = async (operation: () => Promise<ImSnapshot>, mode: 'saved' | 'confirmed' | 'other') => {
-    setBusy(true); setError(false)
+  const run = async (
+    operation: () => Promise<ImSnapshot>,
+    mode: 'saved' | 'confirmed' | 'other',
+    permAction?: 'begin' | 'repair' | 'retry',
+  ) => {
+    setBusy(true); setError(false); setWorkspacePermFix(null)
     try {
       const updated = await operation()
       onChange(updated)
@@ -226,8 +282,12 @@ function ChannelCard({ row, actions, t, onChange }: {
         setRepairing(false)
         setDraft(updated.config ?? { ...blank })
       }
-    } catch (_error) {
-      setError(true)
+    } catch (caught) {
+      if (caught instanceof WorkspacePermissionsError && permAction !== undefined) {
+        setWorkspacePermFix({ modeOctal: caught.modeOctal, action: permAction })
+      } else {
+        setError(true)
+      }
       try {
         const refreshed = await actions.list()
         const current = refreshed.find(item => item.channel === row.channel)
@@ -258,10 +318,14 @@ function ChannelCard({ row, actions, t, onChange }: {
     }
   }
 
-  const isFeishu = row.channel === 'feishu'
   const appKey: ImLocaleKey = isFeishu ? 'appIdFeishu' : 'appIdDingtalk'
   const appHelpKey: ImLocaleKey = isFeishu ? 'appIdHelpFeishu' : 'appIdHelpDingtalk'
   const secretKey: ImLocaleKey = isFeishu ? 'secretFeishu' : 'secretDingtalk'
+  const phaseLabelKey: ImLocaleKey = row.phase === 'connected' && isFeishu && qrActions !== undefined
+    ? (row.inboundVerified === true ? 'connectedVerifiedInbound' : 'connectedSocketOnly')
+    : row.phase
+  const canStartQr = qrActions !== undefined && !busy && !qrActive && !pairingBlocksRuntime
+    && draft.cwd.trim() !== '' && draft.provider.trim() !== '' && draft.model.trim() !== ''
   const sameSavedApp = row.secretConfigured && row.config !== null && draft.appId.trim() === row.config.appId
   const changedSavedApp = row.secretConfigured && row.config !== null && draft.appId.trim() !== row.config.appId
   const canReuseSavedSecretForManual = row.secretConfigured && (row.config === null || draft.appId.trim() === row.config.appId)
@@ -316,16 +380,234 @@ function ChannelCard({ row, actions, t, onChange }: {
         />
         <small id={`${id}-secret-help`} className={css.hint}>{t(secretHelpKey)}</small>
       </div>
+      {isFeishu && (
+        <div className={css.field}>
+          <label htmlFor={`${id}-domain`}>{t('feishuDomain')}</label>
+          <select
+            id={`${id}-domain`}
+            aria-describedby={`${id}-domain-help`}
+            value={draft.domain ?? 'feishu'}
+            onChange={(event) => {
+              const selected = event.target.value as FeishuDomain
+              setDraft({ ...draft, ...(selected === 'lark' ? { domain: 'lark' } : { domain: undefined }) })
+            }}
+          >
+            <option value="feishu">{t('feishuDomainChina')}</option>
+            <option value="lark">{t('feishuDomainLark')}</option>
+          </select>
+          <small id={`${id}-domain-help`} className={css.hint}>{t('feishuDomainHelp')}</small>
+        </div>
+      )}
     </>
   )
 
   return <article className={css.card}>
     <header>
       <h3>{t(row.channel)}</h3>
-      <span role="status" data-phase={row.phase}>{t(row.phase)}</span>
+      <span role="status" data-phase={row.phase}>{t(phaseLabelKey)}</span>
     </header>
-    <p>{t(isFeishu ? 'setupFeishu' : 'setupDingtalk')}</p>
+    <p>{t(isFeishu && qrActions !== undefined ? 'feishuQrIntro' : isFeishu ? 'setupFeishu' : 'setupDingtalk')}</p>
     <p>{t('permissions')}</p>
+
+    {qrActions !== undefined && (
+      <div className={css.panel}>
+        <h4>{t('feishuQrTitle')}</h4>
+        <div className={css.actions}>
+          {!qrHasPending && (
+            <button
+              type="button"
+              disabled={!canStartQr}
+              onClick={() => {
+                void run(
+                  () => qrActions.begin({
+                    cwd: draft.cwd,
+                    provider: draft.provider,
+                    model: draft.model,
+                  }),
+                  'other',
+                  'begin',
+                )
+              }}
+            >
+              {t(row.config !== null ? 'feishuQrShowNew' : 'feishuQrStart')}
+            </button>
+          )}
+          {qrActive && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => { void run(() => qrActions.cancel(qr.attemptId), 'other') }}
+            >
+              {t('feishuQrCancel')}
+            </button>
+          )}
+        </div>
+
+        {workspacePermFix !== null && (
+          <div className={css.warningBox} role="alert">
+            <strong>{t('feishuQrWorkspaceFixTitle')}</strong>
+            <p>{`${t('feishuQrWorkspaceFixHint')} (${workspacePermFix.modeOctal})`}</p>
+            <div className={css.actions}>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  const pendingAction = workspacePermFix.action
+                  if (pendingAction === 'retry') {
+                    void run(
+                      () => qrActions.retryPending({
+                        cwd: draft.cwd || undefined,
+                        provider: draft.provider || undefined,
+                        model: draft.model || undefined,
+                        fixWorkspacePermissions: true,
+                      }),
+                      'other',
+                      'retry',
+                    )
+                  } else {
+                    void run(
+                      () => qrActions.begin({
+                        cwd: draft.cwd,
+                        provider: draft.provider,
+                        model: draft.model,
+                        fixWorkspacePermissions: true,
+                        ...(pendingAction === 'repair' ? { repairPendingApp: true } : {}),
+                      }),
+                      'other',
+                      pendingAction,
+                    )
+                  }
+                }}
+              >
+                {t('feishuQrWorkspaceFixAction')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {qr?.status === 'polling' && qr.qrUrl !== null && (
+          <div className={css.qrWrap} role="status">
+            {qrSvgDataUrl !== null && (
+              <img className={css.qrImage} src={qrSvgDataUrl} alt={t('feishuQrAlt')} />
+            )}
+            <div className={css.qrMeta}>
+              <p>{t('feishuQrPolling')}</p>
+              <a className={css.qrLink} href={qr.qrUrl} target="_blank" rel="noreferrer">
+                {t('feishuQrOpenBrowser')}
+              </a>
+              {qr.expiresAt !== null && (
+                <small className={css.hint}>{`${t('pairingExpiresAt')}: ${qr.expiresAt}`}</small>
+              )}
+            </div>
+          </div>
+        )}
+
+        {qr?.status === 'activating' && <p role="status">{t('feishuQrActivating')}</p>}
+
+        {qr?.status === 'awaiting_first_dm' && (
+          <div className={css.panel} role="status">
+            <p>{t('feishuQrAwaitingFirstDm')}</p>
+            {qr.pairingCode !== null && (() => {
+              const code = qr.pairingCode
+              return (
+                <>
+                  <p>{t('feishuQrAwaitingCodeHint')}</p>
+                  <div className={css.codeRow}>
+                    <code className={css.codeBox}>{code}</code>
+                    <button type="button" onClick={() => { void copyCode(code) }}>
+                      {t(copied ? 'copiedCode' : 'copyCode')}
+                    </button>
+                  </div>
+                </>
+              )
+            })()}
+          </div>
+        )}
+
+        {qrHasPending && (
+          <div className={css.warningBox} role="status">
+            <strong>{t(qr.status === 'scope_missing' ? 'feishuQrScopeMissingTitle' : 'feishuQrPendingTitle')}</strong>
+            <p>{t(qr.status === 'scope_missing' ? 'feishuQrScopeMissingHint' : 'feishuQrPendingHint')}</p>
+            {qr.botName !== null && <small className={css.hint}>{`${t('feishuQrBotName')}: ${qr.botName}`}</small>}
+            {qr.appId !== null && <small className={css.monoMeta}>{`${t('appIdFeishu')}: ${qr.appId}`}</small>}
+            {qr.missingScopes.length > 0 && (
+              <div className={css.scopeChips}>
+                {qr.missingScopes.map(scope => <span key={scope} className={css.badge}>{scope}</span>)}
+              </div>
+            )}
+            {qr.missingScopes.length === 0 && qr.ungrantedRequestedScopes.length > 0 && (
+              <>
+                <small className={css.hint}>{t('feishuQrOptionalScopesNote')}</small>
+                <div className={css.scopeChips}>
+                  {qr.ungrantedRequestedScopes.map(scope => <span key={scope} className={css.badge}>{scope}</span>)}
+                </div>
+              </>
+            )}
+            <div className={css.actions}>
+              {qr.status === 'scope_missing' ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    void run(
+                      () => qrActions.begin({
+                        cwd: draft.cwd,
+                        provider: draft.provider,
+                        model: draft.model,
+                        repairPendingApp: true,
+                      }),
+                      'other',
+                      'repair',
+                    )
+                  }}
+                >
+                  {t('feishuQrRepairScopes')}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    void run(
+                      () => qrActions.retryPending({
+                        ...(draft.cwd.trim() !== '' ? { cwd: draft.cwd } : {}),
+                        ...(draft.provider.trim() !== '' ? { provider: draft.provider } : {}),
+                        ...(draft.model.trim() !== '' ? { model: draft.model } : {}),
+                      }),
+                      'other',
+                      'retry',
+                    )
+                  }}
+                >
+                  {t('feishuQrRetryActivation')}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => { void run(() => qrActions.discardPending(), 'other') }}
+              >
+                {t('feishuQrDiscardPending')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {qr?.status === 'cancelled' && (
+          <p role="status">{t(qr.cancelledMayHaveCreatedApp ? 'feishuQrCancelledMayExist' : 'feishuQrCancelled')}</p>
+        )}
+        {qr?.status === 'expired' && <p role="alert">{t('feishuQrExpired')}</p>}
+        {qr?.status === 'failed' && qr.appId === null && (
+          <p role="alert">
+            {t(qr.error === 'rejected'
+              ? 'feishuQrRejected'
+              : qr.cancelledMayHaveCreatedApp
+                ? 'feishuQrCancelledMayExist'
+                : 'feishuQrFailed')}
+          </p>
+        )}
+      </div>
+    )}
 
     {row.config !== null && (
       <div className={css.panel}>
@@ -351,106 +633,112 @@ function ChannelCard({ row, actions, t, onChange }: {
 
     <form onSubmit={(event) => { event.preventDefault(); void run(() => actions.save(row.channel, draft, secret), 'saved') }}>
       <fieldset disabled={busy} className={css.fields}>
-        {guidedVisible && (
-          <div className={`${css.full} ${css.panel}`}>
-            <h4>{t('guidedTitle')}</h4>
-            <p>{t('guidedIntro')}</p>
-            <div className={css.fields}>
-              {renderCredentialFields()}
-              <div className={css.field}>
-                <label htmlFor={`${id}-expectedChatId`}>{t('expectedChatId')}</label>
-                <input
-                  id={`${id}-expectedChatId`}
-                  aria-describedby={`${id}-expectedChatId-help`}
-                  value={expectedChatId}
-                  onChange={(event) => { setExpectedChatId(event.target.value) }}
-                />
-                <small id={`${id}-expectedChatId-help`} className={css.hint}>
-                  {t(isFeishu ? 'expectedChatIdHelpFeishu' : 'expectedChatIdHelpDingtalk')}
-                </small>
+        {(guidedVisible || guidedCollapsedInDetails) && (() => {
+          const guidedBody = (
+            <div className={`${css.full} ${css.panel}`}>
+              <h4>{t('guidedTitle')}</h4>
+              <p>{t('guidedIntro')}</p>
+              <div className={css.fields}>
+                {renderCredentialFields()}
+                <div className={css.field}>
+                  <label htmlFor={`${id}-expectedChatId`}>{t('expectedChatId')}</label>
+                  <input
+                    id={`${id}-expectedChatId`}
+                    aria-describedby={`${id}-expectedChatId-help`}
+                    value={expectedChatId}
+                    onChange={(event) => { setExpectedChatId(event.target.value) }}
+                  />
+                  <small id={`${id}-expectedChatId-help`} className={css.hint}>
+                    {t(isFeishu ? 'expectedChatIdHelpFeishu' : 'expectedChatIdHelpDingtalk')}
+                  </small>
+                </div>
               </div>
-            </div>
-            <div className={css.actions}>
-              <button
-                type="button"
-                disabled={!canBeginPairing}
-                onClick={() => {
-                  setCopied(false)
-                  void run(
-                    () => actions.beginPairing(row.channel, {
-                      appId: draft.appId,
-                      secret,
-                      ...(expectedChatId.trim() === '' ? {} : { expectedChatId: expectedChatId.trim() }),
-                    }),
-                    'other',
-                  )
-                }}
-              >
-                {t('generateCode')}
-              </button>
-              {(pairingListening || pairingMatched || pairingShutdownFailed) && (
+              <div className={css.actions}>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={!canBeginPairing}
                   onClick={() => {
                     setCopied(false)
-                    void run(() => actions.cancelPairing(row.channel, pairing?.attemptId), 'other')
+                    void run(
+                      () => actions.beginPairing(row.channel, {
+                        appId: draft.appId,
+                        secret,
+                        ...(expectedChatId.trim() === '' ? {} : { expectedChatId: expectedChatId.trim() }),
+                        ...(isFeishu && draft.domain === 'lark' ? { domain: 'lark' } : {}),
+                      }),
+                      'other',
+                    )
                   }}
                 >
-                  {t('cancelPairing')}
+                  {t('generateCode')}
                 </button>
-              )}
-            </div>
-            {row.enabled && <small className={css.hint}>{t('disableToRepair')}</small>}
-
-            {activeCode !== null && pairing !== undefined && (
-              <div className={css.panel} role="status">
-                <p>{t('pairingListening')}</p>
-                <p>{t('pairingSendHint')}</p>
-                <div className={css.codeRow}>
-                  <code className={css.codeBox}>{activeCode}</code>
-                  <button type="button" onClick={() => { void copyCode(activeCode) }}>
-                    {t(copied ? 'copiedCode' : 'copyCode')}
-                  </button>
-                </div>
-                <small className={css.hint}>{`${t('pairingExpiresAt')}: ${pairing.expiresAt}`}</small>
-              </div>
-            )}
-
-            {matchedIdentity !== null && pairing !== undefined && (
-              <div className={css.panel} role="status">
-                <h4>{t('pairingMatchedTitle')}</h4>
-                <p>{t('pairingMatchedHint')}</p>
-                <IdentitySummary identity={matchedIdentity} appKey={appKey} t={t} />
-                <small className={css.hint}>{`${t('pairingExpiresAt')}: ${pairing.expiresAt}`}</small>
-                <div className={css.actions}>
+                {(pairingListening || pairingMatched || pairingShutdownFailed) && (
                   <button
                     type="button"
-                    disabled={!canConfirmPairing}
+                    disabled={busy}
                     onClick={() => {
-                      void run(
-                        () => actions.confirmPairing(row.channel, {
-                          attemptId: pairing.attemptId,
-                          cwd: draft.cwd,
-                          provider: draft.provider,
-                          model: draft.model,
-                        }),
-                        'confirmed',
-                      )
+                      setCopied(false)
+                      void run(() => actions.cancelPairing(row.channel, pairing?.attemptId), 'other')
                     }}
                   >
-                    {t('confirmBinding')}
+                    {t('cancelPairing')}
                   </button>
-                </div>
+                )}
               </div>
-            )}
+              {row.enabled && <small className={css.hint}>{t('disableToRepair')}</small>}
 
-            {pairingShutdownFailed && <p role="alert">{t('pairingShutdownFailed')}</p>}
-            {!pairingShutdownFailed && pairing?.status === 'expired' && <p role="alert">{t('pairingExpired')}</p>}
-            {!pairingShutdownFailed && pairing?.status === 'cancelled' && <p role="status">{t('pairingCancelled')}</p>}
-            {!pairingShutdownFailed && pairing?.status === 'failed' && <p role="alert">{t('pairingFailed')}</p>}
-          </div>
-        )}
+              {activeCode !== null && pairing !== undefined && (
+                <div className={css.panel} role="status">
+                  <p>{t('pairingListening')}</p>
+                  <p>{t('pairingSendHint')}</p>
+                  <div className={css.codeRow}>
+                    <code className={css.codeBox}>{activeCode}</code>
+                    <button type="button" onClick={() => { void copyCode(activeCode) }}>
+                      {t(copied ? 'copiedCode' : 'copyCode')}
+                    </button>
+                  </div>
+                  <small className={css.hint}>{`${t('pairingExpiresAt')}: ${pairing.expiresAt}`}</small>
+                </div>
+              )}
+
+              {matchedIdentity !== null && pairing !== undefined && (
+                <div className={css.panel} role="status">
+                  <h4>{t('pairingMatchedTitle')}</h4>
+                  <p>{t('pairingMatchedHint')}</p>
+                  <IdentitySummary identity={matchedIdentity} appKey={appKey} t={t} />
+                  <small className={css.hint}>{`${t('pairingExpiresAt')}: ${pairing.expiresAt}`}</small>
+                  <div className={css.actions}>
+                    <button
+                      type="button"
+                      disabled={!canConfirmPairing}
+                      onClick={() => {
+                        void run(
+                          () => actions.confirmPairing(row.channel, {
+                            attemptId: pairing.attemptId,
+                            cwd: draft.cwd,
+                            provider: draft.provider,
+                            model: draft.model,
+                          }),
+                          'confirmed',
+                        )
+                      }}
+                    >
+                      {t('confirmBinding')}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {pairingShutdownFailed && <p role="alert">{t('pairingShutdownFailed')}</p>}
+              {!pairingShutdownFailed && pairing?.status === 'expired' && <p role="alert">{t('pairingExpired')}</p>}
+              {!pairingShutdownFailed && pairing?.status === 'cancelled' && <p role="status">{t('pairingCancelled')}</p>}
+              {!pairingShutdownFailed && pairing?.status === 'failed' && <p role="alert">{t('pairingFailed')}</p>}
+            </div>
+          )
+          return guidedCollapsedInDetails
+            ? <details className={`${css.full} ${css.attachments}`}><summary>{t('feishuLegacyPairingDisclosure')}</summary>{guidedBody}</details>
+            : guidedBody
+        })()}
 
         <div className={`${css.full} ${css.panel}`}>
           <h4>{t('localExecutionTitle')}</h4>

@@ -5,6 +5,7 @@ import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-experimental-client-ui-assistants/types'
 import { apply, inject } from '../src/client/index.ts'
+import { WorkspacePermissionsError, type ImSettingsActions } from '../src/client/ImSettings.tsx'
 import type { CloudEntitySlotInjected } from '../src/client/CloudEntitySlotActions.tsx'
 import type { CloudPublishDraft } from '../src/cloud-publish-schema.ts'
 
@@ -189,5 +190,87 @@ it('wires employee and standing-team publish slots to typed desktopIm/getCloudOr
 
     await imPlugin.dispose()
     disposeAssistantsHost()
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('wires settings.section feishuQr RPCs and maps workspace-permissions-insecure to WorkspacePermissionsError', async () => {
+  const ctx = new Context()
+  try {
+    await ctx.plugin(SlotRegistry)
+    const slots = ctx.get('slots') as SlotRegistry
+    const locale = new LocaleRuntime(ctx)
+    locale.setLocale('zh')
+    ctx.provide('locale', locale)
+    ctx.provide('uiWorkspace', { pickDirectory: vi.fn() })
+
+    const baseSnap = {
+      channel: 'feishu' as const,
+      config: null,
+      enabled: false,
+      secretConfigured: false,
+      phase: 'off' as const,
+      error: null,
+    }
+    let failInsecureOnce = true
+    const call = vi.fn(async (_endpoint: string, method: string, _payload: { args: Record<string, unknown> }) => {
+      if (method === 'desktopIm/beginFeishuQr' && failInsecureOnce) {
+        failInsecureOnce = false
+        return {
+          ok: false,
+          error: {
+            code: 'desktopIm/workspace-permissions-insecure',
+            message: 'Workspace permissions must be 0700',
+            details: { cwd: '/tmp/shared-ws', modeOctal: '755' },
+          },
+        }
+      }
+      return { ok: true, value: baseSnap }
+    })
+    ctx.provide('connection', { rpc: { call } })
+
+    slots.register({
+      name: 'root',
+      children: {
+        'settings.section': { kind: 'list', scope: 'root' },
+        'shell.overlay': { kind: 'list', scope: 'root' },
+      },
+    } as never, () => null)
+
+    const plugin = ctx.plugin({ inject, apply })
+    await plugin
+    const section = slots.entries('settings.section')[0]!
+    const injected = section.inject!() as { actions: ImSettingsActions }
+    const qr = injected.actions.feishuQr!
+
+    await expect(qr.begin({
+      cwd: '/tmp/shared-ws',
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+    })).rejects.toSatisfy(
+      (err: unknown) => err instanceof WorkspacePermissionsError && err.cwd === '/tmp/shared-ws' && err.modeOctal === '755',
+    )
+
+    await qr.begin({
+      cwd: '/tmp/shared-ws',
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      fixWorkspacePermissions: true,
+    })
+    await qr.cancel()
+    await qr.cancel('11111111-1111-4111-8111-111111111111')
+    await qr.retryPending()
+    await qr.retryPending({ fixWorkspacePermissions: true })
+    await qr.discardPending()
+
+    expect(call.mock.calls.map(c => [c[1], c[2]?.args])).toEqual([
+      ['desktopIm/beginFeishuQr', { input: { cwd: '/tmp/shared-ws', provider: 'deepseek-official', model: 'deepseek-chat' } }],
+      ['desktopIm/beginFeishuQr', { input: { cwd: '/tmp/shared-ws', provider: 'deepseek-official', model: 'deepseek-chat', fixWorkspacePermissions: true } }],
+      ['desktopIm/cancelFeishuQr', {}],
+      ['desktopIm/cancelFeishuQr', { attemptId: '11111111-1111-4111-8111-111111111111' }],
+      ['desktopIm/retryFeishuPendingActivation', {}],
+      ['desktopIm/retryFeishuPendingActivation', { input: { fixWorkspacePermissions: true } }],
+      ['desktopIm/discardFeishuPending', {}],
+    ])
+    await plugin.dispose()
   } finally { await ctx.fiber.dispose() }
 })

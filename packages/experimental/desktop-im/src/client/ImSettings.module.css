@@ -46,3 +46,8 @@
 
 .messages { display: grid; gap: 8px; max-height: 40vh; overflow-y: auto; }
 .messageBody { white-space: pre-wrap; overflow-wrap: anywhere; }
+.qrWrap { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px; }
+.qrImage { width: 200px; height: 200px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-base); flex-shrink: 0; }
+.qrMeta { display: flex; flex-direction: column; gap: 8px; min-width: 0; flex: 1; }
+.qrLink { color: var(--dsw-alias-label-primary); font-size: 13px; text-decoration: underline; word-break: break-all; }
+.scopeChips { display: flex; flex-wrap: wrap; gap: 6px; }

@@ -62,6 +62,29 @@ export interface FeishuSendTextResult {
   readonly status: 'sent'
 }
 
+/** Request payload for sending an outbound text message directly to a user open_id. */
+export interface FeishuSendOpenIdTextRequest {
+  readonly openId: string
+  readonly text: string
+  /** Optional Feishu `uuid` idempotency key (up to 50 ASCII chars). Omitted when not supplied. */
+  readonly uuid?: string | undefined
+}
+
+/** Response outcome from a successful outbound message send addressed by user open_id. */
+export interface FeishuSendOpenIdTextResult extends FeishuSendTextResult {
+  /** Private chat identifier returned by Feishu when available. */
+  readonly chatId?: string | undefined
+  /** Tenant key returned on the sender envelope when available. */
+  readonly tenantKey?: string | undefined
+}
+
+/** Non-secret bot metadata returned by `GET /open-apis/bot/v3/info`. */
+export interface FeishuBotInfoResult {
+  readonly appName?: string | undefined
+  readonly openId?: string | undefined
+  readonly activateStatus?: number | undefined
+}
+
 /** Request parameters for authoritative Feishu group member listing. */
 export interface FeishuListChatMembersRequest {
   /** Stage 3 requires an internal group where this authenticated app is the sole bot. */
@@ -101,6 +124,40 @@ const sendMessageResponseSchema = z.object({
   data: z
     .object({
       message_id: z.string().optional(),
+      chat_id: z.string().min(1).optional(),
+      sender: z
+        .object({
+          tenant_key: z.string().min(1).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+})
+
+const botInfoResponseSchema = z.object({
+  code: z.number(),
+  msg: z.string().optional(),
+  bot: z
+    .object({
+      app_name: z.string().min(1).optional(),
+      open_id: z.string().min(1).optional(),
+      activate_status: z.number().optional(),
+    })
+    .optional(),
+})
+
+const appScopeItemSchema = z.object({
+  scope_name: z.string().min(1),
+  grant_status: z.union([z.number(), z.string()]).optional(),
+  scope_type: z.string().optional(),
+})
+
+const appScopesResponseSchema = z.object({
+  code: z.number(),
+  msg: z.string().optional(),
+  data: z
+    .object({
+      scopes: z.array(appScopeItemSchema).optional(),
     })
     .optional(),
 })
@@ -242,6 +299,101 @@ export class FeishuOutboundClient {
       request.replyMessageId,
       request.uuid,
     )
+  }
+
+  /**
+   * Send a sanitized text message directly to a user by `open_id`, capturing optional
+   * `chat_id` and `sender.tenant_key` returned by Feishu for QR onboarding resolution.
+   *
+   * @param request - Target user `open_id`, message text, and optional idempotency `uuid`.
+   * @returns Sent outcome with real message ID and optional `chatId` / `tenantKey`.
+   * @throws FeishuAmbiguousTimeoutError on ambiguous timeout or network failure (status: 'unknown').
+   * @throws FeishuOutboundError on deterministic platform rejection (status: 'failed').
+   */
+  async sendTextToOpenId(request: FeishuSendOpenIdTextRequest): Promise<FeishuSendOpenIdTextResult> {
+    const cleanOpenId = request.openId.trim()
+    if (cleanOpenId.length === 0) {
+      throw new FeishuOutboundError('Cannot send text message to empty open_id')
+    }
+    const sanitizedText = sanitizeOutboundText(request.text)
+    if (sanitizedText.length === 0) {
+      throw new FeishuOutboundError('Cannot send empty text message')
+    }
+    return this.sendMessagePayload(
+      cleanOpenId,
+      JSON.stringify({ text: sanitizedText }),
+      'text',
+      undefined,
+      request.uuid,
+      'open_id',
+    )
+  }
+
+  /**
+   * Query `GET /open-apis/bot/v3/info` for the authenticated app's bot name and activation status.
+   *
+   * @returns Non-secret bot metadata returned by Feishu/Lark.
+   */
+  async getBotInfo(): Promise<FeishuBotInfoResult> {
+    const token = await this.getTenantAccessToken()
+    const { status, statusText, rawJson } = await this.executeFullRoundTrip(
+      `${this.domain}/open-apis/bot/v3/info`,
+      { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+    )
+    if (status < 200 || status >= 300) {
+      throw new FeishuOutboundError(`Feishu bot info lookup failed: HTTP ${status} ${statusText}`, status)
+    }
+    const parsed = botInfoResponseSchema.safeParse(rawJson)
+    if (!parsed.success) {
+      throw new FeishuOutboundError(`Malformed Feishu bot info response: ${parsed.error.message}`)
+    }
+    if (parsed.data.code !== 0) {
+      throw new FeishuOutboundError(
+        `Feishu bot info rejected (code ${parsed.data.code}): ${parsed.data.msg ?? 'unknown error'}`,
+        parsed.data.code,
+      )
+    }
+    const bot = parsed.data.bot
+    return {
+      ...(bot?.app_name !== undefined ? { appName: bot.app_name } : {}),
+      ...(bot?.open_id !== undefined ? { openId: bot.open_id } : {}),
+      ...(bot?.activate_status !== undefined ? { activateStatus: bot.activate_status } : {}),
+    }
+  }
+
+  /**
+   * Query `GET /open-apis/application/v6/scopes` and return granted app-identity (tenant) scope names.
+   *
+   * @returns Deduplicated list of granted tenant scope names.
+   */
+  async listGrantedTenantScopes(): Promise<readonly string[]> {
+    const token = await this.getTenantAccessToken()
+    const { status, statusText, rawJson } = await this.executeFullRoundTrip(
+      `${this.domain}/open-apis/application/v6/scopes`,
+      { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+    )
+    if (status < 200 || status >= 300) {
+      throw new FeishuOutboundError(`Feishu app scopes lookup failed: HTTP ${status} ${statusText}`, status)
+    }
+    const parsed = appScopesResponseSchema.safeParse(rawJson)
+    if (!parsed.success) {
+      throw new FeishuOutboundError(`Malformed Feishu app scopes response: ${parsed.error.message}`)
+    }
+    if (parsed.data.code !== 0) {
+      throw new FeishuOutboundError(
+        `Feishu app scopes rejected (code ${parsed.data.code}): ${parsed.data.msg ?? 'unknown error'}`,
+        parsed.data.code,
+      )
+    }
+    const granted = new Set<string>()
+    for (const item of parsed.data.data?.scopes ?? []) {
+      const isGranted = item.grant_status === 1 || item.grant_status === '1'
+      const isTenant = item.scope_type === undefined || item.scope_type === 'tenant'
+      if (isGranted && isTenant) {
+        granted.add(item.scope_name)
+      }
+    }
+    return [...granted]
   }
 
   /**
@@ -398,12 +550,13 @@ export class FeishuOutboundClient {
   }
 
   private async sendMessagePayload(
-    chatId: string,
+    receiveId: string,
     content: string,
     type: 'text' | 'interactive',
     replyMessageId?: string,
     uuid?: string,
-  ): Promise<FeishuSendTextResult> {
+    receiveIdType: 'chat_id' | 'open_id' = 'chat_id',
+  ): Promise<FeishuSendOpenIdTextResult> {
     const cleanUuid = uuid === undefined ? undefined : uuid.trim()
     if (cleanUuid !== undefined && (cleanUuid === '' || cleanUuid.length > 50)) {
       throw new FeishuOutboundError('Feishu message uuid must be 1 to 50 non-whitespace characters')
@@ -411,11 +564,11 @@ export class FeishuOutboundClient {
     const token = await this.getTenantAccessToken()
     const url = replyMessageId
       ? `${this.domain}/open-apis/im/v1/messages/${encodeURIComponent(replyMessageId)}/reply`
-      : `${this.domain}/open-apis/im/v1/messages?receive_id_type=chat_id`
+      : `${this.domain}/open-apis/im/v1/messages?receive_id_type=${receiveIdType}`
     const bodyPayload = {
       msg_type: type,
       content,
-      ...(replyMessageId ? {} : { receive_id: chatId }),
+      ...(replyMessageId ? {} : { receive_id: receiveId }),
       ...(cleanUuid !== undefined ? { uuid: cleanUuid } : {}),
     }
 
@@ -457,6 +610,8 @@ export class FeishuOutboundClient {
     return {
       messageId: data.data.message_id,
       status: 'sent',
+      ...(data.data.chat_id !== undefined ? { chatId: data.data.chat_id } : {}),
+      ...(data.data.sender?.tenant_key !== undefined ? { tenantKey: data.data.sender.tenant_key } : {}),
     }
   }
 

@@ -8,7 +8,7 @@ import type {
   SharedEmployeeChats,
   SharedEmployeePublishResult,
 } from './types.ts'
-import { mkdir, realpath, stat } from 'node:fs/promises'
+import { chmod, mkdir, realpath, stat } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -29,6 +29,7 @@ import {
   type CardChannelService,
   type CardConsumer,
   type DesktopImTransportDependencies,
+  type HttpFetchFn,
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import { isParticipantRoomPort } from './participant-room-port.ts'
 import {
@@ -108,23 +109,45 @@ import type {
 } from './cloud-publish-schema.ts'
 import { ImConnectionController } from './controller.ts'
 import {
+  buildFeishuQrAddons,
+  createDefaultFeishuQrProbe,
+  invokeDefaultFeishuRegisterApp,
+  readFeishuPending,
+  type FeishuQrProbeFn,
+  type FeishuRegisterAppFn,
+} from './feishu-qr.ts'
+import {
+  beginFeishuQrInputSchema,
   channelSchema,
+  retryFeishuPendingInputSchema,
+  type BeginFeishuQrInput,
   type BeginPairingInput,
   type ConfirmPairingInput,
   type ConnectionConfig,
   type ImChannel,
   type ImSnapshot,
+  type RetryFeishuPendingInput,
 } from './schema.ts'
 
 export type {
+  BeginFeishuQrInput,
   BeginPairingInput,
   ConfirmPairingInput,
   ConnectionConfig,
+  FeishuDomain,
+  FeishuQrState,
   ImChannel,
   ImPairingIdentity,
   ImPairingState,
   ImSnapshot,
+  RetryFeishuPendingInput,
 } from './schema.ts'
+export type {
+  FeishuQrProbeFn,
+  FeishuRegisterAppFn,
+  FeishuRegisterAppOptions,
+  FeishuRegisterAppResult,
+} from './feishu-qr.ts'
 export type {
   DesktopParticipantRoomRead,
   ParticipantRoomDeploymentConfig,
@@ -187,6 +210,12 @@ export interface DesktopImInternals {
   readonly transportDependencies?: DesktopImTransportDependencies
   /** Optional wall-clock source for deterministic pairing expiry tests. */
   readonly now?: () => number
+  /** Optional replacement for `@larksuiteoapi/node-sdk`'s `registerApp` in keyless QR tests. */
+  readonly registerFeishuApp?: FeishuRegisterAppFn
+  /** Optional replacement for Feishu HTTP probe and welcome DM calls in keyless QR tests. */
+  readonly probeFeishuQr?: FeishuQrProbeFn
+  /** Optional injected HTTP fetch used by default Feishu QR probe calls. */
+  readonly feishuHttpFetch?: HttpFetchFn
 }
 
 /** Resolve the dedicated IM credential reference.
@@ -243,6 +272,8 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'desktopIm/ownership-busy': Record<string, never>
     /** Local IM settings directory or persisted state failed to initialize. */
     'desktopIm/bootstrap-failed': Record<string, never>
+    /** Selected workspace directory is readable or writable by non-owner local users (not POSIX 0700). */
+    'desktopIm/workspace-permissions-insecure': { readonly cwd: string; readonly modeOctal: string }
     /** Desktop IM service has already begun disposal. */
     'desktopIm/closed': Record<string, never>
     /** Resident Linux admin endpoint is not yet configured. */
@@ -340,6 +371,8 @@ export default class DesktopIm extends TypertRemoteService {
   private readonly directory: string
   private readonly roomStore: ParticipantRoomStore
   private readonly cloudPublishStore: CloudPublishStore
+  private readonly registerFeishuApp: FeishuRegisterAppFn
+  private readonly activeQrBackgroundPolls = new Set<Promise<void>>()
   private lease: DesktopImLease | undefined
   private bootstrapped = false
   private bootstrapping: Promise<void> | undefined
@@ -405,6 +438,10 @@ export default class DesktopIm extends TypertRemoteService {
       },
     })
     this.cloudPublishStore = cloudPublishStore
+    this.registerFeishuApp = internals.registerFeishuApp ?? invokeDefaultFeishuRegisterApp
+    const probeFeishuQr = internals.probeFeishuQr ?? createDefaultFeishuQrProbe(
+      internals.feishuHttpFetch ?? internals.transportDependencies?.feishu?.fetchFn,
+    )
     const resolveChannelSecret = async (selected: ImChannel, secretRef: string | null): Promise<string | undefined> => {
       if (secretRef === null) return (await ctx.credentials.resolve(imSecretRef(selected)))?.value
       const record = await ctx.credentials.readRecord(parseCredentialKey(secretRef))
@@ -448,20 +485,25 @@ export default class DesktopIm extends TypertRemoteService {
           if (this.closed) throw new Error('Desktop IM is closing')
           const secret = await resolveChannelSecret(selected, secretRef)
           if (!secret) throw new Error('IM app secret is missing')
-          if (test) return createDesktopImProbe(selected, config.appId, secret, config.tenantId, transportDeps)
+          if (test) return createDesktopImProbe(selected, config.appId, secret, config.tenantId, transportDeps, config.domain)
+          const stateKey = config.domain === 'lark'
+            ? [config.appId, config.tenantId, config.chatId, config.senderId, config.cwd, 'lark']
+            : [config.appId, config.tenantId, config.chatId, config.senderId, config.cwd]
           return createDesktopImRuntime(ctx, { ...config, provider: selected, appSecret: secret,
+            ...(selected === 'feishu' && config.domain !== undefined ? { feishuDomain: config.domain } : {}),
             modelSelection: { provider: config.provider, model: config.model },
             stateDirectory: join(directory, selected, createHash('sha256')
-              .update(JSON.stringify([config.appId, config.tenantId, config.chatId, config.senderId, config.cwd])).digest('hex')),
+              .update(JSON.stringify(stateKey)).digest('hex')),
             dispatchIntervalMs: deployment.dispatchIntervalMs,
             shutdownTimeoutMs: deployment.shutdownTimeoutMs,
             ingress: deployment.ingress, maxReconciliationEvents: deployment.maxReconciliationEvents,
           }, failure, transportDeps, { generation, consumers: this.cardConsumers })
         },
-        createPairing: (selected, appId, secret, onMessage) => {
+        createPairing: (selected, appId, secret, onMessage, feishuDomain) => {
           if (this.closed) return Promise.reject(new Error('Desktop IM is closing'))
-          return Promise.resolve(createDesktopImPairingTransport(selected, appId, secret, onMessage, transportDeps))
+          return Promise.resolve(createDesktopImPairingTransport(selected, appId, secret, onMessage, transportDeps, feishuDomain))
         },
+        probeFeishuQr,
       }, {
         pairingTimeoutMs: deployment.pairingTimeoutMs,
         ...(internals.now === undefined ? {} : { now: internals.now }),
@@ -484,6 +526,7 @@ export default class DesktopIm extends TypertRemoteService {
         roomStore.close(),
         cloudPublishStore.close(),
         ...[...this.controllers.values()].map(controller => controller.close()),
+        ...this.activeQrBackgroundPolls,
       ])
       await this.bootstrapping?.catch(() => undefined)
       const failed = results.find(result => result.status === 'rejected')
@@ -617,6 +660,141 @@ export default class DesktopIm extends TypertRemoteService {
       )
     }
     return this.controller(channel).confirmPairing(input)
+  }
+
+  /**
+   * Start one-scan Feishu/Lark QR app registration (or scope repair on a staged pending app).
+   * Validates POSIX `0700` workspace privacy BEFORE calling `registerApp`, and runs polling
+   * strictly outside both the controller mutation queue and cloud ownership locks.
+   * @param input - Local workspace, model selection, optional `0700` repair consent, and optional pending repair flag.
+   * @returns Channel snapshot containing the ready QR verification URL while polling continues asynchronously.
+   */
+  @Remote
+  async beginFeishuQr(input: BeginFeishuQrInput): Promise<ImSnapshot> {
+    await this.ensureReady()
+    const parsed = beginFeishuQrInputSchema.parse(input)
+    const canonicalCwd = await this.preflightQrWorkspace(parsed.cwd, parsed.fixWorkspacePermissions === true)
+    const feishu = this.controller('feishu')
+    const prepared = await feishu.prepareFeishuQrAttempt({ ...parsed, cwd: canonicalCwd })
+    let resolveQrReady!: () => void
+    let rejectQrReady!: (error: unknown) => void
+    let qrReadySettled = false
+    const isQrReadySettled = () => qrReadySettled
+    const qrReadyPromise = new Promise<void>((resolve, reject) => {
+      resolveQrReady = () => { if (!qrReadySettled) { qrReadySettled = true; resolve() } }
+      rejectQrReady = (err) => {
+        if (!qrReadySettled) {
+          qrReadySettled = true
+          reject(err instanceof Error ? err : new Error(
+            typeof err === 'object' && err !== null && 'description' in err
+              ? String((err as { description?: unknown }).description)
+              : String(err),
+          ))
+        }
+      }
+    })
+    const poll = (async () => {
+      try {
+        const result = await this.registerFeishuApp({
+          signal: prepared.signal,
+          appPreset: {
+            name: prepared.appName ?? 'Octopus 桌面助手',
+            desc: '由 Octopus 桌面端一键创建的专属飞书助手',
+          },
+          addons: buildFeishuQrAddons(),
+          createOnly: prepared.repairAppId === undefined,
+          ...(prepared.repairAppId !== undefined ? { appId: prepared.repairAppId } : {}),
+          onQRCodeReady: (info) => {
+            feishu.updateFeishuQrPrompt(prepared.attemptId, { qrUrl: info.url, expireInSeconds: info.expireIn })
+            resolveQrReady()
+          },
+          onStatusChange: (info) => {
+            if (info.status === 'domain_switched') {
+              feishu.updateFeishuQrPrompt(prepared.attemptId, { domain: 'lark' })
+            }
+          },
+        })
+        resolveQrReady()
+        if (this.closed || prepared.signal.aborted) return
+        await this.cloudPublishStore.runWithLocalFeishuListenerGuard(authorizeAppId =>
+          feishu.commitFeishuQrRegistration(prepared.attemptId, result, {
+            authorizeAppId,
+            onAwaitingFirstDmCaptured: (capturedAttemptId) => {
+              this.scheduleFeishuFirstDmCompletion(capturedAttemptId)
+            },
+          }),
+        )
+      } catch (error) {
+        if (!isQrReadySettled()) {
+          await feishu.settleFeishuQrFailure(prepared.attemptId, classifyQrError(error, prepared.signal.aborted))
+          rejectQrReady(error)
+          return
+        }
+        if (!this.closed) {
+          await feishu.settleFeishuQrFailure(prepared.attemptId, classifyQrError(error, prepared.signal.aborted))
+            .catch(() => undefined)
+        }
+      }
+    })()
+    this.activeQrBackgroundPolls.add(poll)
+    void poll.finally(() => { this.activeQrBackgroundPolls.delete(poll) })
+    await qrReadyPromise
+    return feishu.snapshot()
+  }
+
+  /**
+   * Cancel an active Feishu/Lark QR scan or fallback first-DM listener without disturbing any active bot.
+   * @param attemptId - Optional expected attempt ID.
+   * @returns Redacted Feishu channel snapshot.
+   */
+  @Remote
+  async cancelFeishuQr(attemptId?: string): Promise<ImSnapshot> {
+    await this.ensureReady()
+    return this.controller('feishu').cancelFeishuQr(attemptId)
+  }
+
+  /**
+   * Retry activating a staged `feishu-pending.json` app without creating another Feishu app.
+   * @param input - Optional updated workspace/provider/model or `0700` permission repair confirmation.
+   * @returns Redacted Feishu channel snapshot.
+   */
+  @Remote
+  async retryFeishuPendingActivation(input: RetryFeishuPendingInput = {}): Promise<ImSnapshot> {
+    await this.ensureReady()
+    const parsed = retryFeishuPendingInputSchema.parse(input)
+    let nextCwd = parsed.cwd
+    if (nextCwd !== undefined) {
+      nextCwd = await this.preflightQrWorkspace(nextCwd, parsed.fixWorkspacePermissions === true)
+    } else {
+      const stagedPending = await readFeishuPending(this.directory)
+      if (stagedPending !== null) {
+        nextCwd = await this.preflightQrWorkspace(stagedPending.cwd, parsed.fixWorkspacePermissions === true)
+      }
+    }
+    const feishu = this.controller('feishu')
+    return this.cloudPublishStore.runWithLocalFeishuListenerGuard(authorizeAppId =>
+      feishu.retryFeishuPendingActivation(
+        { ...parsed, ...(nextCwd !== undefined ? { cwd: nextCwd } : {}) },
+        {
+          authorizeAppId,
+          onAwaitingFirstDmCaptured: (capturedAttemptId) => {
+            this.scheduleFeishuFirstDmCompletion(capturedAttemptId)
+          },
+        },
+      ),
+    )
+  }
+
+  /**
+   * Discard a staged `feishu-pending.json` app without deleting any secret shared with active `feishu.json`.
+   * @returns Redacted Feishu channel snapshot.
+   */
+  @Remote
+  async discardFeishuPending(): Promise<ImSnapshot> {
+    await this.ensureReady()
+    return this.cloudPublishStore.runWithLocalFeishuStateLock(
+      () => this.controller('feishu').discardFeishuPending(),
+    )
   }
 
   /**
@@ -1557,12 +1735,62 @@ export default class DesktopIm extends TypertRemoteService {
     }
   }
 
+  private scheduleFeishuFirstDmCompletion(attemptId: string): void {
+    if (this.closed) return
+    const op = this.cloudPublishStore.runWithLocalFeishuListenerGuard(authorizeAppId =>
+      this.controller('feishu').completeFeishuPendingFirstDm(attemptId, {
+        authorizeAppId,
+        onAwaitingFirstDmCaptured: (nextAttemptId) => {
+          this.scheduleFeishuFirstDmCompletion(nextAttemptId)
+        },
+      }),
+    ).then(() => undefined, () => undefined)
+    this.activeQrBackgroundPolls.add(op)
+    void op.finally(() => { this.activeQrBackgroundPolls.delete(op) })
+  }
+
+  private async preflightQrWorkspace(rawCwd: string, fixPermissions: boolean): Promise<string> {
+    if (!isAbsolute(rawCwd)) throw new Error('Select an absolute workspace directory')
+    const cwd = await realpath(rawCwd)
+    let info = await stat(cwd)
+    if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid())) {
+      throw new Error('Select a workspace owned by this desktop user')
+    }
+    if (process.platform !== 'win32' && (info.mode & 0o077) !== 0) {
+      if (fixPermissions) {
+        await chmod(cwd, 0o700)
+        info = await stat(cwd)
+      }
+      if ((info.mode & 0o077) !== 0) {
+        throw new RemoteError(
+          'desktopIm/workspace-permissions-insecure',
+          'Workspace folder must be private to this desktop user (0700) before creating a Feishu bot',
+          { cwd, modeOctal: (info.mode & 0o777).toString(8) },
+        )
+      }
+    }
+    return cwd
+  }
+
   private controller(channel: ImChannel): ImConnectionController {
     if (this.closed) throw new Error('Desktop IM is closed')
     const controller = this.controllers.get(channelSchema.parse(channel))
     if (!controller) throw new Error('Unsupported IM channel')
     return controller
   }
+}
+
+function classifyQrError(
+  error: unknown,
+  aborted: boolean,
+): 'cancelled' | 'expired' | 'network' | 'rejected' {
+  if (aborted) return 'cancelled'
+  if (error !== null && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
+    if (error.code === 'abort') return 'cancelled'
+    if (error.code === 'expired_token') return 'expired'
+    if (error.code === 'access_denied') return 'rejected'
+  }
+  return 'network'
 }
 
 function isOwnershipBusyError(error: unknown): boolean {
